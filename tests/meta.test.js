@@ -1,0 +1,378 @@
+// Everything that talks to Meta, against a small server that answers like the Graph API (and remembers what it was asked).
+// Real database, real services, no internet. It runs inside the worker container:   npm run test:meta
+// Own workspaces; they are deleted again at the end.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("http");
+
+const PORT = 18080;
+process.env.FB_GRAPH_URL = `http://127.0.0.1:${PORT}`;
+process.env.PUBLIC_BASE_URL = "https://shop.example";
+process.env.LOG_FORMAT = "text";
+process.env.OUTBOUND_META = "0";
+const calls = [];
+const answers = []; // [method, regex, fn(req) -> json]
+const on = (method, re, fn) => answers.unshift([method, re, fn]);
+const asked = (method, re) => calls.filter((c) => c.method === method && re.test(c.path));
+const server = http.createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    const u = new URL(req.url, "http://x"), raw = Buffer.concat(chunks), path = u.pathname.replace(/^\/v[\d.]+/, "");
+    let body; try { body = JSON.parse(raw.toString()); } catch { body = raw.length ? { form: raw.length } : null; }
+    const call = { method: req.method, path, query: Object.fromEntries(u.searchParams), body };
+    calls.push(call);
+    const hit = answers.find(([m, re]) => m === req.method && re.test(path));
+    const out = hit ? hit[2](call) : req.method === "GET" ? { data: [] } : { id: `x${calls.length}` };
+    res.writeHead(out?.error ? 400 : 200, { "Content-Type": "application/json", ...(out?.headers || {}) });
+    res.end(JSON.stringify(out));
+  });
+});
+
+const M = require("../src/models");
+const { connectDB } = require("../src/db");
+const { runTenant, runSystem } = require("../src/lib/tenant");
+const { encrypt } = require("../src/lib/crypto");
+const storage = require("../src/platform/storage");
+const ads = require("../src/services/ads");
+const meta = require("../src/services/adsMeta");
+const org = `metatest-${Date.now().toString(36)}`;
+const inShop = (fn) => runTenant(org, fn);
+const user = { id: "u1", name: "Tester" };
+const S = {};
+// the smallest JPEG / MP4 the app accepts
+const jpg = (w, h) => { const b = Buffer.alloc(60); b.set([0xff, 0xd8, 0xff, 0xe0, 0, 16]); b.set([0xff, 0xc0, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255], 20); return b; };
+
+before(async () => {
+  await new Promise((ok) => server.listen(PORT, ok));
+  await connectDB();
+  await runSystem(() => M.Organization.create({ _id: org, name: "Meta test", timezone: "Asia/Dhaka" }));
+  await inShop(async () => {
+    S.conn = await M.MetaConnection.create({ organizationId: org, metaUserId: "777", name: "Owner", token: encrypt("user-token"), scopes: ["ads_management", "catalog_management", "business_management"], status: "Connected" });
+    await M.BusinessPortfolio.create({ organizationId: org, businessId: "900", name: "Shop Ltd", verification: "verified" });
+    S.account = await M.AdAccount.create({ organizationId: org, accountId: "111", name: "Ads", currency: "BDT", state: "Connected", connectionId: S.conn._id, businessId: "900", selected: true, access: ["ADVERTISE"] });
+    S.page = await M.SocialAccount.create({ organizationId: org, platform: "Facebook", accountId: `5${Date.now()}`, accountName: "Shop", accessToken: encrypt("page-token") });
+    S.ig = await M.SocialAccount.create({ organizationId: org, platform: "Instagram", accountId: `6${Date.now()}`, accountName: "@shop", pageId: S.page.accountId, accessToken: encrypt("page-token") });
+    const put = async (kind, mime, bytes, more = {}) => M.CreativeAsset.create({ organizationId: org, kind, mimeType: mime, name: `${kind}.x`, size: bytes.length, file: await storage.put(org, "assets", bytes, mime), hash: `${Math.random()}`, approval: "approved", rights: { licence: "own" }, ...more });
+    S.img = await put("image", "image/jpeg", jpg(1080, 1080), { width: 1080, height: 1080 });
+    S.img2 = await put("image", "image/jpeg", jpg(1080, 1080), { width: 1080, height: 1080 });
+    S.video = await put("video", "video/mp4", Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(40)]), { durationSec: 20, width: 1080, height: 1920 });
+    S.form = await M.LeadForm.create({ organizationId: org, formId: "f1", name: "Form" });
+  });
+});
+after(async () => {
+  await runSystem(async () => { for (const m of Object.values(M)) if (m.schema?.path("organizationId") && m.modelName !== "AuditLog") await m.collection.deleteMany({ organizationId: org }); await M.Organization.deleteOne({ _id: org }); });
+  server.close();
+  setTimeout(() => process.exit(), 300);
+});
+
+test("sync: campaigns, ad sets and ads come from Meta, with a snapshot of the account", () => inShop(async () => {
+  on("GET", /^\/act_111\/campaigns$/, () => ({ data: [{ id: "c1", name: "Old campaign", objective: "OUTCOME_SALES", status: "ACTIVE", effective_status: "ACTIVE", daily_budget: "50000" }] }));
+  on("GET", /^\/act_111\/adsets$/, () => ({ data: [{ id: "s1", name: "Women", campaign_id: "c1", status: "ACTIVE", daily_budget: "20000", optimization_goal: "LINK_CLICKS", targeting: { geo_locations: { countries: ["BD"] }, age_min: 20, age_max: 40, locales: [81], flexible_spec: [{ interests: [{ id: "i1", name: "Saree" }] }] } }, { id: "s9", name: "Of another account", campaign_id: "zz" }] }));
+  on("GET", /^\/act_111\/ads$/, () => ({ data: [{ id: "a1", name: "Ad one", adset_id: "s1", status: "PAUSED", creative: { id: "cr1", object_story_spec: { page_id: "5", link_data: { message: "Hello", name: "Head", link: "https://shop.example", child_attachments: [{ name: "A", link: "https://a", image_hash: "h1" }, { name: "B", link: "https://b", image_hash: "h2" }] } } } }] }));
+  on("GET", /^\/act_111$/, () => ({ account_status: 1, spend_cap: "1000000", amount_spent: "250000", balance: "0", currency: "BDT", timezone_name: "Asia/Dhaka" }));
+  on("GET", /^\/act_111\/insights$/, (c) => ({ data: c.query.level === "ad" ? [{ campaign_id: "c1", adset_id: "s1", ad_id: "a1", spend: "100", impressions: "1000", reach: "900", clicks: "30", date_start: new Date().toISOString().slice(0, 10), account_currency: "BDT" }] : [] }));
+  await ads.syncInsights(org, S.account._id);
+  await ads.syncInsights(org, S.account._id); // again: nothing twice
+  const c = await M.Campaign.findOne({ organizationId: org, metaId: "c1" }).lean(), sets = await M.AdSet.find({ organizationId: org, campaignId: c._id }).lean(), list = await M.Ad.find({ organizationId: org, campaignId: c._id }).lean();
+  assert.equal(sets.length, 1); assert.equal(list.length, 1);
+  assert.equal(sets[0].budget, 200); assert.equal(sets[0].audience.interests[0].name, "Saree"); assert.deepEqual(sets[0].audience.locales, ["81"]);
+  assert.equal(list[0].format, "carousel"); assert.equal(list[0].headline, "Head");
+  const snap = await M.AdAccountSnapshot.find({ organizationId: org }).lean();
+  assert.equal(snap.length, 1, "one per day"); assert.equal(snap[0].amountSpent, 2500);
+  assert.deepEqual(JSON.parse(asked("GET", /insights/)[0].query.action_attribution_windows), ["7d_click", "1d_view"]);
+  Object.assign(S, { c, set: sets[0], ad: list[0] });
+}));
+
+test("targeting: languages, cities, interests are looked up and sent; an unknown name stops it", () => inShop(async () => {
+  on("GET", /^\/search$/, (c) => ({ data: c.query.q === "Nowhere" ? [] : { adinterest: [{ id: "i7", name: "Fashion" }], adlocale: [{ key: 81, name: "Bengali" }], adgeolocation: [{ key: "g1", name: "Dhaka", region: "Dhaka Division" }] }[c.query.type] || [] }));
+  const t = await meta.targeting("tok", { countries: ["BD"], cities: [{ name: "Dhaka", radius: 20 }], locales: [{ name: "Bengali" }], interests: [{ name: "Fashion" }], ageMin: 21, ageMax: 45, excludedAudiences: ["9"] }, { list: ["instagram_story", "facebook_feed"] });
+  assert.deepEqual(t.geo_locations, { cities: [{ key: "g1", radius: 20, distance_unit: "kilometer" }] });
+  assert.deepEqual(t.locales, [81]);
+  assert.deepEqual(t.flexible_spec, [{ interests: [{ id: "i7", name: "Fashion" }] }]);
+  assert.deepEqual(t.publisher_platforms, ["instagram", "facebook"]);
+  assert.deepEqual(t.excluded_custom_audiences, [{ id: "9" }]);
+  await assert.rejects(meta.targeting("tok", { interests: [{ name: "Nowhere" }] }), /does not know/);
+}));
+
+test("create at Meta, paused: picture, video, carousel and lead form", () => inShop(async () => {
+  on("POST", /\/adimages$/, () => ({ images: { x: { hash: "hash1" } } }));
+  on("POST", /\/advideos$/, () => ({ id: "v1" }));
+  on("GET", /^\/v1$/, () => ({ status: { video_status: "ready" }, picture: "https://img/thumb.jpg" }));
+  const c = await ads.saveCampaign(org, null, { adAccountId: S.account._id, objective: "OUTCOME_LEADS", budget: 500, name: "All formats", landingUrl: "https://shop.example/p" }, user);
+  const s = await ads.saveAdSet(org, null, { campaignId: c._id, name: "Set", audience: { countries: ["BD"], interests: ["Fashion"], locales: ["Bengali"] } });
+  const base = { adSetId: s._id, pageId: S.page.accountId, primaryText: "Text", headline: "Head", cta: "SIGN_UP" };
+  await ads.saveAd(org, null, { ...base, name: "pic", assetId: S.img._id });
+  await ads.saveAd(org, null, { ...base, name: "vid", format: "video", assetId: S.video._id });
+  await ads.saveAd(org, null, { ...base, name: "car", format: "carousel", cards: [{ assetId: S.img._id, headline: "One" }, { assetId: S.img2._id, headline: "Two" }] });
+  await ads.saveAd(org, null, { ...base, name: "lead", assetId: S.img._id, leadFormId: "f1" });
+  await assert.rejects(ads.saveAd(org, null, { ...base, format: "video", assetId: S.img._id }), /not a video/);
+  await assert.rejects(ads.saveAd(org, null, { ...base, format: "carousel", cards: [{ assetId: S.img._id }] }), /2 to 10/);
+  calls.length = 0;
+  await ads.createAtMeta(org, c._id, "Tester");
+  const creatives = asked("POST", /adcreatives$/).map((x) => [x.body.name, x.body.object_story_spec]);
+  const of = (n) => creatives.find(([name]) => name === n)[1];
+  assert.equal(of("pic").link_data.image_hash, "hash1");
+  assert.equal(of("vid").video_data.video_id, "v1"); assert.equal(of("vid").video_data.image_url, "https://img/thumb.jpg");
+  assert.equal(of("car").link_data.child_attachments.length, 2); assert.equal(of("car").link_data.child_attachments[1].name, "Two");
+  assert.equal(of("lead").link_data.call_to_action.value.lead_gen_form_id, "f1");
+  const set = asked("POST", /adsets$/)[0].body;
+  assert.equal(set.status, "PAUSED"); assert.equal(set.destination_type, "ON_AD"); assert.deepEqual(set.targeting.locales, [81]); assert.equal(set.attribution_spec[0].window_days, 7);
+  assert.ok(asked("POST", /\/ads$/).every((x) => x.body.status === "PAUSED"));
+  const n = calls.length;
+  await ads.createAtMeta(org, c._id, "Tester");
+  assert.ok(calls.length - n === 0, "asked again: nothing is made twice");
+  S.leadCampaign = c;
+}));
+
+test("live changes of ad sets and ads wait for approval, reach Meta, and can be rolled back", () => inShop(async () => {
+  const propose = (entity, entityId, changes) => ads.proposeChange(org, { entity, entityId, changes }, user);
+  await assert.rejects(propose("AdSet", S.set._id, { campaignId: "x" }), /Nothing to change/);
+  await assert.rejects(propose("AdSet", S.set._id, { audience: { interests: ["muslim women"] } }), /sensitive/);
+  const a = await propose("AdSet", S.set._id, { budget: 300, audience: { ageMin: 25 }, bidStrategy: "COST_CAP", bidAmount: 40, status: "paused" });
+  assert.equal(a.status, "pending");
+  calls.length = 0;
+  await ads.applyChange(org, `AdSet:${S.set._id}`, a.after, "Boss");
+  const sent = asked("POST", /^\/s1$/)[0].body;
+  assert.equal(sent.daily_budget, 30000); assert.equal(sent.targeting.age_min, 25); assert.deepEqual(sent.targeting.locales, [81]); assert.equal(sent.status, "PAUSED"); assert.equal(sent.bid_amount, 4000);
+  await ads.applyChange(org, `Ad:${S.ad._id}`, { primaryText: "New words" }, "Boss");
+  assert.equal(asked("POST", /^\/act_111\/adcreatives$/).length, 1, "new words are a new creative");
+  assert.deepEqual(asked("POST", /^\/act_111\/adcreatives$/)[0].body.object_story_spec.link_data.child_attachments.map((x) => x.image_hash), ["h1", "h2"], "the pictures of an imported ad stay");
+  assert.ok(asked("POST", /^\/a1$/)[0].body.creative.creative_id);
+  const ch = await M.CampaignChange.findOne({ organizationId: org, entityId: S.set._id, action: "change" }).lean();
+  await ads.rollback(org, ch._id, "Boss");
+  assert.equal((await M.AdSet.findOne({ organizationId: org, _id: S.set._id }).lean()).budget, 200);
+  await assert.rejects(ads.rollback(org, ch._id, "Boss"), /can't be undone/);
+}));
+
+test("budget suggestions go down as well as up", () => inShop(async () => {
+  assert.equal(ads.newBudget(500, -20), 400); assert.equal(ads.newBudget(500, 20), 600); assert.equal(ads.newBudget(99.99, -20), 79.99);
+  const [x, y] = [await M.Campaign.create({ organizationId: org, adAccountId: S.account._id, name: "Dear", objective: "OUTCOME_LEADS", metaId: "cx" }), await M.Campaign.create({ organizationId: org, adAccountId: S.account._id, name: "Cheap", objective: "OUTCOME_LEADS", metaId: "cy" })];
+  for (const [c, spend, leads] of [[x, 1450, 10], [y, 1000, 12]]) for (let d = 0; d < 6; d++) await M.InsightSnapshot.create({ organizationId: org, level: "ad", metaId: `ad-${c._id}`, campaignId: c._id, adAccountId: S.account._id, day: new Date(Date.now() - d * 86400e3).toISOString().slice(0, 10), kind: "paid", spend: spend / 6, leads: leads / 6, impressions: 3000, reach: 2500, clicks: 60 });
+  const found = await ads.detect(org, { days: 14 });
+  const dec = found.find((f) => f.kind === "decrease_budget" && f.campaignId === x._id);
+  assert.equal(dec?.proposed.budgetDelta, -20, JSON.stringify(found.map((f) => [f.kind, f.title])));
+}));
+
+test("saved and lookalike audiences are made at Meta; a refusal leaves nothing behind", () => inShop(async () => {
+  calls.length = 0;
+  on("POST", /\/saved_audiences$/, () => ({ id: "sa1" }));
+  on("POST", /\/customaudiences$/, () => ({ id: "lk1" }));
+  on("GET", /\/reachestimate$/, () => ({ data: { users_lower_bound: 1000, users_upper_bound: 2000, estimate_ready: true } }));
+  const a = await ads.createAudience(org, { adAccountId: S.account._id, name: "Dhaka women", kind: "saved", consentBasis: "own targeting", spec: { countries: ["BD"], cities: [{ name: "Dhaka" }], interests: [{ name: "Fashion" }] } }, user);
+  assert.equal(a.metaId, "sa1"); assert.equal(a.sizeEstimate.high, 2000);
+  assert.equal(asked("POST", /saved_audiences/)[0].body.targeting.geo_locations.cities[0].key, "g1");
+  const origin = await M.AudienceReference.create({ organizationId: org, adAccountId: S.account._id, name: "Buyers", kind: "custom", metaId: "ca1" });
+  const l = await ads.createAudience(org, { adAccountId: S.account._id, name: "Like buyers", kind: "lookalike", consentBasis: "consent", originId: origin._id, ratio: 2 }, user);
+  assert.equal(l.metaId, "lk1");
+  assert.equal(asked("POST", /customaudiences/)[0].body.lookalike_spec.ratio, 0.02);
+  await assert.rejects(ads.createAudience(org, { adAccountId: S.account._id, name: "No origin", kind: "lookalike", consentBasis: "x" }, user), /already at Meta/);
+  assert.ok(!(await M.AudienceReference.exists({ organizationId: org, name: "No origin" })));
+}));
+
+test("pixels: found, checked, problems are listed", () => inShop(async () => {
+  on("GET", /\/adspixels$/, () => ({ data: [{ id: "123456", name: "Shop pixel", last_fired_time: new Date(Date.now() - 3 * 86400e3).toISOString() }] }));
+  on("GET", /^\/123456\/stats$/, () => ({ data: [{ data: [{ value: "PageView", count: 40 }] }] }));
+  on("GET", /^\/123456\/da_checks$/, () => ({ data: [{ key: "x", title: "Content id missing", result: "failed" }] }));
+  assert.equal(await meta.discoverPixels(org, S.account, "tok"), 1);
+  const p = await M.PixelAsset.findOne({ organizationId: org, pixelId: "123456" }).lean();
+  await M.ConversionEvent.create({ organizationId: org, pixelId: "123456", eventName: "Purchase", eventId: `e-${org}`, status: "failed" });
+  const d = await meta.diagnosePixel(org, p, "tok"), text = d.diagnostics.map((x) => x.text).join(" | ");
+  assert.equal(d.events.PageView, 40);
+  for (const t of [/No Purchase/, /Content id missing/, /24 hours/, /1 server events failed/]) assert.match(text, t);
+}));
+
+test("Meta split test, and warnings about overlap and contamination", () => inShop(async () => {
+  const E = require("../src/services/experiments");
+  const set2 = await M.AdSet.create({ organizationId: org, campaignId: S.c._id, metaId: "s2", name: "Same people", audience: S.set.audience, budget: 900 });
+  const ad2 = await M.Ad.create({ organizationId: org, adSetId: set2._id, campaignId: S.c._id, metaId: "a2", name: "Ad two" });
+  const make = (more) => M.Experiment.create({ organizationId: org, name: "T", hypothesis: "h", kind: "ad_copy", variants: [{ label: "A", adId: S.ad._id }, { label: "B", adId: ad2._id }], ...more });
+  const one = await make({ status: "running", startAt: new Date() }), two = await make({ name: "T2" });
+  const w = (await E.warnings(org, two.toObject())).join(" | ");
+  assert.match(w, /Audience overlap/); assert.match(w, /Contamination/); assert.match(w, /budgets are not equal/);
+  assert.ok(one);
+  on("POST", /^\/900\/ad_studies$/, () => ({ id: "study1" }));
+  calls.length = 0;
+  const n = await make({ name: "Native", native: true, endAt: new Date(Date.now() + 8 * 86400e3) });
+  const r = await E.start(org, n._id);
+  assert.equal(r.metaStudyId, "study1");
+  assert.deepEqual(asked("POST", /ad_studies/)[0].body.cells.map((c) => [c.treatment_percentage, c.adsets[0]]), [[50, "s1"], [50, "s2"]]);
+  const same = await make({ native: true, endAt: new Date(Date.now() + 8 * 86400e3), variants: [{ label: "A", adId: S.ad._id }, { label: "B", adId: S.ad._id }] });
+  await assert.rejects(E.start(org, same._id), /one ad set per variant/);
+}));
+
+test("attribution: the windows are sent, own records follow the chosen model", () => inShop(async () => {
+  await assert.rejects(meta.saveAttribution(org, { clickDays: 28, viewDays: 1 }), /1 or 7/);
+  const now = Date.now(), c = await M.Customer.create({ organizationId: org, name: "A", phone: "01711000001", touches: [{ campaignId: "k1", campaign: "First", at: new Date(now - 5 * 86400e3) }, { campaignId: "k2", campaign: "Last", at: new Date(now - 86400e3) }] });
+  await M.Order.create({ organizationId: org, orderNo: "T-1", status: "confirmed", customerName: "A", phone: "01711000001", address: "Dhaka road 1", items: [], total: 1001, customerId: c._id, attribution: { campaignId: "k1", campaign: "First" } });
+  const metrics = require("../src/services/metrics2"), p = { from: new Date(now - 86400e3), to: new Date(now + 3600e3) };
+  assert.equal((await metrics.attributed(org, p))[0]._id, "k1");
+  await meta.saveAttribution(org, { clickDays: 1, viewDays: 0, crmModel: "last", crmDays: 30 }, user);
+  assert.deepEqual((await metrics.attributed(org, p)).map((r) => [r._id, r.revenue]), [["k2", 1001]]);
+  await meta.saveAttribution(org, { clickDays: 1, viewDays: 0, crmModel: "linear", crmDays: 30 }, user);
+  assert.deepEqual((await metrics.attributed(org, p)).map((r) => [r._id, r.revenue]).sort(), [["k1", 500.5], ["k2", 500.5]]);
+  assert.deepEqual(meta.windows(await meta.attribution(org)), ["1d_click"]);
+}));
+
+test("preview: Meta's own after creation, ours before", () => inShop(async () => {
+  on("GET", /^\/a1\/previews$/, () => ({ data: [{ body: '<iframe src="https://business.facebook.com/ads/api/preview_iframe.php?d=1&amp;t=2" width="1"></iframe>' }] }));
+  const p = await meta.preview(org, await M.Ad.findOne({ organizationId: org, _id: S.ad._id }).lean(), S.account.toObject(), ads.tokenFor, "instagram_feed");
+  assert.equal(p.iframe, "https://business.facebook.com/ads/api/preview_iframe.php?d=1&t=2");
+  on("GET", /^\/a1\/previews$/, () => ({ data: [{ body: '<iframe src="https://evil.example/x"></iframe>' }] }));
+  assert.equal((await meta.preview(org, { ...S.ad }, S.account.toObject(), ads.tokenFor)).iframe, null, "only Facebook's address");
+}));
+
+test("Instagram: scheduled with its pictures, published at the time, then the files go", () => inShop(async () => {
+  const publisher = require("../src/services/publisher"), { UPLOAD_DIR } = require("../src/services/tempMedia"), fs = require("fs"), path = require("path");
+  fs.writeFileSync(path.join(UPLOAD_DIR, `${org}.jpg`), jpg(1080, 1080));
+  const media = await M.MediaAsset.create({ organizationId: org, name: "p.jpg", kind: "image", mimeType: "image/jpeg", size: 60, width: 1080, height: 1080, file: `${org}.jpg`, url: `/uploads/${org}.jpg` });
+  const item = await M.ContentItem.create({ organizationId: org, title: "Both", text: "Hello", mediaIds: [media._id], targets: [{ accountId: S.page._id, platform: "Facebook", accountName: "Shop" }, { accountId: S.ig._id, platform: "Instagram", accountName: "@shop" }] });
+  assert.deepEqual(await publisher.checkItem(item), [], "no 'Publish now only' any more");
+  on("POST", new RegExp(`^/${S.page.accountId}/photos$`), () => ({ id: "ph1", post_id: "fbpost1" }));
+  calls.length = 0;
+  await publisher.scheduleOnFacebook(item, new Date(Date.now() + 3600e3));
+  assert.deepEqual(item.targets.map((t) => t.status), ["on_facebook", "pending"]);
+  assert.equal(item.mediaIds.length, 1, "kept for Instagram");
+  await publisher.moveOnFacebook(item, new Date(Date.now() + 7200e3));
+  assert.ok(asked("POST", /^\/fbpost1$/)[0].body.scheduled_publish_time > Date.now() / 1000 + 3600, "moved at Facebook as well");
+  Object.assign(item, { status: "Scheduled", scheduledAt: new Date(Date.now() - 1000) });
+  item.targets[0].status = "published"; item.markModified("targets");
+  await item.save();
+  on("POST", new RegExp(`^/${S.ig.accountId}/media$`), () => ({ id: "cont1" }));
+  on("GET", /^\/cont1$/, () => ({ status_code: "FINISHED" }));
+  on("POST", /media_publish$/, () => ({ id: "igpost1" }));
+  on("GET", /^\/igpost1$/, () => ({ permalink: "https://instagram.com/p/1" }));
+  await runSystem(() => publisher.publishDuePosts());
+  const done = await M.ContentItem.findOne({ organizationId: org, _id: item._id }).lean();
+  assert.equal(done.status, "Published", done.lastError); assert.equal(done.targets[1].permalink, "https://instagram.com/p/1");
+  assert.equal(asked("POST", new RegExp(`^/${S.ig.accountId}/media$`))[0].body.image_url, `https://shop.example/uploads/${org}.jpg`);
+  assert.ok(!fs.existsSync(path.join(UPLOAD_DIR, `${org}.jpg`)));
+  const bad = { ...item.toObject(), mediaIds: [], assetIds: [] };
+  const wide = [{ name: "w.jpg", kind: "image", mimeType: "image/jpeg", size: 10, width: 3000, height: 1000, url: "https://x/y.jpg" }];
+  assert.match(publisher.checkPost(bad, "Instagram", wide).join(), /shape 3:1/);
+}));
+
+test("mentions of the Page and on Instagram become work for a person, once", () => inShop(async () => {
+  const { handleEvents } = require("../src/routes/webhooks");
+  const id = Date.now();
+  const page = { object: "page", entry: [{ id: S.page.accountId, changes: [{ field: "mention", value: { verb: "add", item: "post", post_id: `p${id}`, sender_id: "3", sender_name: "Rina", message: "Love @Shop" } }] }] };
+  await handleEvents(page); await handleEvents(page);
+  on("GET", new RegExp(`^/${S.ig.accountId}$`), () => ({ mentioned_comment: { id: `k${id}`, text: "@shop price?", username: "karim", media: { id: "m5", permalink: "https://instagram.com/p/5" } } }));
+  await handleEvents({ object: "instagram", entry: [{ id: S.ig.accountId, changes: [{ field: "mentions", value: { media_id: "m5", comment_id: `k${id}` } }] }] });
+  const rows = await M.Comment.find({ organizationId: org, kind: "mention" }).sort({ createdAt: 1 }).lean();
+  assert.deepEqual(rows.map((r) => [r.platform, r.fromName, r.status]), [["Facebook", "Rina", "needs_human"], ["Instagram", "@karim", "needs_human"]]);
+  const c = await M.Comment.findOne({ organizationId: org, commentId: `k${id}` });
+  calls.length = 0;
+  await require("../src/services/comments").postPublicReply(org, c, "Thank you!");
+  assert.deepEqual(asked("POST", /mentions$/)[0].body, { media_id: "m5", comment_id: `k${id}`, message: "Thank you!" });
+}));
+
+test("video watch time is read for Facebook and Instagram", () => inShop(async () => {
+  const social = require("../src/services/social");
+  const list = (o) => ({ data: Object.entries(o).map(([name, value]) => ({ name, values: [{ value }] })) });
+  on("GET", /^\/vid1\/video_insights$/, () => list({ total_video_views: 200, total_video_view_total_time: 900000, total_video_avg_time_watched: 4500 }));
+  on("GET", /^\/reel1\/insights$/, () => list({ views: 50, ig_reels_video_view_total_time: 300000, ig_reels_avg_watch_time: 6000 }));
+  assert.deepEqual(await social.watchTime("Facebook", "vid1", "t"), { videoViews: 200, watchTimeSec: 900, avgWatchSec: 4.5 });
+  assert.deepEqual(await social.watchTime("Instagram", "reel1", "t"), { videoViews: 50, watchTimeSec: 300, avgWatchSec: 6 });
+}));
+
+test("Messenger: after 24 hours only a person may answer, with Meta's Human Agent tag, for 7 days", () => inShop(async () => {
+  const messenger = require("../src/services/messenger");
+  const conv = (h) => ({ psid: "42", channel: "Messenger", pageId: S.page.accountId, messages: [], lastCustomerAt: new Date(Date.now() - h * 3600e3) });
+  calls.length = 0;
+  await messenger.sendText(org, conv(1), "hi");
+  await messenger.sendText(org, conv(48), "hi", [], { human: true });
+  const [a, b] = asked("POST", /messages$/).map((c) => c.body);
+  assert.equal(a.messaging_type, "RESPONSE"); assert.equal(a.tag, undefined);
+  assert.equal(b.messaging_type, "MESSAGE_TAG"); assert.equal(b.tag, "HUMAN_AGENT");
+  await assert.rejects(messenger.sendText(org, conv(48), "from the AI"), /24-hour/);
+  await assert.rejects(messenger.sendText(org, conv(24 * 8), "too late", [], { human: true }), /24-hour/);
+  assert.deepEqual([1, 48, 200].map((h) => messenger.replyWindow(conv(h))), ["open", "human_agent", "closed"]);
+}));
+
+test("Meta catalogue: every field has a source of truth, the rest waits for a person", () => inShop(async () => {
+  const cat = require("../src/services/metaCatalogue");
+  const p = await M.Product.create({ organizationId: org, name: "Saree", price: 1200, description: "Ours", imageUrl: "https://img/1.jpg", variants: [{ name: "Default", sku: `SKU-${org}`, onHand: 5, available: 5 }] });
+  await M.Product.create({ organizationId: org, name: "New one", price: 100, imageUrl: "https://img/2.jpg", variants: [{ name: "Default", sku: `NEW-${org}`, onHand: 0, available: 0 }] });
+  on("GET", /^\/55555\/products$/, () => ({ data: [{ id: "1", retailer_id: `SKU-${org}`, name: "Saree", price: "BDT1,000.00", availability: "in stock", image_url: "https://scontent.fbcdn.net/1.jpg", description: "Theirs" }, { id: "2", retailer_id: "GHOST", name: "Only there" }] }));
+  await cat.save(org, { catalogId: "55555", on: true, fieldTruth: { name: "here", price: "here", stock: "here", images: "here", description: "ask" } });
+  calls.length = 0;
+  const r = await cat.sync(org);
+  assert.deepEqual([r.sent, r.conflicts, r.unknown], [2, 1, 1], JSON.stringify(r));
+  const batch = asked("POST", /items_batch$/)[0].body.requests;
+  assert.equal(batch.find((x) => x.method === "UPDATE").data.price, "1200 BDT"); assert.equal(batch.find((x) => x.method === "UPDATE").data.description, "Theirs", "a field that waits is not overwritten");
+  assert.equal(batch.find((x) => x.method === "CREATE").data.availability, "out of stock");
+  const c = await M.CatalogueConflict.findOne({ organizationId: org, field: "description", status: "open" });
+  assert.deepEqual([c.ours, c.theirs], ["Ours", "Theirs"]);
+  await cat.resolveConflict(org, c._id, { use: "theirs" }, user);
+  assert.equal((await M.Product.findOne({ organizationId: org, _id: p._id }).lean()).description, "Theirs");
+  await assert.rejects(cat.resolveConflict(org, c._id, { use: "ours" }, user), /already decided/);
+  await cat.save(org, { fieldTruth: { name: "here", price: "meta", stock: "here", images: "here", description: "here" } });
+  await cat.sync(org);
+  assert.equal((await M.Product.findOne({ organizationId: org, _id: p._id }).lean()).price, 1000, "Meta's price was taken over");
+}));
+
+test("limits per shop on calls to Meta, and Meta's own 'slow down'", () => inShop(async () => {
+  const out = require("../src/lib/outbound");
+  for (let i = 0; i < 3; i++) await out.take("meta", { org, limit: 3, maxWait: 0 });
+  await assert.rejects(out.take("meta", { org, limit: 3, maxWait: 0 }), /Too many meta calls/);
+  await out.take("meta", { org: `${org}-b`, limit: 3, maxWait: 0 }); // another shop is not affected
+  await out.watchMeta(new Headers({ "x-business-use-case-usage": JSON.stringify({ 1: [{ call_count: 97, total_time: 3, estimated_time_to_regain_access: 1 }] }) }), `${org}-c`);
+  assert.ok(await out.isPaused("meta", `${org}-c`));
+  assert.ok(!(await out.isPaused("meta", `${org}-b`)));
+}));
+
+test("chat messages are rows of their own; a deleted chat takes them along", () => inShop(async () => {
+  const messenger = require("../src/services/messenger");
+  const c = new M.Conversation({ organizationId: org, psid: `sim_${org}`, channel: "Simulator" });
+  messenger.addMessage(c, "customer", "জামদানি শাড়ির দাম কত"); messenger.addMessage(c, "ai", "৳1,200");
+  await c.save();
+  const again = await M.Conversation.findOne({ organizationId: org, _id: c._id });
+  again.messages[1].error = "x"; again.markModified("messages"); messenger.addMessage(again, "customer", "ok"); await again.save();
+  const rows = await M.Message.find({ organizationId: org, conversationId: c._id }).sort({ at: 1 }).lean();
+  const row = (i) => rows.find((r) => r._id === again.messages[i].id);
+  assert.equal(rows.length, 3); assert.equal(row(1).error, "x"); assert.equal(row(0).from, "customer");
+  assert.equal((await M.Message.find({ organizationId: org, $text: { $search: '"জামদানি"' } }).lean()).length, 1);
+  await runTenant("another-shop", async () => assert.equal((await M.Message.find({ $text: { $search: '"জামদানি"' } }).lean()).length, 0));
+  await assert.rejects(runTenant("another-shop", () => M.Message.bulkWrite([{ updateOne: { filter: { _id: rows[0]._id, organizationId: org }, update: { $set: { text: "stolen" } } } }])), /another workspace/);
+  await M.Conversation.deleteOne({ organizationId: org, _id: c._id });
+  assert.equal(await M.Message.countDocuments({ organizationId: org, conversationId: c._id }), 0);
+}));
+
+test("courier: a parcel is cancelled and fetched back by its adapter, or by hand where there is no address for it", () => inShop(async () => {
+  const couriers = require("../src/services/couriers"), seen = [];
+  const s = http.createServer((req, res) => { let b = ""; req.on("data", (x) => (b += x)); req.on("end", () => { seen.push([req.url, JSON.parse(b || "{}")]); res.end(JSON.stringify(req.url.includes("token") ? { access_token: "t" } : { id: 77, data: { consignment_id: "R9" } })); }); });
+  await new Promise((ok) => s.listen(18081, ok));
+  const keep = [couriers.ADAPTERS.steadfast.host, couriers.ADAPTERS.pathao.host];
+  couriers.ADAPTERS.steadfast.host = couriers.ADAPTERS.pathao.host = "http://127.0.0.1:18081";
+  try {
+    const cred = (o) => ({ credentials: encrypt(JSON.stringify(o)) }), parent = { providerId: "55", trackingNo: "TR" };
+    await couriers.ADAPTERS.steadfast.cancel(cred({ api_key: "a", secret_key: "b" }), parent);
+    assert.equal((await couriers.ADAPTERS.steadfast.returnPickup(cred({ api_key: "a", secret_key: "b" }), {}, {}, parent)).providerId, "77");
+    assert.deepEqual(seen.map((x) => x[0]), ["/create_return_request", "/create_return_request"]);
+    const none = cred({ client_id: "1", client_secret: "2" });
+    assert.match((await couriers.ADAPTERS.pathao.cancel(none, parent)).byHand, /panel/);
+    const own = cred({ client_id: "1", cancel_path: "/orders/{id}/cancel", return_path: "/orders/{id}/return" });
+    await couriers.ADAPTERS.pathao.cancel(own, parent);
+    assert.equal((await couriers.ADAPTERS.pathao.returnPickup(own, {}, { customerName: "A", phone: "1", address: "x" }, parent)).trackingNo, "R9");
+    assert.ok(seen.some((x) => x[0] === "/orders/55/cancel") && seen.some((x) => x[0] === "/orders/55/return"));
+    await assert.rejects(couriers.ADAPTERS.pathao.cancel(cred({ cancel_path: "https://evil/x" }), parent));
+  } finally { s.close(); [couriers.ADAPTERS.steadfast.host, couriers.ADAPTERS.pathao.host] = keep; }
+}));
+
+test("retention: each segment has its own message; consent, pause and once a week are kept", () => inShop(async () => {
+  const { STEPS } = require("../src/services/workflowSteps"), crm = require("../src/services/crm");
+  const mk = async (phone, more) => M.Customer.create({ organizationId: org, name: `C${phone.slice(-2)}`, phone, orderCount: 3, totalSpent: 5000, firstOrderAt: new Date(Date.now() - 100 * 86400e3), lastOrderAt: new Date(Date.now() - 40 * 86400e3), ...more });
+  const a = await mk("01711000011"), b = await mk("01711000012"), fresh = await mk("01711000013", { lastOrderAt: new Date(Date.now() - 5 * 86400e3) });
+  for (const c of [a, fresh]) await crm.setConsent(org, { customerId: c._id, address: c.phone, channel: "all", granted: true });
+  const rules = [{ field: "repeatDue", op: "gte", value: 0.9 }];
+  assert.deepEqual((await crm.segmentMembers(org, rules)).map((c) => c._id).sort(), [a._id, b._id].sort(), "their own rhythm decides");
+  assert.ok(crm.matchesSegment(a.toObject(), rules) && !crm.matchesSegment(fresh.toObject(), rules));
+  await M.Segment.create({ organizationId: org, name: "Again", rules, retention: { on: true, channel: "whatsapp", template: "repeat", text: "{name}, again?", everyDays: 30 } });
+  await M.Segment.create({ organizationId: org, name: "Off", rules: [], retention: { on: false, text: "x" } });
+  const r = await STEPS["retention.run"](org, {});
+  assert.deepEqual(r.segments, { Again: 1 }, JSON.stringify(r));
+  const out = await M.OutboundMessage.find({ organizationId: org, refId: /^retention:/ }).lean();
+  assert.deepEqual(out.map((m) => [m.to, m.status === "blocked"]).sort(), [["01711000011", false], ["01711000012", true]]);
+  assert.equal((await STEPS["retention.run"](org, {})).sent, 0, "not again");
+}));

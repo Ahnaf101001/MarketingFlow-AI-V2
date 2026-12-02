@@ -1,0 +1,30 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm test # lint, paid-AI guard, unit tests
+      - run: node scripts/build-n8n.js && git diff --exit-code n8n # the workflow file is up to date
+  isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: |
+          node scripts/make-env.js
+          printf 'SANDBOX_MODE=on\n' >> .env # the benchmark gate stays on: no model in CI
+          docker compose -p mf2-ci up -d --build mongo redis minio web worker backup
+      - run: timeout 180 sh -c 'until curl -fs http://localhost:3100/api/ready; do sleep 3; done'
+      - run: node --test --test-name-pattern="isolation|roles|webhooks|concurrent|idempotent|governance|agency|refund|fulfilment|onboarding|catalogue|VAT" tests/e2e.test.js # no model in CI
+      - run: npm run test:admin
+      - run: npm run test:isolation # every write address with the ids of another shop
+      - run: npm run test:meta # every call to Meta, against a fake Graph API; messages and catalogue of two shops
+      - run: node --test --test-concurrency=1 --test-name-pattern="branch rights|rights:|exports are|private files|two-step|approvals have|returns: the condition|calendar:|several pictures|a parcel is cancelled" tests/regression.test.js
+      - run: node --test --test-concurrency=1 --test-name-pattern="reads|bulk scheduling|webhook burst|60 orders" tests/load.test.js

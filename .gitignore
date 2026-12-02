@@ -1,0 +1,23 @@
+node_modules/
+.env
+uploads/*
+!uploads/.gitkeep
+
+# secrets: only .env.example belongs in git
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*credentials*.json
+secrets/
+
+# made by tools
+*.log
+*.tmp
+coverage/
+dist/
+backups/
+backup-*.gz
+files-*.tgz
+n8n-*.sql.gz

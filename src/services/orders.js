@@ -1,0 +1,437 @@
+// Orders (SRS 9.7): creating, pricing and moving through statuses. All money maths happens here, never in the AI.
+const { Order, Product, Organization, Counter, Conversation, Promotion, TaxRule, PriceList, Customer, Segment } = require("../models");
+const { fail } = require("../lib/errors");
+const { normalizePhone, isValidPhone, taka } = require("../lib/utils");
+const M = require("../lib/money");
+const { notify } = require("../lib/notify");
+const { findZone, canonicalDistrict } = require("../lib/places");
+const { emit } = require("../platform/events");
+const { audit } = require("../platform/audit");
+const stock = require("./stock");
+const messenger = require("./messenger");
+const taxonomy = require("./taxonomy");
+const time = require("../lib/time");
+
+const STATUS_LABEL = { draft: "Draft", pending: "To call", confirmed: "Confirmed", processing: "Processing", packed: "Packed", shipped: "Shipped", partially_fulfilled: "Partly sent", delivered: "Delivered", completed: "Completed", on_hold: "On hold", returned: "Returned", cancelled: "Cancelled" };
+
+// Which status can follow which (FR-COM-ORD-01)
+const NEXT = {
+  draft: ["pending", "cancelled"],
+  pending: ["confirmed", "on_hold", "cancelled"],
+  on_hold: ["pending", "confirmed", "cancelled"],
+  confirmed: ["processing", "packed", "on_hold", "cancelled"],
+  processing: ["packed", "on_hold", "cancelled"],
+  packed: ["shipped", "partially_fulfilled", "cancelled"],
+  partially_fulfilled: ["shipped", "delivered", "returned"],
+  shipped: ["delivered", "returned"],
+  delivered: ["completed", "returned"],
+  completed: ["returned"],
+  returned: [],
+  cancelled: [],
+};
+const NOT_SENT = ["draft", "pending", "on_hold", "confirmed", "processing", "packed"];
+const AFTER_CONFIRM = ["confirmed", "processing", "packed", "shipped", "partially_fulfilled", "delivered", "completed"];
+
+const DEFAULTS = { reserveMinutes: 2880, deductAt: "confirm", highValueOver: 20000, codVerify: false, duplicateHours: 48, returnDays: 7, refundApproval: true, refundMfaOver: 5000, riskHold: ["High", "Critical"] };
+async function policy(org) {
+  const o = await Organization.findById(org).select("commerce zones orderPrefix ai currency name").lean();
+  return { ...DEFAULTS, ...(o?.commerce || {}), org: o || {} };
+}
+
+// Messages the customer gets on Messenger / Instagram / WhatsApp / the website when the order moves.
+// Meta only allows them within 24 hours of the customer's last message (message tags for later updates were
+// switched off by Meta in 2026), so the order history says whether the customer got it.
+const itemsText = (o) => o.items.map((i) => `• ${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty}`).join("\n");
+const toPay = (o) => o.paymentMethod === "COD" && !o.paid;
+const CUSTOMER_MESSAGE = {
+  confirmed: (o, shop) => `✅ আপনার অর্ডার #${o.orderNo} কনফার্ম হয়েছে!\n${itemsText(o)}\nমোট: ${taka(o.total)}${toPay(o) ? " (ক্যাশ অন ডেলিভারি)" : ""}${shop.deliveryTime ? `\nডেলিভারি: ${shop.deliveryTime}` : ""}\nধন্যবাদ 🙏`,
+  shipped: (o) => `🚚 আপনার অর্ডার #${o.orderNo} পাঠানো হয়েছে${o.courierName ? ` (${o.courierName})` : ""}।${o.trackingNo ? `\nট্র্যাকিং নম্বর: ${o.trackingNo}` : ""}${toPay(o) ? `\nপার্সেল নেওয়ার সময় ${taka(M.sub(o.total, o.paidAmount || 0))} দিতে হবে।` : ""}`,
+  delivered: (o) => `📦 আপনার অর্ডার #${o.orderNo} ডেলিভারি হয়েছে। আমাদের সাথে কেনাকাটার জন্য ধন্যবাদ! কোনো সমস্যা হলে এখানেই জানাবেন 🙏`,
+};
+
+// Same phone + same products in an order that is still going = probably ordered twice (FR-COM-ORD-03)
+const ACTIVE = ["pending", "on_hold", "confirmed", "processing", "packed", "shipped"];
+const itemsKey = (items) => items.map((i) => `${i.productId}:${i.variantId || ""}`).sort().join("|");
+async function findDouble(org, phone, lines, hours) {
+  const recent = await Order.find({ organizationId: org, phone, status: { $in: ACTIVE }, createdAt: { $gte: new Date(Date.now() - hours * 3600e3) } })
+    .select("orderNo items createdAt").sort({ createdAt: -1 }).lean();
+  return recent.find((o) => itemsKey(o.items) === itemsKey(lines)) || null;
+}
+const localTime = (d, tz) => time.show(d, tz, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+async function nextOrderNo(org) {
+  const c = await Counter.findOneAndUpdate({ _id: `order:${org}` }, { $inc: { seq: 1 } }, { upsert: true, new: true });
+  const o = await Organization.findById(org).select("orderPrefix").lean();
+  return `${o?.orderPrefix || "ORD-"}${100000 + c.seq}`;
+}
+
+/* ---------- prices ---------- */
+// Wholesale / special price lists (FR-COM-CAT-01): the best row whose minimum quantity is reached
+async function priceLists(org, tier) {
+  const lists = await PriceList.find({ organizationId: org, active: true, kind: { $in: [tier || "retail", "all"] } }).lean();
+  return (productId, variantId, qty) => {
+    const rows = lists.flatMap((l) => l.rows || []).filter((r) => r.productId === productId && (!r.variantId || r.variantId === variantId) && qty >= (Number(r.minQty) || 1));
+    return rows.length ? Math.min(...rows.map((r) => Number(r.price))) : null;
+  };
+}
+
+// A promotion code, or the best automatic one. Returns { promotion, amount } or null.
+async function findPromotion(org, { code, subtotal, phone, aiOnly = false }) {
+  const now = new Date();
+  const q = { organizationId: org, status: "active", $and: [{ $or: [{ startsAt: null }, { startsAt: { $lte: now } }] }, { $or: [{ endsAt: null }, { endsAt: { $gte: now } }] }] };
+  if (code) q.code = String(code).trim().toUpperCase(); else if (!aiOnly) return null;
+  if (aiOnly) q.aiMayOffer = true;
+  const customer = phone ? await Customer.findOne({ organizationId: org, phone }).lean() : null;
+  let best = null;
+  for (const p of await Promotion.find(q).lean()) {
+    if (M.cmp(subtotal, p.minSubtotal || 0) < 0) continue;
+    if (p.usageLimit && p.uses >= p.usageLimit) continue;
+    if (p.perCustomer && phone && (await Order.countDocuments({ organizationId: org, phone, promoCode: p.code, status: { $ne: "cancelled" } })) >= p.perCustomer) continue;
+    if (p.segment && !(customer && (await inSegment(org, p.segment, customer)))) continue;
+    let amount = p.kind === "percent" ? M.percent(subtotal, p.value) : p.value;
+    if (p.maxDiscount) amount = M.clamp(amount, 0, p.maxDiscount);
+    amount = M.clamp(amount, 0, subtotal);
+    if (!best || amount > best.amount) best = { promotion: p, amount };
+  }
+  if (code && !best) throw fail(400, "This code can't be used for this order");
+  return best;
+}
+async function inSegment(org, name, customer) {
+  const s = await Segment.findOne({ organizationId: org, name }).lean();
+  return s ? require("./crm").matchesSegment(customer, s.rules) : false;
+}
+
+// Prices, delivery fee, tax and total for a list of items + address. Used by the order form preview too.
+async function priceOrder(org, { items = [], address, district, discount = 0, promoCode = "", phone = "", tier = "", aiOnly = false, autoPromo = false }) {
+  const products = await Product.find({ organizationId: org, _id: { $in: items.map((i) => String(i.productId)) } }).lean();
+  const priceFor = await priceLists(org, tier);
+  const lines = await stock.withBundles(org, items.map((i) => stock.resolveLine(products, i, { priceFor })));
+  const subtotal = lines.reduce((sum, l) => M.add(sum, M.mul(l.price, l.qty)), 0);
+  const [org_, rules] = await Promise.all([Organization.findById(org).select("zones currency").lean(), TaxRule.find({ organizationId: org, active: true }).lean()]);
+  const zone = findZone(org_?.zones, { address, district });
+  const deliveryFee = zone.freeOver && subtotal >= zone.freeOver ? 0 : zone.fee;
+  const promo = promoCode || autoPromo ? await findPromotion(org, { code: promoCode, subtotal, phone, aiOnly: aiOnly || (autoPromo && !promoCode) }) : null;
+  const disc = M.clamp(M.add(Number(discount) || 0, promo?.amount || 0), 0, subtotal);
+
+  // VAT: per rule, on the lines it covers, after their share of the discount. Inclusive rules are only shown.
+  const weights = lines.map((l) => M.toMinor(M.mul(l.price, l.qty)));
+  const shares = M.split(disc, weights);
+  const taxLines = rules.map((r) => {
+    const base = lines.reduce((s, l, i) => (!r.category || r.category === l.taxCategory ? M.add(s, M.sub(M.mul(l.price, l.qty), shares[i])) : s), 0);
+    const amount = r.inclusive ? M.fromMinor(Math.round((M.toMinor(base) * r.percent) / (100 + r.percent))) : M.percent(base, r.percent);
+    return { name: r.name, percent: r.percent, base, amount, inclusive: !!r.inclusive };
+  }).filter((t) => t.amount > 0);
+  const tax = taxLines.filter((t) => !t.inclusive).reduce((s, t) => M.add(s, t.amount), 0);
+  return { lines, subtotal, deliveryFee, discount: disc, promo, promoCode: promo?.promotion.code || "", tax, taxLines, currency: org_?.currency || "BDT", total: M.sub(M.add(subtotal, deliveryFee, tax), disc), zone, weightKg: lines.reduce((s, l) => s + l.weightKg * l.qty, 0) };
+}
+
+/* ---------- create ---------- */
+// input: { customerName, phone, address, district, items:[{productId, variantId, qty}], paymentMethod, discount, promoCode, notes,
+//          source, conversationId, psid, idemKey, allowDouble, branchId, warehouseId, attribution }
+async function createOrder(org, input, by) {
+  if (input.idemKey) {
+    const existing = await Order.findOne({ organizationId: org, idemKey: input.idemKey });
+    if (existing) return existing;
+  }
+  const rules = await policy(org);
+  const phone = normalizePhone(input.phone);
+  const customerName = String(input.customerName || "").trim();
+  const address = String(input.address || "").trim();
+  if (!customerName) throw fail(400, "Customer name is required");
+  if (!isValidPhone(phone)) throw fail(400, "Enter a valid phone number like 01712345678");
+  if (address.length < 6) throw fail(400, "Write the full delivery address");
+  if (!input.items?.length) throw fail(400, "Add at least one product");
+
+  // The AI may never give discounts of its own; only approved promotions (FR-COM-SA-03)
+  const manual = input.source === "manual" || !input.source;
+  const price = await priceOrder(org, { items: input.items, address, district: input.district, discount: manual ? input.discount : 0, promoCode: input.promoCode, phone, tier: input.tier, aiOnly: !manual && !!input.promoCode });
+
+  // Regulated products (prescription, pharmacist): the order can't be confirmed before the rule is met (FR-DYN-02)
+  const blocks = await taxonomy.orderBlocks(org, price.lines.map((l) => l.productId), phone);
+
+  // Ordered twice? The shop is asked first ("create anyway?"); orders from chats are only marked, the shop sees it on the call
+  const double = await findDouble(org, phone, price.lines, rules.duplicateHours);
+  if (double && manual && !input.allowDouble) {
+    throw fail(409, `${customerName} (${phone}) already has an order with the same products: #${double.orderNo} (${localTime(double.createdAt, await time.tzOf(org))}).`, "DOUBLE_ORDER");
+  }
+
+  const orderNo = await nextOrderNo(org);
+  const held = await stock.reserveAll(org, price.lines, { orderNo, minutes: rules.reserveMinutes, warehouseId: input.warehouseId || null });
+  if (!held.ok) {
+    const line = held.line || price.lines[0];
+    throw fail(409, `Not enough stock for ${line.label || line.name}${line.variantName ? " · " + line.variantName : ""}`, "NO_STOCK");
+  }
+
+  let order;
+  try {
+    const customer = await require("./crm").fromOrder(org, { name: customerName, phone, address, district: price.zone.district, psid: input.psid, conversationId: input.conversationId, source: input.source || "manual" });
+    order = await Order.create({
+      organizationId: org, orderNo, status: "pending", stockState: "reserved", reserveUntil: rules.reserveMinutes ? new Date(Date.now() + rules.reserveMinutes * 60e3) : null,
+      customerName, phone, address, district: price.zone.district, zone: price.zone.zone, customerId: customer?._id || null, branchId: input.branchId || null, warehouseId: input.warehouseId || null,
+      items: price.lines.map(({ available, always, taxCategory, weightKg, ...l }) => l),
+      subtotal: price.subtotal, deliveryFee: price.deliveryFee, discount: price.discount, promoCode: price.promoCode, tax: price.tax, taxLines: price.taxLines, currency: price.currency, total: price.total, weightKg: price.weightKg,
+      paymentMethod: ["COD", "bKash", "Nagad", "Card", "Bank transfer"].includes(input.paymentMethod) ? input.paymentMethod : "COD",
+      source: input.source || "manual", conversationId: input.conversationId || null, psid: input.psid || null, idemKey: input.idemKey || null, attribution: input.attribution || customer?.touches?.[0] || null,
+      duplicateOf: double?.orderNo || null, duplicateOfId: double?._id || null,
+      notes: String(input.notes || "").slice(0, 1000),
+      holdReason: blocks.length ? blocks.map((b) => `${b.name} ${b.reason}`).join("; ") : "",
+      history: [{ status: "pending", by, note: double ? `Order created · ⚠️ maybe the same as #${double.orderNo}` : "Order created" }],
+    });
+  } catch (e) {
+    await stock.release(org, price.lines, orderNo);
+    if (e.code === 11000 && input.idemKey) return Order.findOne({ organizationId: org, idemKey: input.idemKey }); // the same cart was sent twice at once
+    throw e;
+  }
+  if (price.promo) await Promotion.updateOne({ _id: price.promo.promotion._id, organizationId: org }, { $inc: { uses: 1 } });
+
+  // Risk score, then the things that need a person: a hold, or an approval for a high value
+  const risk = await require("./risk").assess(org, order).catch((e) => { console.warn("risk:", e.message); return null; });
+  if (risk) order.risk = { score: risk.score, level: risk.level, factors: risk.factors, assessmentId: risk._id };
+  const hold = [];
+  if (risk && rules.riskHold.includes(risk.level)) hold.push(`${risk.level} risk (${risk.score}): waiting for review`);
+  if (rules.highValueOver && M.cmp(order.total, rules.highValueOver) > 0) {
+    const approval = await require("../platform/approvals").request(org, { kind: "order_high_value", refId: order._id, title: `High-value order #${orderNo}`, summary: `${customerName} · ${taka(order.total)}`, amount: order.total, needs: "orders.approve" });
+    order.approvalId = approval._id;
+    hold.push(`Total is above ${taka(rules.highValueOver)}: waiting for approval`);
+  }
+  if (blocks.length) hold.push(order.holdReason);
+  if (hold.length) {
+    order.status = "on_hold";
+    order.holdReason = hold.join(" · ");
+    order.history.push({ status: "on_hold", by: "system", note: order.holdReason });
+    order.reserveUntil = null; // a person decides, so the time doesn't run
+  }
+  await order.save();
+
+  if (order.status === "on_hold") {
+    await notify(org, `⏸ Order #${orderNo} is on hold`, order.holdReason, "risk");
+    await emit(org, "order.held", { orderId: order._id, orderNo, level: risk?.level, reason: order.holdReason }, { id: `held:${order._id}` });
+  } else if (!manual) {
+    await notify(org, `🛒 New order #${orderNo} · ${taka(order.total)}`, `${customerName}: ${order.items.map((i) => `${i.name}${i.variantName ? ` (${i.variantName})` : ""} ×${i.qty}`).join(", ")}. Call to confirm.`, "orders?status=pending");
+  }
+  await emit(org, "order.created", { orderId: order._id, orderNo, total: order.total, source: order.source }, { id: `created:${order._id}` });
+  if (order.status === "pending" && input.confirmed && !(rules.codVerify && order.paymentMethod === "COD")) return changeStatus(org, order._id, "confirmed", { by, quiet: true, tell: false });
+  return order;
+}
+
+/* ---------- status ---------- */
+// What stops an order from being confirmed. A person with the right permission can release a hold (routes/orders.js).
+async function confirmProblems(org, order, rules) {
+  const out = [];
+  const blocks = await taxonomy.orderBlocks(org, order.items.map((i) => i.productId), order.phone);
+  out.push(...blocks.map((b) => `${b.name} ${b.reason}`));
+  if (order.approvalId) {
+    const { Approval } = require("../models");
+    const a = await Approval.findOne({ _id: order.approvalId, organizationId: org }).lean();
+    if (a?.status === "pending") out.push("the high-value order is not approved yet");
+    if (a?.status === "rejected") out.push("the high-value order was rejected");
+  }
+  if (order.risk && rules.riskHold.includes(order.risk.level)) {
+    const { RiskAssessment } = require("../models");
+    const r = await RiskAssessment.findOne({ _id: order.risk.assessmentId, organizationId: org }).lean();
+    if (r && r.decision !== "release") out.push(`${order.risk.level} risk needs a review first`);
+  }
+  if (rules.codVerify && order.paymentMethod === "COD" && !order.codVerified) out.push("cash on delivery is not verified yet (call the customer, then press Verified)");
+  return out;
+}
+
+// Takes the stock out of the shop when the policy says so
+async function deductIfDue(org, order, moment, rules) {
+  if (order.stockState !== "reserved") return;
+  const due = moment === "ship" || rules.deductAt === moment || (moment === "paid" && rules.deductAt === "confirm" && AFTER_CONFIRM.includes(order.status));
+  if (!due) return;
+  const claimed = await Order.updateOne({ _id: order._id, organizationId: org, stockState: "reserved" }, { $set: { stockState: "deducted", reserveUntil: null } });
+  if (!claimed.modifiedCount) return;
+  order.stockState = "deducted";
+  order.reserveUntil = null;
+  await stock.deduct(org, order.items.filter((l) => l.variantId).map((l) => l.toObject?.() || l), order.orderNo, moment === "ship" ? "order_ship" : "order_deduct");
+}
+
+// Moves an order to a new status and updates stock. options: { by, note, courierName, trackingNo, items, force }
+async function changeStatus(org, orderId, to, options = {}) {
+  const order = await Order.findOne({ _id: orderId, organizationId: org });
+  if (!order) throw fail(404, "Order not found");
+  const from = order.status;
+  if (!(NEXT[from] || []).includes(to)) throw fail(400, `Can't change ${STATUS_LABEL[from] || from} to ${STATUS_LABEL[to] || to}`);
+  if (to === "cancelled" && !String(options.note || "").trim()) throw fail(400, "Write why the order is cancelled");
+  if (to === "on_hold" && !String(options.note || "").trim()) throw fail(400, "Write why the order is on hold");
+  const rules = await policy(org);
+  if (to === "confirmed") {
+    const problems = await confirmProblems(org, order, rules);
+    if (problems.length) throw fail(409, `Can't confirm yet: ${problems.join("; ")}`, "ORDER_BLOCKED");
+  }
+
+  // Claim the change first, so two clicks can't apply it twice
+  const claimed = await Order.updateOne({ _id: order._id, organizationId: org, status: from }, { $set: { status: to } });
+  if (!claimed.modifiedCount) throw fail(409, "This order was just changed. Refresh and try again.");
+  order.status = to;
+
+  const lines = order.items.filter((l) => l.variantId).map((l) => l.toObject?.() || l);
+  if (to === "cancelled" && NOT_SENT.includes(from)) {
+    if (order.stockState === "reserved") await stock.release(org, lines, order.orderNo);
+    else if (order.stockState === "deducted") await stock.restore(org, lines, order.orderNo, order.warehouseId);
+    order.stockState = "released";
+  }
+  if (to === "confirmed") await deductIfDue(org, order, "confirm", rules);
+  if (["shipped", "partially_fulfilled"].includes(to)) await deductIfDue(org, order, "ship", rules);
+  // A parcel that comes back is inspected before it can be sold again (9.8 rules 4 and 5)
+  if (to === "returned" && !options.inspected) {
+    for (const l of lines.flatMap(stock.partsOf)) await stock.moveUnsellable(org, l, "quarantine", l.qty, { orderNo: order.orderNo, reason: "return_received", warehouseId: order.warehouseId, by: options.by });
+    await require("./returns").openForOrder(org, order, { by: options.by, reason: options.note || "Parcel came back" });
+  }
+  if (["shipped", "partially_fulfilled"].includes(to)) {
+    if (options.courierName) order.courierName = String(options.courierName).slice(0, 60);
+    if (options.trackingNo) order.trackingNo = String(options.trackingNo).slice(0, 60);
+    if (to === "partially_fulfilled") order.fulfilled = (options.items || []).map((i) => ({ variantId: i.variantId, qty: Number(i.qty) || 0 }));
+  }
+  if (to === "delivered") {
+    order.deliveredAt = new Date();
+    if (order.paymentMethod === "COD" && !order.paid) await require("./payments").recordCod(org, order, options.by || "system"); // the courier collected it
+  }
+  if (to === "completed") order.completedAt = new Date();
+  if (from === "on_hold" && to !== "cancelled") order.holdReason = "";
+  if (to === "on_hold") order.holdReason = String(options.note).slice(0, 300);
+  order.history.push({ status: to, by: options.by || "system", note: options.note || "" });
+  const saved = await saveStatus(order);
+  if (to === "cancelled" || to === "returned" || to === "delivered" || to === "completed") await require("./crm").recount(org, order.phone).catch((e) => console.warn("crm:", e.message));
+
+  // Message the customer, and write in the history whether it reached them
+  const told = options.tell === false ? null : await tellCustomer(org, order, to);
+  if (told) await Order.updateOne({ _id: order._id, organizationId: org }, { $set: { [`history.${saved.history.length - 1}.note`]: [options.note, told.note].filter(Boolean).join(" · ") } });
+  // Confirmed: create it on the shop's website too (WooCommerce / Shopify), when one is connected
+  if (to === "confirmed") await require("./storeSync").pushOrder(org, order).catch((e) => console.warn("website order:", e.message));
+  await audit(org, `order.${to}`, { entity: "Order", entityId: order._id, summary: `#${order.orderNo}: ${from} → ${to}`, before: { status: from }, after: { status: to, note: options.note }, actor: options.by });
+  const EVENT = { confirmed: "order.confirmed", shipped: "order.shipped", delivered: "order.delivered", cancelled: "order.cancelled", completed: "order.completed", returned: "order.returned" };
+  if (EVENT[to]) await emit(org, EVENT[to], { orderId: order._id, orderNo: order.orderNo, phone: order.phone, total: order.total, conversationId: order.conversationId, told: told?.sent || false }, { id: `${to}:${order._id}` });
+  return { ...saved, told };
+}
+async function saveStatus(order) {
+  order.markModified("history");
+  await order.save();
+  return order.toObject();
+}
+
+// Returns null when there is nothing to send (no chat with this customer), otherwise { sent, note }
+async function tellCustomer(org, order, status) {
+  if (!CUSTOMER_MESSAGE[status] || !order.conversationId) return null;
+  const conv = await Conversation.findOne({ _id: order.conversationId, organizationId: org });
+  if (!conv) return null;
+  if (!messenger.canReply(conv)) return { sent: false, note: "customer not messaged: no message from them in the last 24 hours" };
+  const shop = (await Organization.findById(org).select("ai").lean())?.ai || {};
+  const msg = await messenger.reply(org, conv, "ai", CUSTOMER_MESSAGE[status](order, shop));
+  await conv.save();
+  return msg.error ? { sent: false, note: `customer not messaged: ${msg.error}` } : { sent: true, note: `💬 customer told on ${conv.channel}` };
+}
+
+// Change customer details / items / notes. Anything that changes the total is calculated again (only before packing).
+async function editOrder(org, orderId, changes, by = "") {
+  const order = await Order.findOne({ _id: orderId, organizationId: org });
+  if (!order) throw fail(404, "Order not found");
+  const early = ["draft", "pending", "on_hold", "confirmed", "processing"].includes(order.status);
+  if ("notes" in changes) order.notes = String(changes.notes || "").slice(0, 1000);
+  if ("paymentMethod" in changes && ["COD", "bKash", "Nagad", "Card", "Bank transfer"].includes(changes.paymentMethod)) order.paymentMethod = changes.paymentMethod;
+  const details = ["customerName", "phone", "address", "district", "discount", "items", "promoCode"].filter((k) => k in changes);
+  if (details.length && !early) throw fail(400, "Customer details can only change before the order is packed");
+  if (changes.customerName) order.customerName = String(changes.customerName).trim();
+  if (changes.phone) {
+    const p = normalizePhone(changes.phone);
+    if (!isValidPhone(p)) throw fail(400, "Invalid phone number");
+    order.phone = p;
+  }
+  if (changes.items) {
+    if (order.stockState !== "reserved") throw fail(400, "The products can't change after the stock was taken out. Cancel and make a new order.");
+    if (!changes.items.length) throw fail(400, "Add at least one product");
+  }
+  if (changes.address || changes.district || "discount" in changes || "promoCode" in changes || changes.items) {
+    if (changes.address) order.address = String(changes.address).trim();
+    const items = changes.items || order.items.map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty }));
+    const own = "discount" in changes ? Number(changes.discount) || 0 : order.promoCode ? 0 : order.discount;
+    const price = await priceOrder(org, { items, address: order.address, district: canonicalDistrict(changes.district) || order.district, discount: own, promoCode: "promoCode" in changes ? changes.promoCode : order.promoCode, phone: order.phone });
+    if (changes.items) {
+      // the new lines are held first, so the customer never loses the units in between
+      const rules = await policy(org);
+      const temp = `${order.orderNo}#${Date.now()}`;
+      await stock.release(org, order.items.map((l) => l.toObject()), order.orderNo);
+      const held = await stock.reserveAll(org, price.lines, { orderNo: temp, orderId: order._id, minutes: rules.reserveMinutes, warehouseId: order.warehouseId });
+      if (!held.ok) {
+        await stock.reserveAll(org, order.items.map((l) => l.toObject()), { orderNo: order.orderNo, orderId: order._id, minutes: rules.reserveMinutes });
+        throw fail(409, `Not enough stock for ${held.line?.label || "one of the products"}`, "NO_STOCK");
+      }
+      const { StockReservation } = require("../models");
+      await StockReservation.updateMany({ organizationId: org, orderNo: temp }, { orderNo: order.orderNo });
+      order.items = price.lines.map(({ available, always, taxCategory, weightKg, ...l }) => l);
+    }
+    Object.assign(order, { district: price.zone.district, zone: price.zone.zone, subtotal: price.subtotal, deliveryFee: price.deliveryFee, discount: price.discount, promoCode: price.promoCode, tax: price.tax, taxLines: price.taxLines, total: price.total, weightKg: price.weightKg });
+    order.history.push({ status: order.status, by, note: `Order changed: total ${taka(price.total)}` });
+  }
+  // A cheap order made expensive needs the same approval as an expensive one
+  const limit = (await policy(org)).highValueOver;
+  if (early && details.length && limit && M.cmp(order.total, limit) > 0) {
+    const { Approval } = require("../models");
+    const known = order.approvalId ? await Approval.findOne({ _id: order.approvalId, organizationId: org }).lean() : null;
+    if (!known || known.status === "rejected" || M.cmp(order.total, known.amount || 0) > 0) {
+      const approval = await require("../platform/approvals").request(org, { kind: "order_high_value", refId: order._id, title: `High-value order #${order.orderNo}`, summary: `${order.customerName} · ${taka(order.total)} (changed by ${by || "staff"})`, amount: order.total, needs: "orders.approve" });
+      order.approvalId = approval._id;
+      if (order.status !== "draft") Object.assign(order, { status: "on_hold", holdReason: `Total is above ${taka(limit)}: waiting for approval`, reserveUntil: null });
+      order.history.push({ status: order.status, by: "system", note: `Total is above ${taka(limit)}: waiting for approval` });
+    }
+  }
+  await order.save();
+  if ("paid" in changes) await require("./payments").setPaidByHand(org, order, !!changes.paid, by);
+  return Order.findOne({ _id: order._id, organizationId: org }).lean();
+}
+
+// "Called, no answer": the order stays "To call", we count the tries so the shop knows when to give up
+async function noAnswer(org, id, by) {
+  const order = await Order.findOne({ _id: id, organizationId: org });
+  if (!order) throw fail(404, "Order not found");
+  if (order.status !== "pending") throw fail(400, "This order is already confirmed or closed");
+  order.callTries = (order.callTries || 0) + 1;
+  order.lastCallAt = new Date();
+  order.history.push({ status: "pending", note: `Called, no answer (${order.callTries})`, by });
+  await order.save();
+  return order.toObject();
+}
+
+async function verifyCod(org, id, by) {
+  const order = await Order.findOne({ _id: id, organizationId: org });
+  if (!order) throw fail(404, "Order not found");
+  order.codVerified = true;
+  order.history.push({ status: order.status, by, note: "☎️ COD verified with the customer" });
+  await order.save();
+  return order.toObject();
+}
+
+// A hold ends: a reviewer released it, the approval came, the prescription was verified
+async function tryRelease(org, orderId, by, note) {
+  const order = await Order.findOne({ _id: orderId, organizationId: org });
+  if (!order || order.status !== "on_hold") return null;
+  const rules = await policy(org);
+  const left = (await confirmProblems(org, order, rules)).filter((p) => !/COD|cash on delivery/i.test(p));
+  if (left.length) { order.holdReason = left.join(" · "); order.history.push({ status: "on_hold", by, note }); await order.save(); return order.toObject(); }
+  await Order.updateOne({ _id: order._id, organizationId: org, stockState: "reserved" }, { $set: { reserveUntil: rules.reserveMinutes ? new Date(Date.now() + rules.reserveMinutes * 60e3) : null } });
+  return changeStatus(org, orderId, "pending", { by, note, tell: false });
+}
+
+// Delivered orders are completed when the return time is over
+async function completeOld() {
+  const { runSystem, runTenant } = require("../lib/tenant");
+  const orgs = await runSystem(() => Organization.find({}).select("commerce.returnDays").lean());
+  let n = 0;
+  for (const o of orgs) n += await runTenant(o._id, async () => {
+    const due = await Order.find({ organizationId: o._id, status: "delivered", deliveredAt: { $lt: new Date(Date.now() - ((o.commerce?.returnDays ?? 7) + 1) * 86400e3), $ne: null } }).select("_id").limit(200).lean();
+    for (const d of due) await changeStatus(o._id, d._id, "completed", { by: "system", note: "Return time is over", tell: false }).catch(() => {});
+    return due.length;
+  });
+  return n;
+}
+
+async function invoiceNo(org, order) {
+  if (order.invoiceNo) return order.invoiceNo;
+  const c = await Counter.findOneAndUpdate({ _id: `invoice:${org}` }, { $inc: { seq: 1 } }, { upsert: true, new: true });
+  const n = `INV-${new Date().getFullYear()}-${String(c.seq).padStart(5, "0")}`;
+  await Order.updateOne({ _id: order._id, organizationId: org, invoiceNo: { $in: ["", null] } }, { invoiceNo: n });
+  return (await Order.findOne({ _id: order._id, organizationId: org }).select("invoiceNo").lean()).invoiceNo;
+}
+
+module.exports = { STATUS_LABEL, NEXT, ACTIVE, AFTER_CONFIRM, policy, priceOrder, findPromotion, createOrder, changeStatus, editOrder, noAnswer, verifyCod, deductIfDue, tryRelease, completeOld, invoiceNo, findDouble };

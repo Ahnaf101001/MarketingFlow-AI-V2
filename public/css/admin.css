@@ -1,0 +1,85 @@
+/* The Super Admin portal (body.admin-mode, set by js/app.js) and the way there from the workspace.
+   Its own colours: dark navy menu with a lime glow, whatever look the shop chose. */
+
+/* workspace -> portal: above the profile card */
+.to-admin { margin-top: auto; color: #b9f34b; font-weight: 600; }
+.to-admin:hover { background: rgba(185,243,75,.12); color: #cdf97a; }
+.to-admin:not([hidden]) + .me { margin-top: 10px; }
+.menu-light .to-admin { color: #527b13; }
+[hidden].to-admin, [hidden].to-workspace { display: none; }
+
+body.admin-mode {
+  --bg: #f3f5f9; --line: #e6eaf1; --ink: #172033; --muted: #5b677d;
+  --accent: #b9f34b; --accent-d: #a9e636; --on-accent: #17220a; --accent-soft: rgba(185,243,75,.2); --accent-ink: #b9f34b; --accent-text: #4d7411;
+  --side: #131a25; --side-ink: #a9b4c4; --side-strong: #fff; --side-line: rgba(255,255,255,.08); --side-tile: rgba(255,255,255,.06);
+  background: var(--bg);
+}
+.admin-mode aside { background: radial-gradient(360px 240px at 0 0, rgba(185,243,75,.17), transparent 70%), linear-gradient(180deg, #16202e, #0f1621); }
+.admin-mode .brand { font-weight: 800; }
+.admin-mode .logo { background: linear-gradient(160deg, #c8f65e, #a5e12f); color: #17220a; box-shadow: 0 6px 18px -4px rgba(185,243,75,.5); }
+.admin-mode aside .bell { display: none; }
+.admin-mode .nav-group { letter-spacing: .14em; padding-top: 4px; color: #8793a6; opacity: 1; }
+.admin-mode .nav.active { background: linear-gradient(90deg, rgba(185,243,75,.22), rgba(185,243,75,.08)); }
+.admin-mode .nav.active::before { background: #b9f34b; box-shadow: 0 0 12px rgba(185,243,75,.7); }
+.admin-mode .nav .count { background: #b9f34b; color: #17220a; }
+.admin-mode .me { margin-top: auto; }
+.admin-mode .me .avatar { background: linear-gradient(160deg, #c8f65e, #8ebf2b); color: #17220a; }
+.to-workspace { display: block; margin-top: 8px; padding: 9px; border-radius: 10px; background: rgba(255,255,255,.06); color: #cfd7e3; text-align: center; text-decoration: none; font-size: 12.5px; font-weight: 600; transition: background .15s, color .15s; }
+.to-workspace:hover { background: rgba(255,255,255,.13); color: #fff; }
+
+/* ---------- pages ---------- */
+.eyebrow { margin-bottom: 4px; font-size: 11px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.admin-mode .page-head h1 { color: #131a25; font-weight: 800; }
+.admin-mode .tab-box .page-head { margin-bottom: 14px; }
+.admin-mode .tab-box .page-head h1 { font-size: 18px; }
+.admin-mode .btn:not(.light, .danger, .dark) { background: linear-gradient(180deg, #c3f65c, #aee93b); color: #17220a; box-shadow: 0 2px 8px -2px rgba(142,191,43,.55); }
+.admin-mode .btn:not(.light, .danger, .dark):hover { background: #a9e636; }
+.admin-mode .btn.busy:not(.light, .danger, .dark) { color: transparent !important; }
+.admin-mode a.link, a.link { color: #1d5fc4; text-decoration: none; font-weight: 600; }
+a.link:hover { text-decoration: underline; }
+.admin-mode td a.link b { color: #172033; font-weight: 650; }
+.nowrap { flex-wrap: nowrap; }
+.admin-mode .filters select { width: auto; max-width: 220px; }
+.admin-mode .note.ok { background: #f3fadf; color: #3f5f0e; border-color: #d4eba0; }
+.admin-mode .page-head .row { flex-wrap: wrap; }
+.admin-mode .page-head input[type=month] { width: auto; }
+.admin-mode td .link { white-space: nowrap; }
+.admin-mode td:first-child .link { white-space: normal; }
+.admin-mode .kit-kv { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
+.quote { margin-top: 12px; }
+.admin-mode code { font-size: 12px; background: #f1f4f8; padding: 2px 6px; border-radius: 6px; overflow-wrap: anywhere; }
+
+.admin-kpis { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.admin-mode .kpi .label { font-size: 11px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; }
+.admin-kpis .value { font-size: 27px; }
+.kpi.k-good .value { color: #2b781a; } .kpi.k-bad .value { color: #dc2626; } .kpi.k-warn .value { color: #b45309; }
+.admin-two { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; margin-bottom: 16px; }
+.admin-two > .card { margin: 0 !important; display: flex; flex-direction: column; min-height: 270px; }
+.admin-two .empty { margin: auto; }
+.admin-mode .empty::before { background-color: #f3fadf; }
+.admin-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+.admin-rows .admin-row:first-child { border-top: 0; }
+.admin-bars { flex: 1; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 10px; min-height: 190px; margin-top: 8px; }
+.admin-bars > div { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 6px; min-width: 0; height: 190px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.admin-bars i { display: block; width: 100%; max-width: 46px; border-radius: 6px 6px 2px 2px; background: linear-gradient(180deg, #9fce3a, #6f9f1c); flex: none; }
+.admin-bars i { max-height: 140px; }
+
+.plan-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; }
+.plan-grid .card { margin: 0; display: flex; flex-direction: column; }
+.plan-grid .card > .row:last-child { margin-top: auto; padding-top: 14px; }
+.plan.off { opacity: .65; }
+.plan-price { font-size: 26px; font-weight: 800; letter-spacing: -.02em; margin: 6px 0; }
+.plan-price small { font-size: 13px; font-weight: 500; color: var(--muted); }
+.plan ul { margin: 12px 0; padding: 0; list-style: none; font-size: 13px; line-height: 1.9; }
+
+@media (max-width: 1500px) { .admin-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 1100px) { .admin-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } .admin-two { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 800px) {
+  .admin-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .admin-kpis .value { font-size: 22px; }
+  .admin-kpis > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .admin-mode .topbar { color: #131a25; }
+  .nowrap { flex-wrap: wrap; }
+  .admin-mode .filters select, .admin-mode .filters input { max-width: 100%; flex: 1 1 140px; min-width: 0; }
+  .admin-mode .tabbar .on i { background: rgba(185,243,75,.45); color: #3f5f0e; }
+}

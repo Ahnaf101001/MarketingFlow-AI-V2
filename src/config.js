@@ -1,0 +1,93 @@
+// Every setting from .env is read here, once. Other files import from this file.
+require("dotenv").config();
+
+const env = process.env;
+const PORT = Number(env.PORT) || 3000;
+
+const ENGINE = (env.ORCHESTRATION_ENGINE || "bullmq").toLowerCase();
+if (!["n8n", "bullmq"].includes(ENGINE)) throw new Error(`ORCHESTRATION_ENGINE must be "n8n" or "bullmq", not "${ENGINE}"`);
+
+module.exports = {
+  PORT,
+  DATABASE_URL: env.DATABASE_URL,
+  REDIS_URL: env.REDIS_URL || "",
+  // Your network's DNS sometimes can't resolve MongoDB Atlas "mongodb+srv" addresses.
+  // Default: Google DNS. Set DNS_SERVERS=system to use your computer's DNS instead (Docker needs "system").
+  DNS_SERVERS: env.DNS_SERVERS || "8.8.8.8,8.8.4.4",
+
+  // Super Admin: these emails see the Admin menu (comma separated). Example: SUPER_ADMIN_EMAILS=you@gmail.com
+  SUPER_ADMIN_EMAILS: String(env.SUPER_ADMIN_EMAILS || "").toLowerCase().split(",").map((e) => e.trim()).filter(Boolean),
+  SEED_ADMIN_PASSWORD: env.SEED_ADMIN_PASSWORD || "",
+  // Anyone can create an account only when this is "on". Otherwise the Super Admin creates accounts.
+  // (The very first account can always be created, so you can make your own.)
+  ALLOW_SIGNUP: env.ALLOW_SIGNUP === "on",
+  // Shown on the login page under "Forgot password?" (your WhatsApp / phone / email)
+  SUPPORT_CONTACT: env.SUPPORT_CONTACT || "",
+
+  // The first account that signs up takes over this workspace (keeps your old data)
+  DEFAULT_TENANT: env.DEFAULT_TENANT || "org_123",
+
+  // Which addresses in front of us may say who the visitor is (Express "trust proxy")
+  TRUST_PROXY: env.TRUST_PROXY || "loopback, linklocal, uniquelocal",
+
+  // Public https address of this server (Cloudflare tunnel / your domain). Needed for webhooks and photo/video posts.
+  PUBLIC_BASE_URL: (env.PUBLIC_BASE_URL || "").replace(/\/$/, ""),
+
+  // Encrypts Facebook tokens in the database. To change it: scripts/rotate-keys.js.
+  TOKEN_ENC_KEY: env.TOKEN_ENC_KEY || "",
+  TOKEN_ENC_KEYS_OLD: String(env.TOKEN_ENC_KEYS_OLD || "").split(",").map((k) => k.trim()).filter(Boolean), // only during a key rotation
+
+  // Calls per shop and minute to services outside (NFR-SCALE-03). 0 = no limit.
+  OUTBOUND: { meta: Number(env.OUTBOUND_META ?? 300), whatsapp: Number(env.OUTBOUND_WHATSAPP ?? 120), courier: Number(env.OUTBOUND_COURIER ?? 120), payment: Number(env.OUTBOUND_PAYMENT ?? 120), store: Number(env.OUTBOUND_STORE ?? 240), default: 120 },
+
+  META: {
+    APP_ID: env.FB_APP_ID,
+    APP_SECRET: env.FB_APP_SECRET,
+    REDIRECT_URI: env.FB_REDIRECT_URI || `${(env.PUBLIC_BASE_URL || `http://localhost:${env.WEB_PORT || PORT}`).replace(/\/$/, "")}/auth/facebook/callback`,
+    CONFIG_ID: env.FB_CONFIG_ID || "",
+    GRAPH_VERSION: env.FB_GRAPH_VERSION || "v23.0",
+    VERIFY_TOKEN: env.META_WEBHOOK_VERIFY_TOKEN || "",
+  },
+
+  // Self-hosted AI only. Models, order and limits live in the model registry (src/ai/registry.js, Super Admin → AI).
+  // There is deliberately no paid API key here: see src/ai/paidProvider.js (SRS 11.7).
+  AI: {
+    OLLAMA_URL: (env.OLLAMA_URL || "http://localhost:11434").replace(/\/$/, ""),
+    VLLM_URL: (env.VLLM_URL || "").replace(/\/$/, ""),
+    LLAMACPP_URL: (env.LLAMACPP_URL || "").replace(/\/$/, ""),
+    SERVER_MONTHLY_COST: Number(env.AI_SERVER_MONTHLY_COST) || 0,
+    // SRS AI-BENCH-04 / AC 26: with the gate on, a task uses a model only after its family passed the benchmark;
+    // until then it stays on rules, templates or people. Turn it off only to try things out.
+    BENCHMARK_GATE: env.AI_BENCHMARK_GATE !== "off",
+    // How long a request waits for its turn at a busy model: somebody in a chat, and everything else
+    CHAT_WAIT_MS: (Number(env.AI_CHAT_WAIT_SECONDS) || 40) * 1000,
+    WAIT_MS: (Number(env.AI_WAIT_SECONDS) || 150) * 1000,
+    VOICE_LANGUAGE: env.AI_VOICE_LANGUAGE ?? "bn",
+  },
+
+  S3: { ENDPOINT: env.S3_ENDPOINT || "", ACCESS_KEY: env.S3_ACCESS_KEY || "", SECRET_KEY: env.S3_SECRET_KEY || "", BUCKET: env.S3_BUCKET || "marketingflow-v2" },
+
+  // Who orders the steps of the workflows (SRS 12): "bullmq" = only this backend and its queue, without n8n (the default,
+  // the documented alternative of WF-LIC-01), or "n8n" (docs/N8N_LICENSING_AND_COMPLIANCE.md: licence first)
+  ORCHESTRATION_ENGINE: ENGINE,
+
+  N8N: {
+    WEBHOOK_URL: ENGINE === "n8n" ? env.N8N_WEBHOOK_URL || "" : "",
+    HEALTH_URL: ENGINE === "n8n" ? env.N8N_HEALTH_URL || "" : "",
+    TRIGGER_SECRET: env.N8N_TRIGGER_SECRET || "", // signs what we send to n8n
+    CALLBACK_SECRET: env.N8N_CALLBACK_SECRET || "", // signs what n8n sends back
+  },
+  // The test gateway and test courier, where no money and no parcel moves. Never on in production.
+  SANDBOX: env.SANDBOX_MODE === "on",
+  PAYMENT_WEBHOOK_SECRET: env.PAYMENT_WEBHOOK_SECRET || "",
+
+  SMTP: { HOST: env.SMTP_HOST || "", PORT: Number(env.SMTP_PORT) || 587, USER: env.SMTP_USER || "", PASS: env.SMTP_PASS || "", FROM: env.SMTP_FROM || "" },
+
+  LEGAL: {
+    BUSINESS_NAME: env.BUSINESS_NAME || "MarketingFlow AI",
+    SUPPORT_EMAIL: env.SUPPORT_EMAIL || "support@example.com",
+    BUSINESS_ADDRESS: env.BUSINESS_ADDRESS || "Dhaka, Bangladesh",
+  },
+
+  JOBS_ON: env.JOBS !== "off",
+};

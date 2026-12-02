@@ -1,0 +1,113 @@
+// A workspace = one business. All other data belongs to an organization.
+const { mongoose, Schema, newId, options } = require("./_base");
+
+const zoneSchema = new Schema(
+  { name: String, fee: Number, districts: [String], areas: [String], isDefault: Boolean, freeOver: { type: Number, default: 0 } },
+  { _id: false }
+);
+
+const organizationSchema = new Schema(
+  {
+    _id: { type: String, default: newId },
+    name: { type: String, required: true },
+    phone: { type: String, default: "" },
+    website: { type: String, default: "" }, // read by "AI Training"
+
+    // Set by the Super Admin (routes/admin.js). A suspended or expired shop can't open the
+    // dashboard and its AI stops answering customers.
+    plan: { type: String, default: "trial" }, // a Plan's key
+    expiresAt: { type: Date, default: null }, // null = no end date
+    suspended: { type: Boolean, default: false },
+    suspendReason: { type: String, default: "" },
+    graceDays: { type: Number, default: null }, // days it still works after expiresAt; null = the platform setting
+    limits: { type: Schema.Types.Mixed, default: null }, // instead of the plan's own limits, e.g. { pages: 5 }
+
+    // The shop's own Meta app (optional, services/metaApp.js). Empty = use the shared app from .env.
+    // { appId, appSecret (encrypted), configId, name, savedAt, webhookOk, webhookNote }
+    metaApp: { type: Schema.Types.Mixed, default: null },
+    logoUrl: { type: String, default: "" },
+    returnPolicy: { type: String, default: "" }, // printed on invoices
+    orderPrefix: { type: String, default: "ORD-" },
+    zones: { type: [zoneSchema], default: [] }, // empty = built-in Dhaka zones
+
+    // Where the shop works (SRS 22.1: Bangladesh by default)
+    timezone: { type: String, default: "Asia/Dhaka" },
+    currency: { type: String, default: "BDT" },
+    country: { type: String, default: "BD" },
+    uiLanguage: { type: String, default: "en" }, // en | bn
+    kind: { type: String, default: "business" }, // business | agency
+    agencyOrgId: { type: String, default: null }, // a client workspace: the agency that owns it
+    onboarded: { type: Boolean, default: false },
+    disconnectedAt: { type: Date, default: null },
+
+    // Order, stock, payment and return policies (SRS 9.7 - 9.11)
+    commerce: {
+      reserveMinutes: { type: Number, default: 2880 }, // a pending order holds stock this long
+      deductAt: { type: String, default: "confirm" }, // confirm | paid | ship
+      highValueOver: { type: Number, default: 20000 }, // order needs approval above this (0 = never)
+      codVerify: { type: Boolean, default: false },
+      duplicateHours: { type: Number, default: 48 },
+      returnDays: { type: Number, default: 7 },
+      returnNeedsProof: { type: Boolean, default: false },
+      returnConditions: { type: [String], default: ["unopened", "opened", "damaged", "wrong item"] }, // in what state an item may come back
+      refundApproval: { type: Boolean, default: true },
+      refundMfaOver: { type: Number, default: 5000 },
+      riskHold: { type: [String], default: ["High", "Critical"] },
+    },
+    // Who has to approve what (SRS 1.3 no. 5)
+    approvals: {
+      content: { type: Boolean, default: false },
+      adActivation: { type: Boolean, default: true },
+      adChange: { type: Boolean, default: true },
+      adSpendOver: { type: Number, default: 0 },
+      regulatedClaims: { type: Boolean, default: true },
+    },
+    support: {
+      slaMinutes: { type: Number, default: 30 },
+      failedAnswers: { type: Number, default: 2 },
+      departments: { type: [String], default: ["Sales", "Support", "Delivery", "Accounts"] },
+      escalateMinutes: { type: Number, default: 60 },
+    },
+
+    // AI sales agent (inbox)
+    widgetKey: { type: String, default: null, index: true }, // the website chat's public id (in the code the shop pastes)
+    widgetOn: { type: Boolean, default: true },
+    widgetColor: { type: String, default: "#5b47e0" },
+    // Numbers and limits the shop may choose
+    crm: {
+      dedupThreshold: { type: Number, default: 0.82 }, // how alike two names are before they are shown as duplicates (0.5 - 1)
+    },
+    analytics: {
+      engagement: { type: Schema.Types.Mixed, default: () => ({ parts: ["reactions", "comments", "shares", "saves"], per: "reach" }) },
+    },
+    security: {
+      requireMfa: { type: String, default: "off" }, // off | admins | everyone: who needs two-step login here
+    },
+    ai: {
+      enabled: { type: Boolean, default: true },
+      autoConfirm: { type: Boolean, default: true }, // AI orders start as "confirmed" instead of "pending"
+      tone: { type: String, default: "friendly" },
+      handoffBelow: { type: Number, default: 60 }, // hand chat to a human when AI confidence is below this %
+      knowledge: { type: String, default: "" }, // policies, FAQ, size chart: the only facts the AI may use
+      deliveryTime: { type: String, default: "24-48 hours inside Dhaka, 3-5 days outside" },
+      handoffMessage: { type: String, default: "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে উত্তর দেবেন 🙏" },
+      followUp: { type: Boolean, default: true }, // remind a customer once who stopped in the middle of an order
+      viaN8n: { type: Boolean, default: false }, // the n8n AI Agent writes the answers (through our AI Gateway)
+      introOn: { type: Boolean, default: true }, // the AI says once, at the start of a new chat, that it is an AI
+      introText: { type: String, default: "" }, // empty = the built-in text ({shop} = shop name)
+    },
+
+    // Facebook comment engine
+    comments: {
+      autoReply: { type: Boolean, default: true }, // public reply under the comment
+      sendDm: { type: Boolean, default: true }, // private reply (Messenger) for buying questions
+      delaySec: { type: Number, default: 30 },
+      needApproval: { type: Boolean, default: false }, // replies wait in "Approval" until you send them
+      hideSpam: { type: Boolean, default: false },
+      blockedWords: { type: [String], default: [] },
+    },
+  },
+  options
+);
+
+module.exports = mongoose.model("Organization", organizationSchema);

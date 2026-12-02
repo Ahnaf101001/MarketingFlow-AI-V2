@@ -1,0 +1,56 @@
+{
+  "name": "marketingflow-ai",
+  "version": "4.0.0",
+  "private": true,
+  "description": "AI sales inbox, orders, inventory and Facebook/Instagram publishing for Bangladeshi F-commerce shops",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "worker": "node worker.js",
+    "lint": "eslint .",
+    "check:paid-ai": "node scripts/check-paid-ai.js",
+    "test:unit": "node --test tests/unit.test.js",
+    "test:e2e": "node --test --test-concurrency=1 tests/e2e.test.js",
+    "test": "npm run lint && npm run check:paid-ai && npm run test:unit",
+    "test:admin": "node --test --test-concurrency=1 tests/admin.test.js",
+    "test:regression": "node --test --test-concurrency=1 tests/regression.test.js",
+    "test:resilience": "node --test tests/resilience.test.js",
+    "test:isolation": "node --test --test-concurrency=1 tests/isolation.test.js",
+    "test:meta": "docker exec mf2-worker node --test --test-concurrency=1 tests/meta.test.js",
+    "test:llamacpp": "node --test --test-concurrency=1 tests/llamacpp.test.js",
+    "test:load": "node --test --test-concurrency=1 tests/load.test.js",
+    "test:bullmq": "node --test --test-concurrency=1 tests/bullmq.test.js",
+    "test:n8n": "node --test --test-concurrency=1 tests/n8n.test.js",
+    "n8n:build": "node scripts/build-n8n.js",
+    "seed": "node scripts/seed-products.js",
+    "seed:demo": "docker exec mf2-worker node scripts/seed-demo.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "bullmq": "^6.7.10",
+    "dotenv": "^16.4.5",
+    "exceljs": "^4.4.0",
+    "express": "^4.22.3",
+    "ioredis": "^6.1.0",
+    "mammoth": "^1.13.0",
+    "mongoose": "^8.9.0",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.1",
+    "puppeteer-core": "^25.19.0",
+    "unpdf": "^2.2.3",
+    "web-push": "^3.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.14.0"
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "^11.1.1"
+    }
+  }
+}

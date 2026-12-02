@@ -1,0 +1,74 @@
+/* =====================================================================
+   Movement (js/motion.js says when). Only opacity, transform, shadow and colour move, so nothing shifts on the page.
+   Everything is off for people who ask their device for less movement (end of the file).
+     1. pages, cards, rows appear      4. pop-ups
+     2. numbers, bars, progress        5. loading shapes
+     3. hover and press                6. less movement
+   ===================================================================== */
+:root { --ease: cubic-bezier(.2, .8, .2, 1); }
+
+/* ---------- 1. pages, cards, rows appear one after another ---------- */
+@keyframes mf-up { from { opacity: 0; transform: translateY(10px); } }
+@keyframes mf-in { from { opacity: 0; } }
+.entering .card, .entering .kpi, .entering .kit-lane { animation: mf-up .42s var(--ease) backwards; animation-delay: calc(var(--i, 0) * 38ms); }
+.entering tbody > tr, .entering .m-row, .entering .cal-day { animation: mf-in .36s ease-out backwards; animation-delay: calc(60ms + var(--i, 0) * 24ms); }
+.entering .kit-lane .box { animation: mf-up .36s var(--ease) backwards; animation-delay: calc(120ms + var(--i, 0) * 26ms); }
+.entering .page-head { animation: mf-in .3s ease-out; }
+.entering .kit-asset img { animation: mf-in .5s ease-out .15s backwards; }
+
+/* ---------- 2. numbers, bars, progress ---------- */
+@keyframes mf-grow-y { from { transform: scaleY(0); } }
+@keyframes mf-grow-x { from { transform: scaleX(0); } }
+.entering .kit-chart rect { transform-box: fill-box; transform-origin: bottom; animation: mf-grow-y .6s var(--ease) backwards; }
+.entering .bar i { transform-origin: bottom; animation: mf-grow-y .6s var(--ease) .12s backwards; }
+.entering .kit-meter i, .entering .progress i { transform-origin: left; animation: mf-grow-x .7s var(--ease) .1s backwards; }
+.kit-meter i, .progress i { transition: width .5s var(--ease), background-color .3s; }
+.kpi .value { font-variant-numeric: tabular-nums; }
+
+/* ---------- 3. hover and press ---------- */
+.btn { transition: background-color .15s, border-color .15s, box-shadow .15s, transform .12s var(--ease); }
+.btn:active:not(:disabled) { transform: scale(.97); }
+.kpi, .kit-lane .box, .kit-asset, .step, .todo a, .version-card { transition: transform .2s var(--ease), box-shadow .2s, border-color .2s; }
+.kit-asset { overflow: hidden; }
+.kit-asset img { transition: transform .35s var(--ease); }
+.m-lead.pic img, .pic-face img { transition: transform .3s var(--ease); }
+.nav .i, .subtabs a, .tab { transition: transform .18s var(--ease), color .15s, background-color .2s, box-shadow .2s; }
+tbody > tr { transition: background-color .15s; }
+@media (hover: hover) {
+  .kpi:hover { transform: translateY(-2px); box-shadow: var(--shadow-lg); }
+  .kit-lane .box:hover, .kit-asset:hover, .version-card:hover, a.step:hover { transform: translateY(-3px); box-shadow: var(--shadow-lg); border-color: var(--line-2); }
+  .kit-asset:hover img { transform: scale(1.03); }
+  tr:hover .m-lead.pic img, tr:hover .pic-face img, .m-row:hover .m-lead.pic img { transform: scale(1.08); }
+  .nav:hover .i { transform: translateX(2px); }
+  .cal-post { transition: transform .15s var(--ease), box-shadow .15s; }
+  .cal-post:hover { transform: translateY(-1px); box-shadow: var(--shadow); }
+  .bar:hover i { filter: brightness(.95); }
+  .kit-chart rect { transition: opacity .15s; }
+  .kit-chart svg:hover rect:not(:hover) { opacity: .55; }
+}
+.kit-lane .box:active, .kpi.link:active, a.kpi:active, .m-row:active { transform: scale(.985); }
+.subtabs a.on::after { animation: mf-grow-x .28s var(--ease); transform-origin: left; }
+
+/* ---------- 4. pop-ups: the way in is in app.css / phone.css, this is the way out and the curtain ---------- */
+dialog { transition: opacity .16s ease-in, transform .16s ease-in, display .16s allow-discrete, overlay .16s allow-discrete; }
+dialog:not([open]) { opacity: 0; transform: translateY(6px) scale(.985); pointer-events: none; }
+dialog::backdrop { transition: opacity .16s, display .16s allow-discrete, overlay .16s allow-discrete; }
+dialog[open]::backdrop { animation: mf-in .2s ease-out; }
+dialog:not([open])::backdrop { opacity: 0; }
+.more-menu .menu { animation: mf-up .16s var(--ease); }
+
+/* ---------- 5. loading shapes ---------- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skeleton { display: grid; gap: 16px; padding-top: 4px; animation: mf-in .2s ease-out .12s backwards; } /* quick pages show no flash */
+.skeleton i { display: block; border-radius: var(--radius); background: linear-gradient(100deg, var(--line) 30%, var(--soft) 48%, var(--line) 66%) 0 0 / 220% 100%; animation: mf-shimmer 1.25s linear infinite; }
+.sk-title { width: 220px; max-width: 60%; height: 30px; border-radius: 10px !important; }
+.sk-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
+.sk-row i { height: 96px; }
+.sk-box { height: 240px; }
+@keyframes mf-shimmer { from { background-position: 120% 0; } to { background-position: -100% 0; } }
+
+/* ---------- 6. less movement ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, ::backdrop { animation-duration: .01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+  .spin, .btn.busy::after { animation-duration: 1.6s !important; animation-iteration-count: infinite !important; } /* still says "working" */
+}
