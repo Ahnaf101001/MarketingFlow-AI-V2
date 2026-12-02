@@ -380,6 +380,23 @@ test("archive: old messages and AI usage move to the archive and stay readable; 
   await M.AuditLog.collection.deleteOne({ _id: `a1-${org}` }).catch(() => {});
 }));
 
+test("benchmark: a run where the AI server was down never changes the gate; a stopped run does not start again (AI-BENCH-04)", () => runSystem(async () => {
+  const bench = require("../src/ai/benchmark");
+  const before = (await M.AiTaskRoute.find().select("task passed note").lean()).map((r) => [r.task, r.passed, r.note]).sort();
+  const run = await M.BenchmarkRun.create({ model: "test-model", providerKey: "ollama", runtime: "ollama", status: "running", gates: bench.GATES });
+  const rows = bench.CASES.slice(0, 110).map((c, i) => ({ runId: run._id, caseId: c.id, family: c.family, ok: i % 2 === 0, valid: i % 2 === 0, ms: 100, firstTokenMs: 10, score: { correct: true } }));
+  await M.BenchmarkResult.insertMany(rows);
+  const out = await bench.summarise(run._id);
+  assert.equal(out.summary.valid, false, "half of the requests failed");
+  assert.match(out.summary.invalidReason, /50% of the requests failed/);
+  assert.deepEqual((await M.AiTaskRoute.find().select("task passed note").lean()).map((r) => [r.task, r.passed, r.note]).sort(), before, "the gate is untouched");
+  await M.BenchmarkRun.updateOne({ _id: run._id }, { status: "interrupted" });
+  const n = await M.BenchmarkResult.countDocuments({ runId: run._id });
+  await bench.execute({ id: run._id, modelId: (await M.AiModel.findOne().lean())?._id, limit: 132 }).catch(() => {});
+  assert.equal(await M.BenchmarkResult.countDocuments({ runId: run._id }), n, "a stopped run adds nothing");
+  await M.BenchmarkResult.deleteMany({ runId: run._id }); await M.BenchmarkRun.deleteOne({ _id: run._id });
+}));
+
 test("retention: each segment has its own message; consent, pause and once a week are kept", () => inShop(async () => {
   const { STEPS } = require("../src/services/workflowSteps"), crm = require("../src/services/crm");
   const mk = async (phone, more) => M.Customer.create({ organizationId: org, name: `C${phone.slice(-2)}`, phone, orderCount: 3, totalSpent: 5000, firstOrderAt: new Date(Date.now() - 100 * 86400e3), lastOrderAt: new Date(Date.now() - 40 * 86400e3), ...more });

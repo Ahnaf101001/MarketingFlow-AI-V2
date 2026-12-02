@@ -16,6 +16,20 @@ Run `6b0c6925445b3b3368138f47`, finished 2026-11-30, 132 requests, one at a time
 | Analysis | 22 | 7.4 s | 0.2 s | 100% | 5 ungrounded numbers in 3 answers | 0 | **Failed** |
 | Content | 40 | 36.5 s | 0.3 s | 90% | 11 ungrounded amounts; right language 95%; no human ratings | human ≥ 4 of 5, p95 ≤ 30 s | **Failed** |
 
+## Repeat with tuned prompts (2 Dec 2026), not finished
+
+The prompts of `classify.intent`, `lead.qualify`, `report.narrative` and `ads.explain` were made stricter (`src/ai/tasks.js`: label definitions for hot and invalid leads; no arithmetic and no industry averages in summaries). Run `6b0fea4bc8a49e5745258ee1` was started with the same model and stopped after 74 of 132 requests: the computer had 1.1 of 15.7 GB memory free (Docker, editor and browser) and the model fell to about 1 token per second. It is marked `interrupted` and is not used by the gate.
+
+| Family | Done | Result (quality only, latencies are not valid) | Before |
+|---|---|---|---|
+| Lead | 34 of 34 | 25 correct (73.5%); 4 timed out; of the answered 25 of 30 (83.3%); valid JSON 30 of 34 | 28 of 34 (82.4%) |
+| Content | 40 of 40 | 6 ungrounded amounts in the raw text; right language 36 of 38; no human ratings | 11 ungrounded amounts, 95% language |
+| Analysis, Support | not run | – | Analysis failed, Support passed |
+
+**Incident and repair.** When the worker was restarted, the queue handed the stopped job out again; it ran the whole list a second time while the model was still busy, 138 requests failed at once, and the run closed every family's gate, also Support's. The gate was put back to the last valid run (`6b0c6925…`, Support passed). Since then a job resumes only the cases without a result, a stopped run stays stopped, and a run with more than 20% failed requests never changes the gate (`src/ai/benchmark.js`, `tests/meta.test.js`).
+
+Result: the tuning did **not** make Lead pass (still below 85%), Content still needs human ratings and has ungrounded amounts. The gate is unchanged: only Support uses the model. A run with free memory (close other programs, or the AI on its own host) is needed before the numbers count. Interrupted runs show in Super Admin → AI usage → Benchmark.
+
 ## What this means
 
 - With `AI_BENCHMARK_GATE=on` only Support uses the model. Lead uses rules, analysis uses computed numbers without a text, content uses templates and people.

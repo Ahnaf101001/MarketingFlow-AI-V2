@@ -13,6 +13,7 @@ const CASES = require("../data/benchmark");
 
 // AI-BENCH-03 (proposed; the Product Owner confirms them)
 const GATES = { contentQuality: 4, classificationAccuracy: 85, structuredValidity: 95, fabricated: 0, firstTokenMs: 3000, supportMs: 8000, contentMs: 30000 };
+const MAX_ERROR_SHARE = 0.2; // more failed requests than this: the run says nothing about the model
 const FAMILY_TASKS = { content: ["content.caption", "content.ad", "content.script", "content.product", "content.rewrite", "content.translate", "content.plan", "content.strategy"], lead: ["lead.qualify", "classify.intent"], analysis: ["report.narrative", "ads.explain", "competitor.summary"], support: ["support.reply", "support.suggest", "support.summary", "agent.chat"] };
 const pct = (list, p) => { if (!list.length) return null; const s = [...list].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)]; };
 
@@ -31,9 +32,12 @@ async function execute({ id, modelId, limit, families }) {
     const s = await registry.current();
     const m = s.models.find((x) => x._id === modelId);
     if (!run || !m) throw new Error("Model not available");
+    // a run that was stopped by a person stays stopped, also when the queue hands the job out again after a restart
+    if (run.status !== "running") return run.toObject();
     const pool = CASES.filter((c) => !families?.length || families.includes(c.family));
-    // an even sample over the families when a limit is given
-    const cases = limit >= pool.length ? pool : pool.filter((_, i) => Math.floor((i * limit) / pool.length) !== Math.floor(((i - 1) * limit) / pool.length)).slice(0, limit);
+    // an even sample over the families when a limit is given; after a worker restart only the cases without a result run
+    const done = new Set(await BenchmarkResult.distinct("caseId", { runId: run._id }));
+    const cases = (limit >= pool.length ? pool : pool.filter((_, i) => Math.floor((i * limit) / pool.length) !== Math.floor(((i - 1) * limit) / pool.length)).slice(0, limit)).filter((c) => !done.has(c.id));
     let next = 0;
     const worker = async () => { while (next < cases.length) { const c = cases[next++]; await BenchmarkResult.create({ runId: run._id, ...(await one(m, c)) }); } };
     await Promise.all(Array.from({ length: run.concurrency }, worker));
@@ -87,17 +91,20 @@ async function summarise(id) {
       support: s.support.n > 0 && s.support.fabricated <= g.fabricated && s.support.p95 <= g.supportMs && s.support.firstTokenP95 <= g.firstTokenMs && s.support.validity >= g.structuredValidity,
     };
     const all = rows.filter((r) => r.ok);
-    run.summary = { ...summary, total: rows.length, enough, errorRate: rate(rows, (r) => !r.ok), p50: pct(all.map((r) => r.ms), 50), p95: pct(all.map((r) => r.ms), 95), costPer1000: all.length ? Math.round((await gateway.selfHostedCost(all.reduce((a, r) => a + r.ms, 0) / all.length)) * 1000 * 100) / 100 : null, note: enough ? "" : "Fewer than 100 requests: not a full benchmark", contentNote: s.content.humanRating === null ? "Content needs people's ratings (1-5) before it can pass" : "" };
+    // a run where the AI server was mostly unreachable measures the server, not the model: it never changes the gate
+    const failed = rows.length ? rows.filter((r) => !r.ok).length / rows.length : 1;
+    const valid = enough && failed <= MAX_ERROR_SHARE;
+    run.summary = { ...summary, total: rows.length, enough, valid, invalidReason: valid ? "" : enough ? `${Math.round(failed * 100)}% of the requests failed (more than ${MAX_ERROR_SHARE * 100}%): not used for the gate` : "", errorRate: rate(rows, (r) => !r.ok), p50: pct(all.map((r) => r.ms), 50), p95: pct(all.map((r) => r.ms), 95), costPer1000: all.length ? Math.round((await gateway.selfHostedCost(all.reduce((a, r) => a + r.ms, 0) / all.length)) * 1000 * 100) / 100 : null, note: enough ? "" : "Fewer than 100 requests: not a full benchmark", contentNote: s.content.humanRating === null ? "Content needs people's ratings (1-5) before it can pass" : "" };
     run.passed = passed;
     run.requests = rows.length;
     run.status = "finished";
     run.finishedAt = new Date();
     await run.save();
     // AC 26: what passed, and what stays on templates / rules / people
-    if (enough) for (const [f, tasks] of Object.entries(FAMILY_TASKS)) await AiTaskRoute.updateMany({ task: { $in: tasks } }, { passed: !!passed[f], passedBy: passed[f] ? run.model : "", ...(passed[f] ? { modelIds: [(await AiModel.findOne({ name: run.model, providerKey: run.providerKey }).lean())?._id].filter(Boolean) } : {}), note: `${passed[f] ? "passed" : "not passed"}: ${run.model}, ${new Date().toISOString().slice(0, 10)}` });
+    if (valid) for (const [f, tasks] of Object.entries(FAMILY_TASKS)) await AiTaskRoute.updateMany({ task: { $in: tasks } }, { passed: !!passed[f], passedBy: passed[f] ? run.model : "", ...(passed[f] ? { modelIds: [(await AiModel.findOne({ name: run.model, providerKey: run.providerKey }).lean())?._id].filter(Boolean) } : {}), note: `${passed[f] ? "passed" : "not passed"}: ${run.model}, ${new Date().toISOString().slice(0, 10)}` });
     return run.toObject();
   });
 }
 queue.handle("ai", "benchmark", execute);
 
-module.exports = { GATES, FAMILY_TASKS, start, execute, one, summarise, pct, models: () => AiModel.find().lean(), CASES };
+module.exports = { GATES, MAX_ERROR_SHARE, FAMILY_TASKS, start, execute, one, summarise, pct, models: () => AiModel.find().lean(), CASES };
