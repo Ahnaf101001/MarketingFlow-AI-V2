@@ -84,7 +84,7 @@ async function refreshAll(quiet = false) {
 
 // the same customer always gets the same colour
 const hue = (id) => [...String(id)].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 7);
-const face = (c) => `<div class="face" style="--h:${hue(c._id)}">${c.avatar ? `<img src="${esc(c.avatar)}" alt="" onerror="this.remove()">` : ""}<span>${esc(c.customerName[0] || "?")}</span></div>`;
+const face = (c) => `<div class="face" style="--h:${hue(c._id)}">${c.avatar ? `<img src="${esc(c.avatar)}" alt="" data-onerr="remove">` : ""}<span>${esc(c.customerName[0] || "?")}</span></div>`;
 
 /* ---------- left: chat list ---------- */
 async function drawList() {
@@ -145,7 +145,7 @@ async function drawChat(quiet = false) {
 // One chat message. Photos from the customer are shown; quick-reply buttons appear under the AI message.
 function bubble(m, simulator, i) {
   const who = { customer: "Customer", ai: "AI", agent: "You", system: "" }[m.from];
-  const photo = m.image ? `<a href="${esc(m.image)}" target="_blank" rel="noopener"><img class="msg-photo" src="${esc(m.image)}" alt="photo" onerror="this.replaceWith('📷 photo (link expired)')"></a>` : "";
+  const photo = m.image ? `<a href="${esc(m.image)}" target="_blank" rel="noopener"><img class="msg-photo" src="${esc(m.image)}" alt="photo" data-onerr="📷 photo (link expired)"></a>` : "";
   const buttons = m.buttons?.length ? `<div class="quick">${m.buttons.map((b) => `<button type="button" class="quick-btn" ${simulator ? `data-action="quick" data-text="${esc(b)}"` : "disabled"}>${esc(b)}</button>`).join("")}</div>` : "";
   const via = m.meta?.via ? ` · ${esc(m.meta.via)}${m.meta.confidence != null ? ` ${m.meta.confidence}%` : ""}${m.meta.sources?.length ? ` · ${m.meta.sources.length} source(s)` : ""}` : "";
   return `<div class="bubble ${m.from}">${photo}${m.image && /^\[image/.test(m.text) ? "" : esc(m.text)}${m.error ? `<div class="error">Not delivered: ${esc(m.error)}</div>` : ""}${buttons}<small>${who} ${dateTime(m.at)}${via}${m.from === "agent" && !m.image ? ` · <a href="#" class="teach-link" data-action="teach" data-i="${i}">🧠 Teach AI</a>` : ""}</small></div>`;
@@ -200,7 +200,7 @@ function drawSidePanel(c) {
   const placed = d.status === "placed";
   $("#sidePanel").innerHTML = `
     <button class="btn sm light order-btn" data-action="toggleOrder">✕ Close</button>
-    ${c.suggestion?.text ? `<div class="box"><h4>AI suggestion (${c.suggestion.confidence ?? "?"}%)</h4><p>${esc(c.suggestion.text)}</p><button class="btn sm mt" data-action="useSuggestion">Use</button></div>` : ""}
+    ${c.suggestion?.text ? `<div class="box"><h4>AI suggestion${c.suggestion.confidence != null ? ` (${c.suggestion.confidence}%)` : ""}</h4>${c.suggestion.summary ? `<p class="small muted">${esc(c.suggestion.summary)}</p>` : ""}<p>${esc(c.suggestion.text)}</p><button class="btn sm mt" data-action="useSuggestion">Use</button></div>` : ""}
     ${c.summary || c.department || c.slaDueAt ? `<div class="box"><h4>For the agent</h4>${c.summary ? `<p>${esc(c.summary)}</p>` : ""}<p class="small muted">${esc([c.department, c.priority, c.language].filter(Boolean).join(" · "))}${c.slaDueAt ? ` · answer by ${shortTime(c.slaDueAt)}` : ""}</p>${c.customerId ? `<a class="small" href="#crm?tab=people">CRM</a>` : ""}</div>` : ""}
     <div class="box"><h4>Order in this chat ${placed ? "· ✅ placed" : d.status === "awaiting_confirm" ? "· waiting for Confirm" : ""}</h4>
       ${placed ? `<p>Order <b>${esc(d.orderNo)}</b> was created.</p>` : `

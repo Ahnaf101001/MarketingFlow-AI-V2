@@ -18,14 +18,16 @@ const { PUBLIC_BASE_URL } = require("../config");
 router.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  // ngrok-skip-browser-warning: a free ngrok address shows its warning page instead of the answer without it
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, ngrok-skip-browser-warning");
+  res.setHeader("Access-Control-Max-Age", "86400");
   res.setHeader("Cache-Control", "no-store");
   if (req.method === "OPTIONS") { res.statusCode = 204; return res.end(); }
   next();
 });
 
 async function shopOf(key) {
-  const org = /^[a-z0-9]{10,40}$/i.test(String(key || "")) ? await Organization.findOne({ widgetKey: key }).select("name widgetOn widgetColor").lean() : null;
+  const org = /^[a-z0-9]{10,40}$/i.test(String(key || "")) ? await Organization.findOne({ widgetKey: key }).select("name logoUrl widgetOn widgetColor widgetGreeting").lean() : null;
   if (!org || org.widgetOn === false) throw fail(404, "This chat is not available");
   return org;
 }
@@ -50,7 +52,8 @@ const shown = (req, list, after) => list
 
 router.get("/:key", handle(async (req, res) => {
   const org = await shopOf(req.params.key);
-  res.json({ name: org.name || "Shop", color: org.widgetColor || "#5b47e0" });
+  const logo = org.logoUrl && /^(https?:\/\/|\/)/.test(org.logoUrl) ? (org.logoUrl.startsWith("/") ? base(req) + org.logoUrl : org.logoUrl) : null;
+  res.json({ name: org.name || "Shop", color: org.widgetColor || "#5b47e0", logo, greeting: widgetGreeting(org) });
 }));
 
 // SRS 6.2: the shop's catalogue for visitors, with its customer-facing filters (the shop page /shop/:key uses it)
@@ -92,4 +95,18 @@ router.post("/:key/messages", handle(async (req, res) => {
   res.json({ messages: shown(req, conv.messages, new Date(sentAt.getTime() - 1)) });
 }));
 
+// The shop's own welcome line (Setup → Connections → Chat on your website), or one with its name
+const widgetGreeting = (org) => String(org.widgetGreeting || "").trim()
+  || `আসসালামু আলাইকুম 👋 ${org.name || "আমাদের দোকান"}-এ স্বাগতম! দাম, সাইজ, ছবি, ডেলিভারি বা অর্ডার, যা জানতে চান লিখুন।`;
+
+// The code a shop pastes on its website. A free ngrok address (no own domain yet) answers a plain <script src> from
+// another website with its warning page, so there the code fetches widget.js with ngrok's skip header instead.
+const NGROK_FREE = /\.ngrok(-free)?\.(app|dev)$|\.ngrok\.io$/i;
+function widgetSnippet(site, key) {
+  if (!NGROK_FREE.test(new URL(site).hostname)) return `<script src="${site}/widget.js" data-shop="${key}" async></script>`;
+  return `<script>(function(u,k){fetch(u+"/widget.js",{headers:{"ngrok-skip-browser-warning":"1"}}).then(function(r){return r.text()}).then(function(t){var s=document.createElement("script");s.setAttribute("data-shop",k);s.setAttribute("data-api",u);s.text=t;document.body.appendChild(s)})})(${JSON.stringify(site)},${JSON.stringify(key)});</script>`;
+}
+
 module.exports = router;
+module.exports.widgetGreeting = widgetGreeting;
+module.exports.widgetSnippet = widgetSnippet;

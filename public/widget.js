@@ -1,13 +1,17 @@
 /* MarketingFlow website chat. A shop pastes one line on its website:
      <script src="https://<marketingflow>/widget.js" data-shop="<key>" async></script>
+   (on a free ngrok address the code fetches this file instead and sets data-api: see src/routes/widget.js)
    A chat bubble appears at the bottom right; the shop's AI answers (and the shop can take over in its Inbox).
    Self-contained: no other files, styles live in a shadow root so the website's own CSS can't break it. */
 (function () {
-  var me = document.currentScript || document.querySelector("script[data-shop][src*='widget.js']");
+  var me = document.currentScript || document.querySelector("script[data-shop][data-api]") || document.querySelector("script[data-shop][src*='widget.js']");
   if (!me || window.__mfChat) return;
   window.__mfChat = true;
   var KEY = me.getAttribute("data-shop");
-  var API = new URL(me.src).origin + "/api/widget/" + KEY;
+  var ORIGIN = (me.getAttribute("data-api") || new URL(me.src).origin).replace(/\/+$/, "");
+  var API = ORIGIN + "/api/widget/" + KEY;
+  // a free ngrok address answers a browser with its warning page unless this header comes along
+  var SKIP = { "ngrok-skip-browser-warning": "1" };
 
   // the visitor's id, kept by this browser (so a returning visitor sees their chat)
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
@@ -17,7 +21,7 @@
   var shop = { name: "", color: "#5b47e0" }, lastAt = null, open = false, busy = false, timer = null, started = !!store("mf_chat_started");
 
   function api(path, body) {
-    return fetch(API + path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {})
+    return fetch(API + path, body ? { method: "POST", headers: { "Content-Type": "application/json", "ngrok-skip-browser-warning": "1" }, body: JSON.stringify(body) } : { headers: SKIP })
       .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || "Error"); return j; }); });
   }
 
@@ -31,6 +35,7 @@
     '.bub:hover{transform:scale(1.06)}.bub svg{width:28px;height:28px}.dot{position:absolute;top:4px;right:4px;width:14px;height:14px;border-radius:50%;background:#ef4444;border:2px solid #fff;display:none}' +
     '.win{position:fixed;right:18px;bottom:90px;width:370px;height:min(600px,calc(100vh - 110px));background:#fff;border-radius:18px;box-shadow:0 16px 48px rgba(0,0,0,.22);display:none;flex-direction:column;overflow:hidden;color:#1f2430}' +
     '.win.on{display:flex}.head{background:var(--c);color:#fff;padding:14px 16px;display:flex;align-items:center;gap:10px}.head b{font-size:16px;display:block}.head small{opacity:.85;font-size:12.5px}' +
+    '.logo{width:36px;height:36px;border-radius:50%;object-fit:cover;background:#fff;display:none}.logo.on{display:block}' +
     '.x{margin-left:auto;background:rgba(255,255,255,.18);border:0;color:#fff;width:32px;height:32px;border-radius:50%;font-size:18px;cursor:pointer}' +
     '.list{flex:1;overflow-y:auto;padding:14px 12px;display:flex;flex-direction:column;gap:8px;background:#f6f7fb}' +
     '.m{max-width:82%;padding:9px 12px;border-radius:16px;font-size:14.5px;line-height:1.5;white-space:pre-wrap;word-wrap:break-word}' +
@@ -45,7 +50,7 @@
     '.by{text-align:center;font-size:11px;color:#9aa0ae;padding:0 0 8px;background:#fff}' +
     '@media (max-width:520px){.win{right:0;bottom:0;width:100vw;height:100%;border-radius:0}.win.on~.bub{display:none}}' +
     '</style>' +
-    '<div class="win" role="dialog" aria-label="Chat"><div class="head"><div><b class="name">Chat</b><small>AI assistant · উত্তর দেয় সাথে সাথে</small></div><button class="x" aria-label="Close">×</button></div>' +
+    '<div class="win" role="dialog" aria-label="Chat"><div class="head"><img class="logo" alt=""><div><b class="name">Chat</b><small>AI assistant · উত্তর দেয় সাথে সাথে</small></div><button class="x" aria-label="Close">×</button></div>' +
     '<div class="list"><div class="hello">আসসালামু আলাইকুম 👋 দাম, সাইজ, ছবি, অর্ডার, যা জানতে চান লিখুন।</div><div class="typing"><i></i><i></i><i></i></div></div>' +
     '<form><textarea rows="1" placeholder="মেসেজ লিখুন…" aria-label="Message"></textarea><button class="send" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg></button></form>' +
     '<div class="by">Powered by MarketingFlow AI</div></div>' +
@@ -59,8 +64,9 @@
     if (m.at && (!lastAt || new Date(m.at) > new Date(lastAt))) lastAt = m.at;
     var el = document.createElement("div");
     el.className = "m " + (m.from === "me" ? "me" : "shop");
-    el.innerHTML = (m.image ? '<img src="' + esc(m.image) + '" alt="">' : "") + (m.text ? esc(m.text) : "");
     if (!m.image && !m.text) return;
+    el.innerHTML = (m.image ? '<img alt="">' : "") + (m.text ? esc(m.text) : "");
+    if (m.image) photo(el.querySelector("img"), m.image);
     list.insertBefore(el, typing);
     if (m.buttons && m.buttons.length) {
       var b = document.createElement("div");
@@ -69,6 +75,12 @@
       list.insertBefore(b, typing);
     }
     list.scrollTop = list.scrollHeight;
+  }
+  // MarketingFlow's own photos come with the skip header (as a blob), any other address loads as usual
+  function photo(img, url) {
+    if (url.indexOf(ORIGIN + "/") !== 0) { img.src = url; return; }
+    fetch(url, { headers: SKIP }).then(function (r) { if (!r.ok) throw 0; return r.blob(); })
+      .then(function (b) { img.src = URL.createObjectURL(b); }).catch(function () { img.remove(); });
   }
   function clearButtons() { root.querySelectorAll(".btns").forEach(function (b) { b.remove(); }); }
   function showErr(t) { var e = document.createElement("div"); e.className = "err"; e.textContent = t; list.insertBefore(e, typing); list.scrollTop = list.scrollHeight; }
@@ -115,6 +127,9 @@
     shop = s;
     host.style.setProperty("--c", s.color);
     root.querySelector(".name").textContent = s.name;
+    win.setAttribute("aria-label", "Chat with " + s.name);
+    if (s.greeting) root.querySelector(".hello").textContent = s.greeting;
+    if (s.logo) { var lg = root.querySelector(".logo"); lg.onload = function () { lg.classList.add("on"); }; photo(lg, s.logo); }
     if (started) { load(); timer = setInterval(load, 30000); }
   }).catch(function () { host.remove(); }); // chat turned off or wrong key: show nothing
   host.style.setProperty("--c", shop.color);

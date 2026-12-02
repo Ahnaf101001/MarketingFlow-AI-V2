@@ -525,3 +525,14 @@ test("vector index: the same vector always lands in the same buckets, a near one
   assert.ok(!L.bucketsOf(far).some((k) => L.bucketsOf(a).includes(k)));
   assert.ok(L.cosine(a, near) > 0.99 && L.cosine(a, far) < -0.99);
 });
+
+test("handoff: the customer is always told, in their own language", () => {
+  const { handoffText } = require("../src/services/agent");
+  const chat = (text) => ({ messages: [{ from: "customer", text }] });
+  const own = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে উত্তর দেবেন 🙏";
+  assert.match(handoffText(chat("I want to talk to a real person")), /member of our team/); // no text of the shop: English
+  assert.match(handoffText(chat("ami complain korte chai")), /Dhonnobad/); // Banglish
+  assert.match(handoffText(chat("আমি রিফান্ড চাই")), /টিমের/); // Bangla
+  assert.equal(handoffText(chat("আমি রিফান্ড চাই"), own), own); // the shop's own text when it fits
+  assert.match(handoffText(chat("I want a refund"), own), /member of our team/); // a Bangla text is not sent to an English customer
+});

@@ -6,6 +6,8 @@
 //   npm run seed:demo -- --shop-only   only the demo shop
 //   npm run seed:demo -- --clear-admin takes the Super Admin portal's demo customers out again (seed-demo-admin.js)
 //   npm run seed:demo -- --clear-own   takes the demo data out of the Super Admin's workspace again
+//   DEMO_PASSWORD=… node scripts/seed-demo.js --live   on a live server (SANDBOX_MODE=off): the same sample shop, logins
+//                                      with that password only (at least 14 characters, never the published one)
 //
 // - Running it again is safe: every record has a fixed id, what exists is left alone (posts that are still waiting get a
 //   new date, the demo logins get the demo password again).
@@ -174,11 +176,31 @@ async function marketing(users, products) {
     ["delivery", "Delivery time", "Delivery inside Dhaka takes 1 to 2 days. Outside Dhaka it takes 3 to 5 days."],
     ["delivery", "ডেলিভারি চার্জ", "ঢাকার ভেতরে ডেলিভারি চার্জ ৮০ টাকা, ঢাকার বাইরে ১৩০ টাকা।"],
     ["returns", "Exchange", "Products can be exchanged within 7 days if the tag is still on and the product is unused."],
-    ["payment", "Payment methods", "We accept cash on delivery, bKash and Nagad."],
+    ["payment", "Payment methods", "We accept cash on delivery, bKash, Nagad and cards (Visa, Mastercard) through an SSLCommerz payment link."],
     ["products", "Size guide", "Panjabi sizes: M chest 40 inches, L chest 42 inches, XL chest 44 inches, XXL chest 46 inches."],
     ["hours", "Opening hours", "The Mirpur outlet is open every day from 10 am to 9 pm."],
     ["location", "Address", "Our outlet is at House 12, Road 5, Mirpur 10, Dhaka."],
     ["products", "Washing", "Wash jamdani by dry cleaning only. Cotton products can be washed at home in cold water."],
+    // the full shop handbook the AI answers from (English, Bangla, Banglish), all of it approved
+    ["delivery", "Delivery charges by area", "Delivery charge: inside Dhaka city 80 taka, Dhaka suburbs (Gazipur, Narayanganj) 100 taka, everywhere else in Bangladesh 130 taka. The charge is added to the order total."],
+    ["delivery", "Delivery charge (Banglish)", "Dhaka city te delivery charge 80 taka, Gazipur ar Narayanganj e 100 taka, Dhakar baire 130 taka. Dhakay 1-2 din, baire 3-5 din lage."],
+    ["delivery", "ডেলিভারির সময়", "ঢাকা সিটিতে অর্ডার কনফার্মের পর ১-২ দিনে, ঢাকার বাইরে ৩-৫ দিনে ডেলিভারি হয়। শুক্রবার ডেলিভারি বন্ধ থাকে।"],
+    ["payment", "Cash on delivery", "Cash on delivery (COD) is available in all 64 districts. Please check the product in front of the delivery person before paying."],
+    ["payment", "bKash payment", "bKash: after the order is confirmed we send the merchant number. Send the total and reply with the transaction ID. The order is shipped after the payment is checked."],
+    ["payment", "কার্ড পেমেন্ট (SSLCommerz)", "ভিসা, মাস্টারকার্ড ও অনলাইন ব্যাংকিংয়ে SSLCommerz-এর নিরাপদ পেমেন্ট লিংকে টাকা দেওয়া যায়। অর্ডার কনফার্মের পর লিংক পাঠানো হয়।"],
+    ["payment", "Payment (Banglish)", "Payment cash on delivery, bKash, Nagad ba card (SSLCommerz link) diye kora jay. Advance lagbe na, shudhu high-value order e confirm korar jonno call kora hoy."],
+    ["returns", "Return and refund", "Wrong or damaged product: tell us within 48 hours with a photo and we replace it free. Refunds are sent to bKash or the bank within 7 working days after the product comes back."],
+    ["returns", "এক্সচেঞ্জ নিয়ম", "পণ্য হাতে পাওয়ার ৭ দিনের মধ্যে সাইজ বা কালার বদলানো যায়, ট্যাগ থাকতে হবে ও পণ্য অব্যবহৃত হতে হবে। এক্সচেঞ্জের ডেলিভারি চার্জ ক্রেতা দেবেন।"],
+    ["returns", "Exchange (Banglish)", "7 diner moddhe size ba color change kora jay, tag thakte hobe ar product use kora jabe na."],
+    ["warranty", "Stitching warranty", "Every panjabi, shirt and three piece has a 30 day stitching warranty: a seam that opens is repaired free at the Mirpur outlet or by courier."],
+    ["warranty", "সেলাই ওয়ারেন্টি", "পাঞ্জাবি, শার্ট ও থ্রি পিসে ৩০ দিনের সেলাই ওয়ারেন্টি: সেলাই খুলে গেলে মিরপুর আউটলেটে বা কুরিয়ারে বিনা খরচে ঠিক করে দেওয়া হয়।"],
+    ["location", "Branch pickup", "Free pickup from the Mirpur outlet (House 12, Road 5, Mirpur 10, Dhaka), every day 10 am to 9 pm. Orders confirmed before 2 pm are ready the same day."],
+    ["location", "আউটলেট থেকে সংগ্রহ", "মিরপুর ১০-এর আউটলেট (বাড়ি ১২, রোড ৫) থেকে বিনা ডেলিভারি চার্জে পণ্য নিতে পারেন, প্রতিদিন সকাল ১০টা থেকে রাত ৯টা।"],
+    ["products", "Prices and stock", "Prices and stock change often: the price and stock in the chat always come from the shop's live system. Wholesale prices (20 pieces or more) are given by the sales team."],
+    ["products", "Fabric and fit", "Cotton Panjabi: 100% cotton, regular fit. Embroidered Eid Panjabi: cotton silk with neck embroidery. Drop Shoulder T-Shirt: 200 GSM cotton, relaxed fit, does not shrink. Lawn Three Piece: unstitched kameez, salwar and chiffon orna."],
+    ["products", "সাইজ গাইড (Banglish)", "Panjabi size: M chest 40 inch, L 42, XL 44, XXL 46. T-shirt M chest 38, L 40, XL 42. Size bujhte na parle height ar weight likhun."],
+    ["hours", "খোলার সময়", "মিরপুর আউটলেট প্রতিদিন সকাল ১০টা থেকে রাত ৯টা পর্যন্ত খোলা। অনলাইনে অর্ডার ২৪ ঘণ্টা নেওয়া হয়।"],
+    ["hours", "Online order hours", "Online orders are taken 24 hours a day. The team answers chats from 9 am to 11 pm; the AI assistant answers at any time."],
   ];
   for (const [i, [topic, title, text]] of FAQ.entries()) {
     const _id = await put(M.KnowledgeItem, `faq${i}`, { topic, title, text, language: /[ঀ-৿]/.test(text) ? "bn" : "en", status: "pending", extractedAt: ago(20), hash: id(text) }, ago(20));
@@ -414,7 +436,10 @@ async function fill(shopKey, org) {
 }
 
 async function main() {
-  if (!SANDBOX) throw new Error("The demo data is only made with SANDBOX_MODE=on (its logins have a known password)");
+  // --live: the sample shop on a server without the sandbox, with a password nobody else knows (DEMO_PASSWORD)
+  const LIVE = process.argv.includes("--live");
+  if (LIVE && (String(process.env.DEMO_PASSWORD || "").length < 14 || process.env.DEMO_PASSWORD === "Demo-Shop-2026")) throw new Error("--live needs DEMO_PASSWORD: at least 14 characters, not the published demo password");
+  if (!SANDBOX && !LIVE) throw new Error("The demo data is only made with SANDBOX_MODE=on (its logins have a known password), or with --live and DEMO_PASSWORD");
   await connectDB();
   const portal = require("./seed-demo-admin");
   if (process.argv.includes("--clear-own")) return runSystem(clearOwn);

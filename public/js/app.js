@@ -14,6 +14,20 @@ import { setZone } from "./tz.js";
 
 applyTheme(); // the shop's colours (Setup → Look), before anything is drawn
 
+// No inline handlers anywhere (the Content-Security-Policy allows only script files):
+//   <form data-nosubmit>        Enter in a field never reloads the page
+//   <img data-onerr="text">     a photo that can't load becomes that text (data-onerr-class = its class); "remove" = gone
+document.addEventListener("submit", (e) => { if (e.target.matches?.("form[data-nosubmit]")) e.preventDefault(); });
+document.addEventListener("error", (e) => {
+  const img = e.target;
+  if (img?.tagName !== "IMG" || !img.dataset.onerr) return;
+  if (img.dataset.onerr === "remove") return img.remove();
+  const el = document.createElement(img.dataset.onerrClass ? "div" : "span");
+  if (img.dataset.onerrClass) el.className = img.dataset.onerrClass;
+  el.textContent = img.dataset.onerr;
+  img.replaceWith(el);
+}, true); // capture: error events don't bubble
+
 // The menu has 6 places. Some hold more than one page, shown as tabs at the top of the page.
 //   [menu id, menu label, [[page id, tab label], …]]   the first page opens when the menu item is clicked
 // a 3rd value on a page = the permission needed to see it (the server checks again)

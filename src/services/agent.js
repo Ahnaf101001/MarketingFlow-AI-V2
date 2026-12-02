@@ -338,13 +338,51 @@ function summary(d) {
 }
 
 /* ---------- actions ---------- */
+// No model may answer (benchmark gate closed, or the AI is down): an APPROVED fact that clearly matches the question is sent
+// word for word as the shop wrote it: nothing is generated, so nothing can be invented (FR-COM-KB-03, AI-BENCH-04 rules).
+// Up to two facts for a two-part question; among near-equal matches the customer's own language wins. Unsure -> a person.
+const KB_RULE_SCORE = 0.55;
+async function knowledgeAnswer(org, question) {
+  const found = await knowledge.search(org, question, { limit: 6, minScore: KB_RULE_SCORE }).catch(() => null);
+  if (!found || found.conflict || !found.facts.length) return null;
+  const lang = V.detectLanguage(question);
+  const fits = (f) => { const l = V.detectLanguage(f.text); return lang === "bn" ? l === "bn" : lang === "banglish" ? l === "banglish" || l === "en" : l === "en"; };
+  const facts = found.facts, first = facts.find((f) => fits(f) && f.score >= facts[0].score - 0.08) || facts[0];
+  // a second fact in the same language when it is almost as strong (a question with two parts: charge and days, pay and exchange)
+  const second = facts.find((f) => f !== first && fits(f) && f.score >= Math.max(KB_RULE_SCORE, first.score - 0.1));
+  const picks = second ? [first, second] : [first];
+  return { text: picks.map((f) => f.text).join("\n\n"), ids: picks.map((f) => f.id), score: first.score };
+}
+async function answerFromKnowledge(org, conv, question) {
+  const k = await knowledgeAnswer(org, question);
+  if (!k) return false;
+  gateway.ruleAnswer(org, "support.reply");
+  const m = await messenger.reply(org, conv, "ai", k.text);
+  m.meta = { via: "knowledge", intent: "question", confidence: Math.round(k.score * 100), sources: k.ids };
+  return true;
+}
+
+// What the customer reads when the shop wrote no handoff message of its own: in their language, never silence (FR-COM-HO-01)
+const HANDOFF_TEXT = {
+  bn: "ধন্যবাদ 🙏 আপনার বিষয়টি আমাদের টিমের একজন সদস্যের কাছে পাঠিয়েছি। তিনি খুব শিগগিরই এখানেই আপনাকে উত্তর দেবেন।",
+  banglish: "Dhonnobad 🙏 Apnar bishoyta amader team er ekjon member er kache pathiye diyechi. Uni khub shigroi ekhanei apnake uttor diben.",
+  en: "Thank you 🙏 I've passed this to a member of our team. They will reply to you here very soon.",
+};
+// The shop's own message is used unless the customer writes English and that message is in Bangla script
+const handoffText = (conv, own) => {
+  const last = [...(conv.messages || [])].reverse().find((m) => m.from === "customer")?.text || "";
+  const lang = V.detectLanguage(last), text = String(own || "").trim();
+  if (text && !(lang === "en" && V.detectLanguage(text) === "bn")) return text;
+  return HANDOFF_TEXT[lang] || HANDOFF_TEXT.bn;
+};
+
 async function handToHuman(org, conv, reason, message) {
   conv.aiPaused = true;
   conv.status = "needs_human";
   conv.handoffReason = reason;
   messenger.addMessage(conv, "system", `Handed to a person: ${reason}`);
   await support.handoff(org, conv, reason).catch((e) => console.warn("handoff:", e.message));
-  if (message) await messenger.reply(org, conv, "ai", message);
+  await messenger.reply(org, conv, "ai", handoffText(conv, message));
   await notify(org, `${conv.customerName} needs a person`, reason, "inbox");
 }
 
@@ -489,7 +527,10 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     setImmediate(() => runTenant(org, () => emit(org, "message.needs_reply", { conversationId: conv._id })));
     return;
   }
-  if (!aiReady()) return handToHuman(org, conv, "No AI model is running", settings.ai.handoffMessage);
+  if (!aiReady()) {
+    if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords))) return;
+    return handToHuman(org, conv, "No AI model is running", settings.ai.handoffMessage);
+  }
 
   // New chat: once, the AI says it is the shop's AI assistant (and how to reach a person), then answers
   const firstAnswer = !conv.messages.some((m) => m.from === "ai" || m.from === "agent");
@@ -502,7 +543,10 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   let result;
   const history = await customerHistory(org, conv);
   try { result = await askAgent(org, settings, conv, text, history, firstAnswer && settings.ai.introOn !== false); }
-  catch (e) { return handToHuman(org, conv, `AI error: ${e.message}`, settings.ai.handoffMessage); }
+  catch (e) {
+    if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords))) return;
+    return handToHuman(org, conv, `AI error: ${e.message}`, settings.ai.handoffMessage);
+  }
   const { answer, products } = result;
 
   if (d.status === "awaiting_confirm" && answer.intent === "confirm" && !draftMissing(d).length) return confirmOrder(org, conv, settings);
@@ -781,4 +825,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText };

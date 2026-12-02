@@ -22,3 +22,6 @@ backups/
 backup-*.gz
 files-*.tgz
 n8n-*.sql.gz
+
+# login keys kept on this computer only (two-step login set-up keys, recovery codes)
+.secrets/

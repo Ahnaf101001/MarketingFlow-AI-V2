@@ -73,6 +73,7 @@ const organizationSchema = new Schema(
     widgetKey: { type: String, default: null, index: true }, // the website chat's public id (in the code the shop pastes)
     widgetOn: { type: Boolean, default: true },
     widgetColor: { type: String, default: "#5b47e0" },
+    widgetGreeting: { type: String, default: "" }, // the website chat's first line; empty = a welcome with the shop's name
     // Numbers and limits the shop may choose
     crm: {
       dedupThreshold: { type: Number, default: 0.82 }, // how alike two names are before they are shown as duplicates (0.5 - 1)

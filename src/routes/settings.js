@@ -36,16 +36,18 @@ async function widgetInfo(req, org) {
   }
   const proto = req.protocol || String(req.headers["x-forwarded-proto"] || "http").split(",")[0];
   const site = /^https?:\/\//.test(PUBLIC_BASE_URL) ? PUBLIC_BASE_URL.replace(/\/+$/, "") : `${proto}://${req.headers.host}`;
-  return { key: org.widgetKey, on: org.widgetOn !== false, color: org.widgetColor || "#5b47e0", testUrl: `${site}/chat-test/${org.widgetKey}`,
-    code: `<script src="${site}/widget.js" data-shop="${org.widgetKey}" async></script>` };
+  const { widgetSnippet, widgetGreeting } = require("./widget");
+  return { key: org.widgetKey, on: org.widgetOn !== false, color: org.widgetColor || "#5b47e0", greeting: org.widgetGreeting || "",
+    defaultGreeting: widgetGreeting({ name: org.name }), testUrl: `${site}/chat-test/${org.widgetKey}`, code: widgetSnippet(site, org.widgetKey) };
 }
-router.get("/widget", handle(async (req, res) => res.json(await widgetInfo(req, await Organization.findById(req.org).select("widgetKey widgetOn widgetColor").lean()))));
+router.get("/widget", handle(async (req, res) => res.json(await widgetInfo(req, await Organization.findById(req.org).select("name widgetKey widgetOn widgetColor widgetGreeting").lean()))));
 router.put("/widget", handle(async (req, res) => {
   const set = {};
   if (req.body.on !== undefined) set.widgetOn = !!req.body.on;
   if (/^#[0-9a-f]{6}$/i.test(req.body.color || "")) set.widgetColor = req.body.color;
+  if (req.body.greeting !== undefined) set.widgetGreeting = String(req.body.greeting || "").replace(/[<>]/g, "").trim().slice(0, 300);
   await Organization.updateOne({ _id: req.org }, { $set: set });
-  res.json(await widgetInfo(req, await Organization.findById(req.org).select("widgetKey widgetOn widgetColor").lean()));
+  res.json(await widgetInfo(req, await Organization.findById(req.org).select("name widgetKey widgetOn widgetColor widgetGreeting").lean()));
 }));
 
 router.put("/profile", handle(async (req, res) => {

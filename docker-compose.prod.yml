@@ -6,7 +6,7 @@
 # What changes against docker-compose.yml:
 #   - its own project, containers (mfp-*), volumes and database: it never touches the development stack (mf2-*)
 #   - Caddy is the only door: ports 80 and 443 with automatic Let's Encrypt certificates, security headers,
-#     www -> apex, n8n.<domain> behind basic auth; the app (3100) and n8n (5679) are no longer published
+#     www -> apex, n8n.<domain> behind basic auth; n8n (5679) is no longer published and the app only on 127.0.0.1:3101
 #   - MongoDB, Redis, MinIO, Ollama and n8n stay on private networks without any host port
 #   - backups are daily and must be encrypted (BACKUP_PASSPHRASE is required by scripts/deploy-live.sh)
 #   - profile "tunnel": cloudflared connects the stack to Cloudflare, no open port or router setting needed
@@ -34,7 +34,9 @@ services:
     image: marketingflow-ai-app:prod
     env_file: !override [.env.prod]
     environment: *prod-env
-    ports: !reset []
+    # this computer only (127.0.0.1): an n8n editor outside this stack (e.g. http://localhost:5678) reaches the live
+    # backend as http://host.docker.internal:3101. The internet still comes in only through Caddy.
+    ports: !override ["127.0.0.1:${APP_LOCAL_PORT:-3101}:3000"]
     networks: [core, ai, flow, edge]
 
   worker:

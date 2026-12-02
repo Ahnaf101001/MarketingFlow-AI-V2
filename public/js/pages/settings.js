@@ -88,5 +88,5 @@ async function draw(root) {
   root.innerHTML = `
     <div class="page-head"><div><h1>Settings</h1></div></div>
     <div class="tabs">${TABS.map(([k, l]) => `<button class="tab ${tab === k ? "on" : ""}" data-action="tab" data-tab="${k}">${l}</button>`).join("")}</div>
-    <div class="card settings-card"><form class="stack" onsubmit="return false">${forms[tab]}<div><button class="btn" data-action="save">Save changes</button></div></form></div>`;
+    <div class="card settings-card"><form class="stack" data-nosubmit>${forms[tab]}<div><button class="btn" data-action="save">Save changes</button></div></form></div>`;
 }

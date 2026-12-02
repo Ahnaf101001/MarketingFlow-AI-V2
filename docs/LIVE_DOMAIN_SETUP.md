@@ -113,9 +113,11 @@ Every ngrok account gets one free, fixed address such as `backrest-steed-glimmer
 
 The free plan has these limits:
 
-- **Warning page:** the first time a visitor opens the site in a browser, ngrok shows a warning page first ("You are about to visit…"). Webhooks and API calls are not affected.
+- **Warning page:** the first time a visitor opens the site in a browser, ngrok shows a warning page first ("You are about to visit…"); "Visit Site" opens MarketingFlow and the browser remembers it. Webhooks and server-to-server calls are not affected. On another website the warning page would replace `widget.js`, so the chat code under Setup → Connections is a small loader there: it fetches the chat with the `ngrok-skip-browser-warning` header (the chat, its API and the shop's photos answer that CORS preflight). With an own domain the code is the plain `<script src>` line again.
 - **One agent:** only one ngrok agent may run for the account at a time.
 - **No n8n editor address:** there is no second address for the n8n editor. Open n8n with `docker compose … port n8n 5678` or an SSH tunnel instead.
+- **An n8n outside this stack** (for example the editor at `http://localhost:5678`) reaches the live backend at `http://host.docker.internal:3101`: the app listens there on this computer only (`APP_LOCAL_PORT`, bound to 127.0.0.1). Give that n8n the workflow with this backend address and the credentials made from `.env.prod`, e.g. by running `docker/n8n-init.js` inside it with `N8N_BACKEND_URL=http://host.docker.internal:3101`, `N8N_TRIGGER_SECRET` and `N8N_CALLBACK_SECRET`.
+- **Request allowance:** the free plan has a monthly request limit. Screenshots, load tests and other bulk work belong on `http://127.0.0.1:3101`, not on the public address.
 
 **Moving to `marketingflow-ai.com` later:** take out the `NGROK_*` lines and put back the domain values, then run `deploy-live.sh` again.
 
@@ -281,4 +283,7 @@ Each shop copies its own addresses from the app.
 - **Session cookie:** `HttpOnly`, `SameSite=Lax` and `Secure`. The app sees https through `X-Forwarded-Proto`, and trusts it only from private addresses: Caddy and cloudflared.
 - **Client addresses:** login rate limits use the real client IP. Caddy believes `X-Forwarded-For` only from private addresses, so a visitor can't make up their own.
 - **Private services:** databases, cache, object storage, AI and n8n have no host port. `/internal/*` is closed at Caddy.
+- **Content-Security-Policy:** the dashboard runs only its own script files (no inline code) and talks only to its own server.
+- **Two-step login:** Super Admins and workspace owners must set it up before the panel or workspace answers (403 `MFA_SETUP`). Keep each set-up key and its recovery codes in a password manager; on this computer they are in the git-ignored `.secrets/` folder.
+- **AI quality gate:** `AI_BENCHMARK_GATE=on`. A model answers customers only after its family passed the benchmark on this server (Super Admin → AI → Benchmark). Until then the chat answers prices and stock from the database and policy questions word for word from approved facts (Knowledge), and hands everything else to a person.
 - **AI-00:** no paid AI key exists anywhere in the configuration. A paid provider can only be switched on by a Super Admin inside the app, with two-step login, a reason, a monthly cap and an expiry. The deploy script refuses to start when a paid key appears in `.env.prod`.

@@ -88,7 +88,7 @@ function connectForm() {
     : kind === "shopify"
       ? `${field("url", "Store address", "myshop.myshopify.com")}<div class="f2">${field("key", "Client ID (or access token)", "")}${field("secret", "Client secret", "empty if you pasted a token", "password")}</div>`
       : `${field("url", "Product data link (feed)", "https://myshop.com/api/products")}<div class="f2">${field("key", "Key (only if the link needs one)", "optional", "password")}${field("ordersUrl", "Order link (optional)", "https://myshop.com/api/orders")}</div>`;
-  return `<form class="stack" onsubmit="return false">
+  return `<form class="stack" data-nosubmit>
     <p class="small muted">Have a website? Connect it and its products come here by themselves, exactly as on the website. You see them all before anything is imported.</p>
     <div class="store-pick">${KINDS.map(([k, l]) => `<button type="button" class="${kind === k ? "on" : ""}" data-action="kind" data-k="${k}">${l}</button>`).join("")}</div>
     <ol class="store-steps small">${steps()}</ol>
@@ -98,7 +98,7 @@ function connectForm() {
 
 function previewView(p) {
   const card = (it) => `<div class="pv-item">
-      ${it.imageUrl ? `<img src="${esc(it.imageUrl)}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'pv-noimg',textContent:'no photo'}))">` : `<div class="pv-noimg">no photo</div>`}
+      ${it.imageUrl ? `<img src="${esc(it.imageUrl)}" alt="" loading="lazy" data-onerr="no photo" data-onerr-class="pv-noimg">` : `<div class="pv-noimg">no photo</div>`}
       <div class="pv-body"><b>${esc(it.name)}</b>
         <div class="pv-price">${it.offer ? `<s>${taka(it.price)}</s> ${taka(it.price - it.offer.value)}` : it.price ? taka(it.price) : `<span class="bad">no price</span>`}${it.category ? ` <span class="muted">· ${esc(it.category)}</span>` : ""}</div>
         ${it.options.length && optionSummary(it.options.map((o) => ({ ...o, price: o.price ?? (it.offer ? it.price - it.offer.value : it.price) })))

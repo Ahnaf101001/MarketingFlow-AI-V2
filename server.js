@@ -47,6 +47,23 @@ app.get("/metrics", (req, res, next) => require("./src/metrics").route("web")(re
 app.get("/api/openapi.json", (_req, res) => res.json(require("./src/openapi").spec(app)));
 app.get("/api/docs", (_req, res) => res.type("html").send(require("./src/openapi").html()));
 app.get("/admin", (_req, res) => res.redirect("/#admin")); // the Super Admin portal
+// The dashboard runs only its own script files (no inline code), talks only to this server, and can't be framed elsewhere
+const DASHBOARD_CSP = ["default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com", "img-src 'self' data: blob: https: http:", "media-src 'self' data: blob: https:",
+  "connect-src 'self'", "worker-src 'self'", "manifest-src 'self'", "frame-src 'self' https:", "object-src 'none'", "base-uri 'self'",
+  "form-action 'self'", "frame-ancestors 'self'"].join("; ");
+app.use((req, res, next) => {
+  if (req.path === "/" || req.path === "/index.html") res.setHeader("Content-Security-Policy", DASHBOARD_CSP);
+  // shops' websites load the chat and its public pictures (on a free ngrok address with fetch and the skip header)
+  if (req.path === "/widget.js" || req.path.startsWith("/photos/") || req.path.startsWith("/uploads/")) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "ngrok-skip-browser-warning");
+    res.setHeader("Access-Control-Max-Age", "86400");
+    if (req.method === "OPTIONS") return res.status(204).end();
+  }
+  next();
+});
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/uploads", (req, res, next) => {
   let p;
