@@ -4,3 +4,6 @@ node_modules
 uploads/*
 *.log
 backups
+.env.*
+!.env.example
+!.env.prod.example

@@ -15,7 +15,7 @@ function walk(dir) {
     const p = path.join(dir, f.name), rel = path.relative(root, p).replace(/\\/g, "/");
     if (f.isDirectory()) { walk(p); continue; }
     if (/\.(js|ts|mjs|cjs)$/.test(f.name) && !ALLOWED.has(rel) && !rel.startsWith("tests/")) { const t = fs.readFileSync(p, "utf8"); for (const re of BAD) if (re.test(t)) problems.push(`${rel}: ${re}`); }
-    if (/^\.env(\.example|\.template)?$/.test(f.name)) { const m = fs.readFileSync(p, "utf8").match(BAD_ENV); if (m) problems.push(`${rel}: ${m[0].split("=")[0]} has a value`); }
+    if (/^\.env(\.prod)?(\.example|\.template)?$/.test(f.name)) { const m = fs.readFileSync(p, "utf8").match(BAD_ENV); if (m) problems.push(`${rel}: ${m[0].split("=")[0]} has a value`); }
     if (rel.startsWith("n8n/") && f.name.endsWith(".json")) { const m = fs.readFileSync(p, "utf8").match(BAD_NODES); if (m) problems.push(`${rel}: ${m[0]}`); }
   }
 }

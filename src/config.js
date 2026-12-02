@@ -3,6 +3,7 @@ require("dotenv").config();
 
 const env = process.env;
 const PORT = Number(env.PORT) || 3000;
+const PUBLIC_BASE = (env.PUBLIC_BASE_URL || env.APP_BASE_URL || "").replace(/\/+$/, "");
 
 const ENGINE = (env.ORCHESTRATION_ENGINE || "bullmq").toLowerCase();
 if (!["n8n", "bullmq"].includes(ENGINE)) throw new Error(`ORCHESTRATION_ENGINE must be "n8n" or "bullmq", not "${ENGINE}"`);
@@ -31,7 +32,8 @@ module.exports = {
   TRUST_PROXY: env.TRUST_PROXY || "loopback, linklocal, uniquelocal",
 
   // Public https address of this server (Cloudflare tunnel / your domain). Needed for webhooks and photo/video posts.
-  PUBLIC_BASE_URL: (env.PUBLIC_BASE_URL || "").replace(/\/$/, ""),
+  // APP_BASE_URL is the same setting under the name of docker-compose.prod.yml (.env.prod); empty = local development.
+  PUBLIC_BASE_URL: PUBLIC_BASE,
 
   // Encrypts Facebook tokens in the database. To change it: scripts/rotate-keys.js.
   TOKEN_ENC_KEY: env.TOKEN_ENC_KEY || "",
@@ -43,7 +45,8 @@ module.exports = {
   META: {
     APP_ID: env.FB_APP_ID,
     APP_SECRET: env.FB_APP_SECRET,
-    REDIRECT_URI: env.FB_REDIRECT_URI || `${(env.PUBLIC_BASE_URL || `http://localhost:${env.WEB_PORT || PORT}`).replace(/\/$/, "")}/auth/facebook/callback`,
+    // /auth/facebook/callback and /api/meta/callback are the same page (server.js); it must match the Meta app exactly
+    REDIRECT_URI: env.FB_REDIRECT_URI || `${PUBLIC_BASE || `http://localhost:${env.WEB_PORT || PORT}`}/auth/facebook/callback`,
     CONFIG_ID: env.FB_CONFIG_ID || "",
     GRAPH_VERSION: env.FB_GRAPH_VERSION || "v23.0",
     VERIFY_TOKEN: env.META_WEBHOOK_VERIFY_TOKEN || "",

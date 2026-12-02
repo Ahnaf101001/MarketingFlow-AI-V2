@@ -1,0 +1,5 @@
+# For a server without an NVIDIA GPU (most VPS plans): Ollama runs on the CPU. scripts/deploy-live.sh adds this file
+# by itself when Docker has no NVIDIA runtime; by hand: … -f docker-compose.prod.yml -f docker/compose.no-gpu.yml …
+services:
+  ollama:
+    deploy: !reset {}

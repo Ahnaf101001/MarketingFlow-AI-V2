@@ -1,0 +1,137 @@
+# MarketingFlow AI V2 in production on https://marketingflow-ai.com (docs/LIVE_DOMAIN_SETUP.md).
+# It is laid over docker-compose.yml and reads only .env.prod (never .env):
+#   bash scripts/deploy-live.sh                       checks .env.prod, builds, starts, verifies
+#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --build    (by hand)
+#
+# What changes against docker-compose.yml:
+#   - its own project, containers (mfp-*), volumes and database: it never touches the development stack (mf2-*)
+#   - Caddy is the only door: ports 80 and 443 with automatic Let's Encrypt certificates, security headers,
+#     www -> apex, n8n.<domain> behind basic auth; the app (3100) and n8n (5679) are no longer published
+#   - MongoDB, Redis, MinIO, Ollama and n8n stay on private networks without any host port
+#   - backups are daily and must be encrypted (BACKUP_PASSPHRASE is required by scripts/deploy-live.sh)
+#   - profile "tunnel": cloudflared connects the stack to Cloudflare, no open port or router setting needed
+#   - profile "ngrok": the same with a free ngrok dev domain, until the own domain is bought
+# The one-time containers (n8n-init, ollama-models) keep restart "no": they end on purpose after their work.
+name: marketingflow-ai-prod
+
+x-prod-env: &prod-env
+  NODE_ENV: production
+
+services:
+  mongo:
+    container_name: mfp-mongo
+  redis:
+    container_name: mfp-redis
+  minio:
+    container_name: mfp-minio
+  ollama:
+    container_name: mfp-ollama
+  ollama-models:
+    container_name: mfp-ollama-models
+
+  web:
+    container_name: mfp-web
+    image: marketingflow-ai-app:prod
+    env_file: !override [.env.prod]
+    environment: *prod-env
+    ports: !reset []
+    networks: [core, ai, flow, edge]
+
+  worker:
+    container_name: mfp-worker
+    image: marketingflow-ai-app:prod
+    env_file: !override [.env.prod]
+    environment: *prod-env
+
+  backup:
+    container_name: mfp-backup
+    volumes: !override
+      - ./docker/backup.sh:/scripts/backup.sh:ro
+      - ./docker/restore.sh:/scripts/restore.sh:ro
+      - ${BACKUP_DIR:-./backups/prod}:/backups
+      - minio_data:/source/minio
+      - uploads:/source/uploads
+
+  n8n-postgres:
+    container_name: mfp-n8n-postgres
+  n8n:
+    container_name: mfp-n8n
+    ports: !reset []
+    networks: [flow, edge]
+    environment: &n8n-public
+      N8N_HOST: ${N8N_DOMAIN:-n8n.marketingflow-ai.com}
+      N8N_PROTOCOL: https
+      N8N_EDITOR_BASE_URL: https://${N8N_DOMAIN:-n8n.marketingflow-ai.com}/
+      WEBHOOK_URL: https://${N8N_DOMAIN:-n8n.marketingflow-ai.com}/
+      N8N_WEBHOOK_URL: https://${N8N_DOMAIN:-n8n.marketingflow-ai.com}/
+      N8N_PROXY_HOPS: "1"
+      N8N_SECURE_COOKIE: "true"
+  n8n-worker:
+    container_name: mfp-n8n-worker
+    environment: *n8n-public
+  n8n-init:
+    container_name: mfp-n8n-init
+
+  # The only published ports. Certificates and their keys stay in the caddy_data volume.
+  caddy:
+    image: caddy:2.10-alpine
+    container_name: mfp-caddy
+    restart: always
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-marketingflow-ai.com}
+      N8N_DOMAIN: ${N8N_DOMAIN:-n8n.marketingflow-ai.com}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      # an email = Let's Encrypt (VPS with an A record); "internal" = Caddy's own certificate (Cloudflare Tunnel, local test)
+      CADDY_TLS: ${CADDY_TLS:-internal}
+      N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER:-}
+      N8N_BASIC_AUTH_HASH: ${N8N_BASIC_AUTH_HASH:-}
+      N8N_ALLOWED_IPS: ${N8N_ALLOWED_IPS:-0.0.0.0/0 ::/0}
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+    depends_on: { web: { condition: service_healthy } }
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null"], interval: 10s, timeout: 5s, retries: 12, start_period: 10s }
+
+  # docker compose --profile tunnel …: the tunnel's public hostnames point at http://caddy:8080 (set in Cloudflare)
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2026.11.2
+    container_name: mfp-cloudflared
+    restart: always
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks: [edge]
+    depends_on: { caddy: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"], interval: 15s, timeout: 5s, retries: 8, start_period: 20s }
+
+  # docker compose --profile ngrok …: a free ngrok dev domain (NGROK_DOMAIN, e.g. name.ngrok-free.dev) in front of
+  # http://caddy:8080, without a domain of your own, open ports or router settings. APP_DOMAIN is then NGROK_DOMAIN.
+  ngrok:
+    profiles: [ngrok]
+    image: ngrok/ngrok:3.39.13-debian
+    container_name: mfp-ngrok
+    restart: always
+    command: ["http", "caddy:8080", "--url", "https://${NGROK_DOMAIN:-}", "--log", "stdout", "--log-format", "json"]
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+    networks: [edge]
+    depends_on: { caddy: { condition: service_healthy } }
+    # the agent's own API (inside the container only) lists the tunnel once ngrok has it online
+    healthcheck: { test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/4040 && printf 'GET /api/tunnels HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q public_url <&3"], interval: 15s, timeout: 5s, retries: 8, start_period: 15s }
+
+networks:
+  edge:
+
+volumes:
+  caddy_data:
+  caddy_config:
+  # the models are big (about 5 GB): OLLAMA_VOLUME may name an existing volume that has them already
+  ollama_data:
+    name: ${OLLAMA_VOLUME:-marketingflow-ai-prod_ollama_data}

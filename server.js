@@ -58,7 +58,7 @@ app.use("/uploads", (req, res, next) => {
 app.use("/uploads", express.static(path.join(__dirname, "uploads"), { maxAge: "7d" }));
 app.get("/photos/:id", systemRoute, (req, res, next) => require("./src/services/photos").servePhoto(req, res).catch(next)); // product + chat photos (Meta downloads them)
 app.use(systemRouteFor(["/privacy", "/terms", "/data-deletion", "/api/meta/data-deletion", "/api/meta/deauthorize"]), require("./src/routes/legal"));
-app.use("/webhooks/meta", systemRoute, require("./src/routes/webhooks"));
+app.use(["/webhooks/meta", "/api/webhooks/meta"], systemRoute, require("./src/routes/webhooks")); // both addresses work in the Meta app
 app.use("/internal", systemRoute, require("./src/routes/internal"));
 app.use(systemRouteFor(["/pay/", "/webhooks/payments/", "/webhooks/courier/", "/feedback/", "/assets/", "/d/", "/shop/"]), require("./src/routes/publicPages"));
 app.use("/api/auth", noOperators, auditRequests, systemRoute, require("./src/routes/auth"));
@@ -72,7 +72,7 @@ app.get("/chat-test/:key", (req, res) => { res.setHeader("Content-Type", "text/h
 
 // Facebook Login (browser redirects, the session cookie identifies the workspace)
 app.get("/api/meta/connect", meta.startConnect);
-app.get("/auth/facebook/callback", meta.finishConnect);
+app.get(["/auth/facebook/callback", "/api/meta/callback"], meta.finishConnect); // FB_REDIRECT_URI names the one in use
 
 // Everything below needs a logged-in user (req.user, req.org), the right permission, and stays in the workspace
 app.use("/api", noOperators, requireLogin, auditRequests, enforcePolicy);

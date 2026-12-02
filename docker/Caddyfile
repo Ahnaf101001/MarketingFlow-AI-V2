@@ -1,0 +1,79 @@
+# MarketingFlow AI V2: the public entrance (docker-compose.prod.yml, docs/LIVE_DOMAIN_SETUP.md).
+#   https://{$APP_DOMAIN}          the workspace, /admin (Super Admin), /api/*, webhooks, payment and shop pages
+#   https://www.{$APP_DOMAIN}      -> https://{$APP_DOMAIN} (301)
+#   https://{$N8N_DOMAIN}          the n8n editor, behind basic auth and an optional IP list
+#   http://caddy:8080              the same three hosts for a Cloudflare Tunnel (inside Docker only, not published)
+# CADDY_TLS: an email address = Let's Encrypt certificates (the domain's A record points at this server),
+#            "internal" = Caddy's own certificate (behind a Cloudflare Tunnel, or a local test).
+{
+	email {$ACME_EMAIL}
+	servers {
+		# Docker and the Cloudflare Tunnel are private addresses: their X-Forwarded-For / -Proto are believed
+		trusted_proxies static private_ranges
+	}
+}
+
+(security) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		?X-Frame-Options "SAMEORIGIN"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+		-X-Powered-By
+		defer
+	}
+}
+
+(app) {
+	import security
+	# the n8n callbacks and AI calls reach the app inside Docker; from outside they don't exist
+	@internal path /internal /internal/*
+	respond @internal 404
+	encode zstd gzip
+	# /, /admin, /api/*, /webhooks/*, /socket.io/* (should it ever be used) and every other path: the web service
+	reverse_proxy web:3000 {
+		health_uri /api/health
+		health_interval 30s
+	}
+}
+
+(n8n) {
+	import security
+	@outside not client_ip {$N8N_ALLOWED_IPS}
+	respond @outside 403
+	basic_auth {
+		{$N8N_BASIC_AUTH_USER} {$N8N_BASIC_AUTH_HASH}
+	}
+	reverse_proxy n8n:5678
+}
+
+{$APP_DOMAIN} {
+	tls {$CADDY_TLS}
+	import app
+}
+
+www.{$APP_DOMAIN} {
+	tls {$CADDY_TLS}
+	redir https://{$APP_DOMAIN}{uri} permanent
+}
+
+{$N8N_DOMAIN} {
+	tls {$CADDY_TLS}
+	import n8n
+}
+
+# Origin of the Cloudflare Tunnel: Cloudflare holds the certificate and sends X-Forwarded-Proto: https
+http://:8080 {
+	@www host www.{$APP_DOMAIN}
+	handle @www {
+		redir https://{$APP_DOMAIN}{uri} permanent
+	}
+	@n8n host {$N8N_DOMAIN}
+	handle @n8n {
+		import n8n
+	}
+	handle {
+		import app
+	}
+}
