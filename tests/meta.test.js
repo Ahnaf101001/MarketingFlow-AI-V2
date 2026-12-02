@@ -347,17 +347,37 @@ test("courier: a parcel is cancelled and fetched back by its adapter, or by hand
   couriers.ADAPTERS.steadfast.host = couriers.ADAPTERS.pathao.host = "http://127.0.0.1:18081";
   try {
     const cred = (o) => ({ credentials: encrypt(JSON.stringify(o)) }), parent = { providerId: "55", trackingNo: "TR" };
+    const to = { name: "Shop (Main)", phone: "01711000000", address: "House 1, Road 2, Mirpur, Dhaka" }, order = { orderNo: "RF-1", customerName: "A", phone: "01712345678", address: "House 9, Banani", district: "Dhaka", items: [{ qty: 2 }] }, ship = { _id: "abcdef123456", items: [] };
     await couriers.ADAPTERS.steadfast.cancel(cred({ api_key: "a", secret_key: "b" }), parent);
-    assert.equal((await couriers.ADAPTERS.steadfast.returnPickup(cred({ api_key: "a", secret_key: "b" }), {}, {}, parent)).providerId, "77");
+    assert.equal((await couriers.ADAPTERS.steadfast.returnPickup(cred({ api_key: "a", secret_key: "b" }), ship, order, parent, to)).providerId, "77");
     assert.deepEqual(seen.map((x) => x[0]), ["/create_return_request", "/create_return_request"]);
+    await assert.rejects(couriers.ADAPTERS.pathao.returnPickup(cred({ client_id: "1", return_path: "/r/{id}" }), ship, order, parent, null), /return address/, "no return address: no guess");
     const none = cred({ client_id: "1", client_secret: "2" });
     assert.match((await couriers.ADAPTERS.pathao.cancel(none, parent)).byHand, /panel/);
     const own = cred({ client_id: "1", cancel_path: "/orders/{id}/cancel", return_path: "/orders/{id}/return" });
     await couriers.ADAPTERS.pathao.cancel(own, parent);
-    assert.equal((await couriers.ADAPTERS.pathao.returnPickup(own, {}, { customerName: "A", phone: "1", address: "x" }, parent)).trackingNo, "R9");
+    assert.equal((await couriers.ADAPTERS.pathao.returnPickup(own, ship, order, parent, to)).trackingNo, "R9");
+    const sent = seen.find((x) => x[0] === "/orders/55/return")[1];
+    assert.deepEqual([sent.pickup_phone, sent.recipient_phone, sent.recipient_address, sent.item_quantity], ["01712345678", "01711000000", to.address, 2], "from the customer to the shop");
     assert.ok(seen.some((x) => x[0] === "/orders/55/cancel") && seen.some((x) => x[0] === "/orders/55/return"));
     await assert.rejects(couriers.ADAPTERS.pathao.cancel(cred({ cancel_path: "https://evil/x" }), parent));
   } finally { s.close(); [couriers.ADAPTERS.steadfast.host, couriers.ADAPTERS.pathao.host] = keep; }
+}));
+
+test("archive: old messages and AI usage move to the archive and stay readable; the audit log never moves (FR-DATA-02)", () => runSystem(async () => {
+  const gov = require("../src/services/governance"), old = new Date(Date.now() - 400 * 86400e3), db = M.Message.db.db;
+  const conv = `arch-${org}`;
+  await M.Message.collection.insertMany([{ _id: `m1-${org}`, organizationId: org, conversationId: conv, at: old, text: "old one" }, { _id: `m2-${org}`, organizationId: org, conversationId: conv, at: new Date(), text: "new one" }]);
+  await M.AiUsageRecord.collection.insertOne({ _id: `u1-${org}`, organizationId: org, task: "support.reply", createdAt: old, credits: 1 });
+  await M.AuditLog.collection.insertOne({ _id: `a1-${org}`, organizationId: org, action: "test.old", createdAt: old });
+  const moved = await gov.archive();
+  assert.ok(moved.Message >= 1 && moved.AiUsageRecord >= 1 && !("AuditLog" in moved));
+  assert.equal(await M.Message.collection.countDocuments({ organizationId: org, conversationId: conv }), 1, "the new message stays");
+  assert.deepEqual((await gov.archived(org, "Message")).map((m) => m.text), ["old one"]);
+  assert.equal(await M.AuditLog.collection.countDocuments({ _id: `a1-${org}` }), 1, "audit rows are never moved");
+  await assert.rejects(gov.archived(org, "AuditLog"));
+  for (const c of ["messages_archive", "aiusagerecords_archive"]) await db.collection(c).deleteMany({ organizationId: org });
+  await M.AuditLog.collection.deleteOne({ _id: `a1-${org}` }).catch(() => {});
 }));
 
 test("retention: each segment has its own message; consent, pause and once a week are kept", () => inShop(async () => {

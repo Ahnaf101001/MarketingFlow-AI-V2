@@ -87,17 +87,29 @@ async function merge(org, keepId, dropId, why = "", by = "system") {
   return Customer.findOne({ _id: keep._id, organizationId: org });
 }
 
-// Possible duplicates: similar name and the same district (a list for a person)
-async function duplicates(org, threshold = null) {
+// Possible duplicates among ALL customers of the shop (a list for a person; merging keeps every touch).
+// The database groups people by blocks (same email, same name block from lib/names.js), so nobody is left out;
+// only people inside one block are compared. Two different phone numbers mean two people.
+async function duplicates(org, threshold = null, { max = 100 } = {}) {
   const limit = threshold ?? (await Organization.findById(org).select("crm").lean())?.crm?.dedupThreshold ?? 0.82; // the shop decides how alike (FR-MKT-LEAD-03)
-  const rows = await Customer.find({ organizationId: org, mergedInto: null, name: { $ne: "" } }).select("name phone email district").sort({ updatedAt: -1 }).limit(600).lean();
-  const out = [];
-  for (let i = 0; i < rows.length && out.length < 50; i++) for (let j = i + 1; j < rows.length; j++) {
-    const a = rows[i], b = rows[j];
-    if (a.email && a.email === b.email) out.push({ a, b, why: "same email" });
-    else if (a.district === b.district && (!a.phone || !b.phone) && similar(a.name, b.name) >= limit) out.push({ a, b, why: "similar name", score: Math.round(similar(a.name, b.name) * 100) });
+  const live = { organizationId: org, mergedInto: null };
+  const pick = "name phone email district";
+  const blocks = async (field) => (await Customer.aggregate([{ $match: { ...live, [field]: { $nin: [null, ""] } } }, ...(field === "nameKeys" ? [{ $unwind: "$nameKeys" }] : []), { $group: { _id: `$${field}`, ids: { $push: "$_id" }, n: { $sum: 1 } } }, { $match: { n: { $gt: 1 } } }, { $sort: { n: -1 } }, { $limit: 5000 }]).allowDiskUse(true)).map((g) => g.ids);
+  const seen = new Set(), out = [], cache = new Map();
+  const rows = async (ids) => { const miss = ids.filter((i) => !cache.has(i)); if (miss.length) for (const r of await Customer.find({ ...live, _id: { $in: miss } }).select(pick).lean()) cache.set(r._id, r); return ids.map((i) => cache.get(i)).filter(Boolean); };
+  const add = (a, b, why, score) => { const k = [a._id, b._id].sort().join(); if (seen.has(k) || out.length >= max) return; seen.add(k); out.push({ a, b, why, ...(score ? { score } : {}) }); };
+  for (const ids of await blocks("email")) { const l = await rows(ids.slice(0, 200)); for (let i = 1; i < l.length; i++) add(l[0], l[i], "same email"); }
+  for (const ids of await blocks("nameKeys")) {
+    if (out.length >= max) break;
+    const l = await rows(ids.slice(0, 300));
+    for (let i = 0; i < l.length; i++) for (let j = i + 1; j < l.length; j++) {
+      const a = l[i], b = l[j];
+      if (a.phone && b.phone && a.phone !== b.phone) continue;
+      const s = similar(a.name, b.name);
+      if (s >= limit) add(a, b, a.district && a.district === b.district ? "similar name, same district" : "similar name", Math.round(s * 100));
+    }
   }
-  return out;
+  return out.sort((x, y) => (y.why === "same email") - (x.why === "same email") || (y.score || 0) - (x.score || 0));
 }
 
 /* ---------- numbers ---------- */
@@ -111,7 +123,7 @@ async function recount(org, phone) {
   const gap = a?.n > 1 ? (a.last - a.first) / DAY / (a.n - 1) : 45; // their own rhythm
   const churn = days == null ? "" : days > Math.max(90, gap * 3) ? "high" : days > Math.max(45, gap * 1.8) ? "medium" : "low";
   const stage = a?.done > 1 ? "repeat" : a?.done === 1 ? "customer" : a?.n ? "buyer" : c.stage;
-  return Customer.findOneAndUpdate({ _id: c._id, organizationId: org }, { orderCount: a?.n || 0, totalSpent: M.add(a?.spent || 0), firstOrderAt: a?.first || null, lastOrderAt: a?.last || null, returns, churnRisk: churn, stage, loyaltyPoints: Math.floor((a?.spent || 0) / 100) }, { new: true }).lean();
+  return Customer.findOneAndUpdate({ _id: c._id, organizationId: org }, { orderCount: a?.n || 0, totalSpent: M.add(a?.spent || 0), firstOrderAt: a?.first || null, lastOrderAt: a?.last || null, returns, churnRisk: churn, stage, loyaltyPoints: Math.max(0, Math.floor((a?.spent || 0) / 100) - (c.loyaltyRedeemed || 0)) }, { new: true }).lean();
 }
 async function recountAll(org) {
   const phones = await Order.distinct("phone", { organizationId: org, updatedAt: { $gte: new Date(Date.now() - 2 * DAY) } });

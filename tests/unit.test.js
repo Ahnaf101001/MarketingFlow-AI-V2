@@ -498,3 +498,30 @@ test("branch rights: a person with branches needs a location of them", async () 
   assert.equal(await p.branchWarehouses({ branchIds: [] }), null);
   assert.throws(() => p.needBranch({ branchIds: ["b"] }, "c")); p.needBranch({ branchIds: ["b"] }, "b"); p.needBranch({ branchIds: ["b"] }, null);
 });
+
+test("live numbers: a price or stock the model wrote is replaced by code; fees and discounts stay", () => {
+  const P = [{ names: ["Jamdani Saree"], prices: [4500], stock: 3 }, { names: ["Cotton Panjabi"], prices: [1200, 1500], stock: "available" }];
+  assert.deepEqual(V.liveNumbers("Jamdani Saree costs 4200 taka. Only 9 pcs left.", P), { text: "Jamdani Saree costs 4500 taka. Only 3 pcs left.", fixed: 2 });
+  assert.equal(V.liveNumbers("Cotton Panjabi is ৳999.", P).text, "Cotton Panjabi is ৳1200–1500.");
+  assert.equal(V.liveNumbers("Jamdani Saree 4500 taka, delivery charge 120 taka.", P).fixed, 0);
+  assert.equal(V.liveNumbers("Jamdani Saree or Cotton Panjabi from 999 taka.", P).fixed, 0, "two products in one sentence: nothing is guessed");
+});
+
+test("duplicates over all customers: name blocks without honorifics", () => {
+  const { nameKeysOf } = require("../src/lib/names");
+  assert.deepEqual(nameKeysOf("Md. Rahim Uddin"), ["rah", "udd"]);
+  assert.deepEqual(nameKeysOf("Rahim  uddin"), nameKeysOf("MR RAHIM UDDIN"));
+  assert.ok(nameKeysOf("রহিম উদ্দিন").length === 2);
+  assert.deepEqual(nameKeysOf(""), []);
+});
+
+test("vector index: the same vector always lands in the same buckets, a near one shares a bucket", () => {
+  const L = require("../src/lib/vectorIndex");
+  const a = Array.from({ length: 64 }, (_, i) => Math.sin(i + 1)), near = a.map((x, i) => x + (i % 7 === 0 ? 0.05 : 0)), far = a.map((x) => -x);
+  assert.deepEqual(L.bucketsOf(a), L.bucketsOf([...a]));
+  assert.equal(L.bucketsOf(a).length, L.TABLES);
+  const probes = new Set(L.probesOf(a));
+  assert.ok(L.bucketsOf(near).some((k) => probes.has(k)));
+  assert.ok(!L.bucketsOf(far).some((k) => L.bucketsOf(a).includes(k)));
+  assert.ok(L.cosine(a, near) > 0.99 && L.cosine(a, far) < -0.99);
+});

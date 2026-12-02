@@ -58,10 +58,59 @@ async function text(service) {
   rows("ai_models_ready", [["", reg.models.length]]);
   rows("ai_model_active", gateway.load().map((x) => [labels({ model: x.model }), x.active]));
   rows("ai_model_waiting", gateway.load().map((x) => [labels({ model: x.model }), x.waiting]));
+  // Meta's quota (the share Meta itself reports), sync lag and publishing success (SRS 18)
+  rows("meta_quota_used_percent", Object.entries(outbound.metaUsage).map(([h, u]) => [labels({ header: h }), Date.now() - u.at < 3600e3 ? u.pct : 0]));
+  const ops = await operations().catch(() => null);
+  if (ops) {
+    rows("sync_lag_seconds", ops.lag.map(([kind, s]) => [labels({ kind }), s]));
+    rows("sync_stale_assets", ops.stale.map(([kind, n]) => [labels({ kind }), n]));
+    rows("publish_targets_24h", ops.publish.map(([result, n]) => [labels({ result }), n]));
+    rows("publish_success_ratio_24h", [["", ops.ratio]]);
+  }
+  // the model server (AI-INF-03): Ollama has no metrics address, so its loaded models and memory are read from /api/ps
+  const ps = await modelServer().catch(() => null);
+  rows("ai_server_up", [["", ps ? 1 : 0]]);
+  if (ps) { rows("ai_server_model_bytes", ps.map((x) => [labels({ model: x.name, kind: "total" }), x.size || 0]).concat(ps.map((x) => [labels({ model: x.name, kind: "vram" }), x.size_vram || 0]))); }
+  // this container (cgroup v2): memory and CPU time
+  const cg = container();
+  if (cg) { rows("container_memory_bytes", [[labels({ kind: "used" }), cg.mem], ...(cg.limit ? [[labels({ kind: "limit" }), cg.limit]] : [])]); rows("container_cpu_seconds_total", [["", cg.cpu]], "counter"); }
+  const cpu = process.cpuUsage();
+  rows("process_cpu_seconds_total", [["", (cpu.user + cpu.system) / 1e6]], "counter");
   const mem = process.memoryUsage();
   rows("process_memory_bytes", [[labels({ kind: "rss" }), mem.rss], [labels({ kind: "heap" }), mem.heapUsed]]);
   rows("process_uptime_seconds", [["", Math.round(process.uptime())]]);
   return out.join("\n") + "\n";
+}
+
+// Cached for 30 s: Prometheus may ask often, the database should not be asked as often
+let opsCache = null;
+async function operations() {
+  if (opsCache && Date.now() - opsCache.at < 30e3) return opsCache.v;
+  const { runSystem } = require("./lib/tenant"), { SocialAccount, AdAccount, ContentItem } = require("./models");
+  const v = await runSystem(async () => {
+    const now = Date.now(), lag = [], stale = [];
+    for (const [kind, Model, q] of [["pages", SocialAccount, { platform: { $in: ["Facebook", "Instagram"] } }], ["ad_accounts", AdAccount, { selected: { $ne: false } }]]) {
+      const oldest = await Model.findOne({ ...q, lastSyncAt: { $ne: null } }).sort({ lastSyncAt: 1 }).select("lastSyncAt").lean();
+      lag.push([kind, oldest ? Math.round((now - oldest.lastSyncAt) / 1000) : 0]);
+      stale.push([kind, await Model.countDocuments({ ...q, $or: [{ lastSyncAt: null }, { lastSyncAt: { $lt: new Date(now - 6 * 3600e3) } }] })]);
+    }
+    const res = await ContentItem.aggregate([{ $match: { updatedAt: { $gte: new Date(now - 86400e3) } } }, { $unwind: "$targets" }, { $match: { "targets.status": { $in: ["published", "failed", "on_facebook"] } } }, { $group: { _id: "$targets.status", n: { $sum: 1 } } }]);
+    const publish = res.map((r) => [r._id, r.n]), ok = res.filter((r) => r._id !== "failed").reduce((a, r) => a + r.n, 0), all = res.reduce((a, r) => a + r.n, 0);
+    return { lag, stale, publish, ratio: all ? Math.round((ok / all) * 1000) / 1000 : 1 };
+  });
+  opsCache = { at: Date.now(), v };
+  return v;
+}
+async function modelServer() {
+  const r = await fetch(`${require("./config").AI.OLLAMA_URL}/api/ps`, { signal: AbortSignal.timeout(2000) });
+  if (!r.ok) return null;
+  return (await r.json()).models || [];
+}
+function container() {
+  const fs = require("fs"), read = (f) => { try { return fs.readFileSync(`/sys/fs/cgroup/${f}`, "utf8").trim(); } catch { return null; } };
+  const mem = Number(read("memory.current")), max = read("memory.max"), cpu = /usage_usec (\d+)/.exec(read("cpu.stat") || "")?.[1];
+  if (!mem) return null;
+  return { mem, limit: max && max !== "max" ? Number(max) : 0, cpu: cpu ? Number(cpu) / 1e6 : 0 };
 }
 
 function allowed(header, token = process.env.METRICS_TOKEN || "") {

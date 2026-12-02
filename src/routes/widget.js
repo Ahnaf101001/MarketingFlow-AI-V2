@@ -53,6 +53,13 @@ router.get("/:key", handle(async (req, res) => {
   res.json({ name: org.name || "Shop", color: org.widgetColor || "#5b47e0" });
 }));
 
+// SRS 6.2: the shop's catalogue for visitors, with its customer-facing filters (the shop page /shop/:key uses it)
+router.get("/:key/catalogue", handle(async (req, res) => {
+  const org = await shopOf(req.params.key);
+  const cs = require("../services/catalogueSearch");
+  const r = await runTenant(org._id, () => cs.search(org._id, req.query, { limit: 120 }));
+  res.json({ shop: org.name, filters: r.filters, rows: r.rows.map(cs.publicRow) });
+}));
 router.get("/:key/messages", handle(async (req, res) => {
   const org = await shopOf(req.params.key);
   const conv = await Conversation.findOne({ organizationId: org._id, psid: visitor(req.query.v) }).select("messages").lean();

@@ -1,5 +1,6 @@
 // Small UI helpers shared by every page. Dates are in the shop's timezone (tz.js).
 import { show, ymdIn, hmIn, todayIn, addDays, toInput } from "./tz.js";
+import { t as tr, translateDom } from "./i18n.js";
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -26,7 +27,7 @@ export const toLocalInput = toInput;
 
 export const pill = (text, color = "grey") => `<span class="pill p-${color}">${esc(text)}</span>`;
 // empty("No orders yet", "They appear here…", `<button …>`)  (the 3rd part is ready-made HTML, e.g. a button)
-export const empty = (title, hint = "", actionHtml = "") => `<div class="empty"><b>${esc(title)}</b>${esc(hint)}${actionHtml ? `<div class="mt">${actionHtml}</div>` : ""}</div>`;
+export const empty = (title, hint = "", actionHtml = "") => `<div class="empty" role="status"><b>${esc(tr(title))}</b>${esc(tr(hint))}${actionHtml ? `<div class="mt">${actionHtml}</div>` : ""}</div>`;
 
 export const ORDER_STATUS = { draft: ["Draft", "grey"], on_hold: ["On hold", "red"], processing: ["Processing", "blue"], partially_fulfilled: ["Partly sent", "purple"], completed: ["Completed", "green"], pending: ["To call", "yellow"], confirmed: ["Confirmed", "blue"], packed: ["Packed", "purple"], shipped: ["Shipped", "purple"], delivered: ["Delivered", "green"], returned: ["Returned", "grey"], cancelled: ["Cancelled", "grey"] };
 export const orderPill = (status) => pill(...(ORDER_STATUS[status] || [status, "grey"]));
@@ -38,8 +39,8 @@ export const options = (list, selected) =>
 // table([["Header", row => html], ...], rows, { rowAttrs: row => 'data-action="open" data-id=".."' })
 export function table(columns, rows, { emptyText = "Nothing here yet", rowAttrs } = {}) {
   if (!rows.length) return empty(emptyText);
-  const head = columns.map(([h]) => `<th>${h}</th>`).join("");
-  const body = rows.map((r) => `<tr ${rowAttrs ? rowAttrs(r) : ""}>${columns.map(([h, cell]) => `<td data-label="${esc(h)}">${cell(r)}</td>`).join("")}</tr>`).join(""); // data-label: shown on phones
+  const head = columns.map(([h]) => `<th scope="col">${h ? tr(h) : ""}</th>`).join("");
+  const body = rows.map((r) => `<tr ${rowAttrs ? rowAttrs(r) : ""}>${columns.map(([h, cell]) => `<td data-label="${esc(tr(h))}">${cell(r)}</td>`).join("")}</tr>`).join(""); // data-label: shown on phones
   return `<div class="table"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
@@ -234,3 +235,24 @@ const ICONS = {
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
 };
 export const icon = (name) => `<svg class="i i-${name}" viewBox="0 0 24 24">${ICONS[name] || ""}</svg>`;
+
+// Accessibility (SRS 16): every field gets the name of the label next to it, and pictures without a text are marked as decoration.
+// Forms are built in many places with <label>text</label><input>; this links them for screen readers without changing each form.
+let a11yId = 0;
+export function linkLabels(root = document) {
+  for (const f of root.querySelectorAll("input:not([type=hidden]), select, textarea")) {
+    if (f.getAttribute("aria-label") || f.closest("label") || (f.id && root.querySelector?.(`label[for="${CSS.escape(f.id)}"]`))) continue;
+    let l = f.previousElementSibling;
+    while (l && l.tagName !== "LABEL" && !l.matches("input, select, textarea")) l = l.previousElementSibling;
+    if (!l || l.tagName !== "LABEL") l = f.parentElement?.querySelector(":scope > label:not([for])");
+    const txt = (l?.textContent || f.title || f.placeholder || "").replace(/\s+/g, " ").trim();
+    if (l && !l.htmlFor) { if (!f.id) f.id = `f-a11y-${++a11yId}`; l.htmlFor = f.id; }
+    else if (txt) f.setAttribute("aria-label", txt);
+  }
+  for (const img of root.querySelectorAll("img:not([alt])")) img.alt = "";
+}
+if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+  let queued = false;
+  new MutationObserver(() => { if (queued) return; queued = true; requestAnimationFrame(() => { queued = false; linkLabels(document); translateDom(document.body); }); })
+    .observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+}

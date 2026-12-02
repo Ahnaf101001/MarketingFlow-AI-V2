@@ -6,6 +6,43 @@ const { withLock } = require("./platform/queue");
 
 const TEST_SUB = /^Drone Store /, TEST_TYPE = /^Drone (Shop|Store) /;
 const STEPS = {
+  // bucket keys of the knowledge vector index for chunks made before it (FR-COM-KB-01)
+  async knowledgeIndex(db) {
+    const { bucketsOf } = require("./lib/vectorIndex");
+    let n = 0;
+    for await (const c of db.collection("knowledgechunks").find({ lsh: { $exists: false }, "vector.0": { $exists: true } }, { projection: { vector: 1 } })) n += (await db.collection("knowledgechunks").updateOne({ _id: c._id }, { $set: { lsh: bucketsOf(c.vector) } })).modifiedCount;
+    return n;
+  },
+  // money becomes DECIMAL (FR-DATA-01): every money field of every collection, also inside arrays (order items, variants)
+  async decimalMoney(db) {
+    const isMoney = (t) => t.instance === "Decimal128";
+    let n = 0;
+    for (const model of Object.values(mongoose.models)) {
+      const top = [], arrays = {};
+      model.schema.eachPath((path, t) => {
+        if (isMoney(t)) top.push(path);
+        else if (t.schema) t.schema.eachPath((sub, st) => { if (isMoney(st)) (arrays[path] ||= []).push(sub); });
+      });
+      const coll = db.collection(model.collection.collectionName);
+      for (const f of top) n += (await coll.updateMany({ [f]: { $type: ["double", "int", "long"] } }, [{ $set: { [f]: { $toDecimal: { $round: [`$${f}`, 2] } } } }])).modifiedCount;
+      for (const [arr, subs] of Object.entries(arrays)) {
+        const fix = Object.fromEntries(subs.map((s) => [s, { $cond: [{ $in: [{ $type: `$$x.${s}` }, ["double", "int", "long"]] }, { $toDecimal: { $round: [`$$x.${s}`, 2] } }, `$$x.${s}`] }]));
+        n += (await coll.updateMany({ $or: subs.map((s) => ({ [`${arr}.${s}`]: { $type: ["double", "int", "long"] } })) }, [{ $set: { [arr]: { $map: { input: `$${arr}`, as: "x", in: { $mergeObjects: ["$$x", fix] } } } } }])).modifiedCount;
+      }
+    }
+    return n;
+  },
+  // name blocks of every customer, for the duplicate search over all customers (FR-MKT-LEAD-03)
+  async customerNameKeys(db) {
+    const { nameKeysOf } = require("./lib/names");
+    let n = 0, ops = [];
+    for await (const c of db.collection("customers").find({ $or: [{ nameKeys: { $exists: false } }, { nameKeys: { $size: 0 } }], name: { $nin: ["", null] } }, { projection: { name: 1 } })) {
+      ops.push({ updateOne: { filter: { _id: c._id }, update: { $set: { nameKeys: nameKeysOf(c.name) } } } });
+      if (ops.length >= 500) { n += (await db.collection("customers").bulkWrite(ops)).modifiedCount; ops = []; }
+    }
+    if (ops.length) n += (await db.collection("customers").bulkWrite(ops)).modifiedCount;
+    return n;
+  },
   // every chat message gets an id and its own row
   async messages(db) {
     const chats = db.collection("conversations"), rows = db.collection("messages");

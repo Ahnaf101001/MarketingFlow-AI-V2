@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="/css/phone.css" media="(max-width: 800px)" /><!-- the whole phone look -->
   </head>
   <body>
+    <a class="skip-link" href="#page">Skip to the content</a>
     <!-- Login / sign-up screen (js/app.js shows it when you are logged out) -->
     <div id="auth" class="auth hidden"></div>
 
@@ -35,20 +36,20 @@
         <div class="brand">
           <div class="logo" id="logo"></div>
           <span>MarketingFlow AI</span>
-          <button class="bell" id="bell" title="Notifications"></button>
+          <button class="bell" id="bell" title="Notifications" aria-label="Notifications"></button>
         </div>
-        <nav id="nav"></nav>
+        <nav id="nav" aria-label="Main menu"></nav>
         <a class="nav to-admin" id="toAdmin" href="#admin" hidden></a><!-- Super Admins only: workspace -> portal -->
         <div class="me">
           <div class="avatar" id="meAvatar"></div>
           <div><b id="meName"></b><small id="meBusiness"></small></div>
-          <button id="logout" title="Log out"></button>
+          <button id="logout" title="Log out" aria-label="Log out"></button>
         </div>
         <a class="to-workspace" id="toWorkspace" href="#overview" hidden></a><!-- portal -> workspace -->
       </aside>
-      <main id="page"></main>
+      <main id="page" tabindex="-1" aria-live="polite"></main>
       <!-- Phone only: bottom bar Home · Chats · Orders · Products · More (filled by js/app.js) -->
-      <nav class="tabbar" id="tabbar"></nav>
+      <nav class="tabbar" id="tabbar" aria-label="Quick menu"></nav>
     </div>
 
     <!-- One shared pop-up window (js/ui.js -> openModal) -->

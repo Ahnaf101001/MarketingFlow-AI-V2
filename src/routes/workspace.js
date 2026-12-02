@@ -99,7 +99,7 @@ team.post("/invite", handle(async (req, res) => {
   res.json({ ok: true, ...(isNew ? await passwordLink(user._id, req) : { note: "This person already has an account and sees your workspace now" }) });
 }));
 team.put("/:userId", handle(async (req, res) => {
-  await requireFreshMfaIfOn(req);
+  await requireFreshMfa(req); // every change of a person's role or rights needs a fresh two-step code (SRS 15)
   const m = membership(req.body);
   await checkRole(req, m);
   const r = await M.Membership.findOneAndUpdate({ organizationId: req.org, userId: req.params.userId }, { ...m, ...(req.body.status ? { status: req.body.status === "active" ? "active" : "disabled" } : {}) }, { new: true }).lean();
@@ -108,8 +108,6 @@ team.put("/:userId", handle(async (req, res) => {
   await audit(req.org, "role.changed", { entity: "User", entityId: req.params.userId, after: m, actor: req.user });
   res.json(r);
 }));
-// Role changes: people who use two-step login have to confirm them
-async function requireFreshMfaIfOn(req) { if (req.user.mfaOn) await requireFreshMfa(req); }
 team.delete("/:userId", handle(async (req, res) => {
   const r = await M.Membership.findOneAndUpdate({ organizationId: req.org, userId: req.params.userId }, { status: "removed" }).lean();
   if (!r) throw fail(404, "Not in your team");
@@ -118,6 +116,8 @@ team.delete("/:userId", handle(async (req, res) => {
   res.json({ ok: true });
 }));
 const goodPerms = (list) => { const l = [].concat(list || []).filter((p) => PERMISSIONS.includes(p)); if (!l.length) throw fail(400, "Choose at least one permission"); return l; };
+// changing or deleting a role changes the rights of everybody who has it: a fresh two-step code (SRS 15)
+team.use("/roles/:id", (req, res, next) => (req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" ? requireFreshMfa(req).then(() => next(), next) : next()));
 crud(team, "/roles", M.Role, { fields: ["name", "permissions"], required: ["name"], before: (d, req) => { if (d.permissions) { d.permissions = goodPerms(d.permissions); if (!can(req, "*")) for (const p of d.permissions) need(req, p); } }, after: () => forgetSessions() });
 crud(team, "/branches", M.Branch, { fields: ["name", "address", "district", "phone", "hours", "active"], required: ["name"] });
 

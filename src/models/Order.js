@@ -1,7 +1,7 @@
 // An order. Status flow (see services/orders.js):
 //   draft -> pending -> confirmed -> processing -> packed -> shipped -> delivered -> completed
 //   branches: cancelled, on_hold (risk or approval), partially_fulfilled, returned
-const { mongoose, Schema, newId, options } = require("./_base");
+const { mongoose, Schema, newId, options, f: { money, moneyOrNull, notNegative } } = require("./_base");
 
 const itemSchema = new Schema(
   {
@@ -11,8 +11,8 @@ const itemSchema = new Schema(
     variantName: { type: String, default: "" },
     qty: { type: Number, default: 1, min: 1 },
     parts: { type: Array, default: undefined }, // bundle: the parts that leave the stock
-    price: { type: Number, default: 0 },
-    fullPrice: { type: Number, default: null }, // price before the offer (only when there was one)
+    price: money,
+    fullPrice: moneyOrNull, // price before the offer (only when there was one)
   },
   { _id: false }
 );
@@ -36,19 +36,27 @@ const orderSchema = new Schema(
     zone: { type: String, default: null },
 
     items: { type: [itemSchema], default: [] },
-    subtotal: { type: Number, default: 0 },
-    deliveryFee: { type: Number, default: 0 },
-    discount: { type: Number, default: 0 },
+    subtotal: money,
+    deliveryFee: money,
+    discount: money,
     promoCode: { type: String, default: "" },
-    tax: { type: Number, default: 0 },
+    tax: money,
     taxLines: { type: Array, default: [] },
     currency: { type: String, default: "BDT" },
-    total: { type: Number, required: true, min: 0 },
+    total: { ...money, default: undefined, required: true, validate: notNegative },
 
+    // SRS 9.10: home delivery by a courier, collection at a branch of the shop, or a digital product sent as a link
+    fulfilment: {
+      mode: { type: String, default: "delivery" }, // delivery | pickup | digital
+      branchId: { type: String, default: null }, pickupCode: { type: String, default: "" }, readyAt: { type: Date, default: null }, collectedAt: { type: Date, default: null },
+      digitalTokenHash: { type: String, default: null }, digitalExpiresAt: { type: Date, default: null }, digitalSentAt: { type: Date, default: null },
+    },
+    loyaltyPointsUsed: { type: Number, default: 0 }, // SRS 9.13: points the customer paid with
+    loyaltyDiscount: money,
     paymentMethod: { type: String, default: "COD" }, // COD | bKash | Nagad
     paid: { type: Boolean, default: false },
-    paidAmount: { type: Number, default: 0 }, // verified payments only (services/payments.js)
-    refundedAmount: { type: Number, default: 0 },
+    paidAmount: money, // verified payments only (services/payments.js)
+    refundedAmount: money,
     paymentStatus: { type: String, default: "unpaid" }, // unpaid | partial | paid | refunded | part_refunded
     invoiceNo: { type: String, default: "" },
 
@@ -86,6 +94,7 @@ const orderSchema = new Schema(
   },
   options
 );
+orderSchema.index({ organizationId: 1, "fulfilment.digitalTokenHash": 1 }, { sparse: true });
 orderSchema.index({ organizationId: 1, orderNo: 1 }, { unique: true });
 orderSchema.index({ organizationId: 1, createdAt: -1 });
 orderSchema.index({ organizationId: 1, status: 1 });

@@ -34,21 +34,8 @@ const sendFile = (res, key, body) => { const type = { png: "image/png", jpg: "im
 /* ---------- /api/catalogue ---------- */
 const catalogue = express.Router();
 catalogue.get("/form", handle(async (req, res) => res.json({ ...(await taxonomy.formFields(req.org, String(req.query.type || ""))), types: await M.BusinessType.find({ active: true }).sort({ name: 1 }).select("key name kind").lean() })));
-// Customer-facing filters over the typed values: ?size=M&ram=8GB&minPrice=&maxPrice=
-catalogue.get("/search", handle(async (req, res) => {
-  const { fields } = await taxonomy.formFields(req.org, String(req.query.type || ""));
-  let ids = null;
-  for (const f of fields.filter((x) => x.filterable && req.query[x.key])) {
-    const v = String(req.query[f.key]);
-    const q = f.type === "number" ? { number: Number(v) } : f.type === "boolean" ? { bool: v === "true" } : ["dropdown", "multiselect"].includes(f.type) ? { optionRefs: v } : { text: new RegExp(escapeRegex(v), "i") };
-    const found = new Set(await M.ProductAttributeValue.distinct("productId", { organizationId: req.org, fieldKey: f.key, ...q }));
-    ids = ids ? ids.filter((x) => found.has(x)) : [...found];
-  }
-  const q = { organizationId: req.org, archived: { $ne: true }, status: { $ne: "draft" }, ...(ids ? { _id: { $in: ids } } : {}) };
-  if (req.query.q) { const re = new RegExp(escapeRegex(req.query.q), "i"); const at = await M.ProductAttributeValue.distinct("productId", { organizationId: req.org, text: re }); q.$or = [{ name: re }, { nameBn: re }, { category: re }, { _id: { $in: at } }]; }
-  const rows = (await M.Product.find(q).limit(200).lean()).filter((p) => { const price = stock.priceOf(p, p.variants[0]); return (!req.query.minPrice || price >= Number(req.query.minPrice)) && (!req.query.maxPrice || price <= Number(req.query.maxPrice)); });
-  res.json({ rows, filters: fields.filter((f) => f.filterable).map((f) => ({ key: f.key, name: f.name, options: f.options })) });
-}));
+// Customer-facing filters over the typed values (services/catalogueSearch.js): ?size=M&ram=8GB&minPrice=&maxPrice=
+catalogue.get("/search", handle(async (req, res) => { const r = await require("../services/catalogueSearch").search(req.org, req.query); res.json({ rows: r.rows, filters: r.filters }); }));
 catalogue.post("/file", upload, handle(async (req, res) => {
   if (!req.file) throw fail(400, "Choose a file");
   const type = storage.sniff(req.file.buffer);
@@ -254,6 +241,59 @@ crmRoutes.get("/pipeline", handle(async (req, res) => {
   const p = (await M.Pipeline.findOne({ organizationId: req.org, isDefault: true }).lean()) || { stages: ["new", "contacted", "qualified", "proposal", "won", "lost"] };
   const rows = await M.Customer.find({ organizationId: req.org, mergedInto: null, $or: [{ stage: { $in: ["lead", "buyer"] } }, { pipelineStage: { $ne: "new" } }], ...(req.query.mine ? { assignedTo: req.user.id } : {}) }).sort({ score: -1 }).limit(400).select("name phone score pipelineStage source assignedTo updatedAt").lean();
   res.json({ stages: p.stages, rows });
+}));
+// Voice calls and the appointments made in them (FlowMind brief). OUTCOMES are the result of a call.
+const OUTCOMES = ["answered", "no_answer", "busy", "voicemail", "booked", "ordered", "failed"];
+const callFields = (b) => {
+  const d = pick(b, ["direction", "phone", "customerName", "startedAt", "durationSec", "outcome", "agent", "summary", "transcript", "recordingUrl", "provider", "providerCallId", "orderId"]);
+  if (d.direction && !["inbound", "outbound"].includes(d.direction)) throw fail(400, "Direction is inbound or outbound");
+  if (d.outcome && !OUTCOMES.includes(d.outcome)) throw fail(400, `Outcome is one of: ${OUTCOMES.join(", ")}`);
+  if (d.recordingUrl && !/^https:\/\//.test(d.recordingUrl)) throw fail(400, "The recording link must start with https://");
+  if ("durationSec" in d) d.durationSec = Math.max(0, Math.round(Number(d.durationSec) || 0));
+  if (d.startedAt) d.startedAt = new Date(d.startedAt);
+  return d;
+};
+crmRoutes.get("/calls", handle(async (req, res) => {
+  const q = { organizationId: req.org };
+  if (req.query.outcome) q.outcome = String(req.query.outcome);
+  if (req.query.phone) q.phone = require("../lib/utils").normalizePhone(req.query.phone);
+  res.json(await M.CallLog.find(q).sort({ startedAt: -1 }).limit(300).lean());
+}));
+// numbers for the voice call report: calculated by the database, never by a model
+crmRoutes.get("/calls/report", handle(async (req, res) => {
+  const days = Math.min(365, Math.max(1, Number(req.query.days) || 30)), from = new Date(Date.now() - days * 86400e3);
+  const rows = await M.CallLog.aggregate([{ $match: { organizationId: req.org, startedAt: { $gte: from } } }, { $group: { _id: { outcome: "$outcome", direction: "$direction", agent: { $cond: [{ $eq: ["$agent", "ai"] }, "ai", "staff"] } }, n: { $sum: 1 }, seconds: { $sum: "$durationSec" } } }]);
+  const total = rows.reduce((a, r) => a + r.n, 0), talked = rows.filter((r) => ["answered", "booked", "ordered"].includes(r._id.outcome));
+  const sum = (f) => rows.filter(f).reduce((a, r) => a + r.n, 0);
+  res.json({ days, total, answered: talked.reduce((a, r) => a + r.n, 0), answerRate: total ? Math.round((talked.reduce((a, r) => a + r.n, 0) / total) * 1000) / 10 : null, avgSeconds: talked.length ? Math.round(talked.reduce((a, r) => a + r.seconds, 0) / talked.reduce((a, r) => a + r.n, 0)) : 0, booked: sum((r) => r._id.outcome === "booked"), ordered: sum((r) => r._id.outcome === "ordered"), byAgent: { ai: sum((r) => r._id.agent === "ai"), staff: sum((r) => r._id.agent === "staff") }, inbound: sum((r) => r._id.direction === "inbound"), outbound: sum((r) => r._id.direction === "outbound"), rows });
+}));
+crmRoutes.post("/calls", handle(async (req, res) => {
+  need(req, "customers.edit");
+  const d = callFields(req.body);
+  d.phone = require("../lib/utils").normalizePhone(d.phone);
+  if (!d.phone) throw fail(400, "Write the phone number of the call");
+  if (d.providerCallId) { const was = await M.CallLog.findOne({ organizationId: req.org, providerCallId: String(d.providerCallId) }).lean(); if (was) return res.json(was); } // a telephone system may send a call twice
+  const customer = await crm.upsert(req.org, { phone: d.phone, name: d.customerName || "", touch: { kind: "call", at: new Date() } }).catch(() => null);
+  const row = await M.CallLog.create({ ...d, organizationId: req.org, customerId: customer?._id || null, customerName: d.customerName || customer?.name || "", startedAt: d.startedAt || new Date(), createdBy: req.user.id });
+  if (customer) await M.Activity.create({ organizationId: req.org, customerId: customer._id, kind: "call", text: `${d.direction === "outbound" ? "Called" : "Call from"} ${d.phone}: ${d.outcome || "answered"}${d.summary ? ` · ${d.summary.slice(0, 120)}` : ""}`, by: req.user.name }).catch(() => {});
+  res.json(row);
+}));
+crmRoutes.put("/calls/:id", handle(async (req, res) => { need(req, "customers.edit"); const r = await M.CallLog.findOneAndUpdate(own(req, req.params.id), callFields(req.body), { new: true }).lean(); if (!r) throw fail(404, "Call not found"); res.json(r); }));
+// an appointment made during the call: a booking of a service package, with the same free-place check as Catalogue -> Bookings
+crmRoutes.post("/calls/:id/book", handle(async (req, res) => {
+  need(req, "customers.edit");
+  const call = await M.CallLog.findOne(own(req, req.params.id));
+  if (!call) throw fail(404, "Call not found");
+  const p = await M.ServicePackage.findOne(own(req, String(req.body.packageId || ""))).lean();
+  if (!p) throw fail(400, "Choose a service");
+  const slot = new Date(req.body.slot), seats = Math.max(1, Number(req.body.seats) || 1);
+  if (Number.isNaN(+slot) || slot < new Date()) throw fail(400, "Choose a time in the future");
+  const end = new Date(+slot + p.durationMin * 60e3);
+  const near = await M.Booking.find({ organizationId: req.org, packageId: p._id, status: { $in: ["pending", "confirmed"] }, slot: { $gt: new Date(+slot - p.durationMin * 60e3), $lt: end } }).lean();
+  if (near.reduce((n, b) => n + b.seats, 0) + seats > p.capacity) throw fail(409, "No free place at this time", "SLOT_FULL");
+  const b = await M.Booking.create({ organizationId: req.org, packageId: p._id, customerId: call.customerId, customerName: call.customerName || call.phone, phone: call.phone, slot, seats, status: "confirmed", notes: `Booked on a call${req.body.notes ? `: ${String(req.body.notes).slice(0, 200)}` : ""}`, createdBy: req.user.id });
+  Object.assign(call, { bookingId: b._id, outcome: "booked" }); await call.save();
+  res.json({ call: call.toObject(), booking: b.toObject() });
 }));
 crmRoutes.get("/duplicates", handle(async (req, res) => { const x = Number(req.query.threshold); res.json(await crm.duplicates(req.org, x >= 0.5 && x <= 1 ? x : null)); }));
 // Ready-made segments: a click adds one

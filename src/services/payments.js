@@ -193,7 +193,7 @@ async function syncOrder(org, orderId) {
   order.paid = M.cmp(M.sub(paid, 0), order.total) >= 0;
   order.paymentStatus = back > 0 ? (M.cmp(back, paid) >= 0 ? "refunded" : "part_refunded") : order.paid ? "paid" : paid > 0 ? "partial" : "unpaid";
   await order.save();
-  if (order.paid) { const orders = require("./orders"); await orders.deductIfDue(org, order, "paid", await orders.policy(org)); }
+  if (order.paid) { const orders = require("./orders"); await orders.deductIfDue(org, order, "paid", await orders.policy(org)); if (order.fulfilment?.mode === "digital" && !order.fulfilment.digitalSentAt) await orders.deliverDigital(org, order._id).catch((e) => console.warn("digital:", e.message)); }
   return order;
 }
 

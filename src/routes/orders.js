@@ -59,7 +59,7 @@ router.get("/export.csv", handle(async (req, res) => {
 router.post("/quote", handle(async (req, res) => {
   const items = rowsOf(req.body.items).filter((i) => i.productId);
   if (!items.length) return res.json({ subtotal: 0, deliveryFee: 0, discount: 0, total: 0, zone: null });
-  const p = await orders.priceOrder(req.org, { ...req.body, items });
+  const p = await orders.priceOrder(req.org, { ...req.body, items, mode: ["pickup", "digital"].includes(req.body.fulfilment) ? req.body.fulfilment : "delivery", phone: require("../lib/utils").normalizePhone(req.body.phone), redeemPoints: Number(req.body.redeemPoints) || 0 }).catch((e) => (e.status === 400 && req.body.redeemPoints ? orders.priceOrder(req.org, { ...req.body, items }) : Promise.reject(e)));
   res.json({ subtotal: p.subtotal, deliveryFee: p.deliveryFee, discount: p.discount, total: p.total, zone: p.zone });
 }));
 
@@ -85,6 +85,12 @@ router.put("/:id", handle(async (req, res) => {
   res.json(await orders.editOrder(req.org, req.params.id, req.body, req.user.name));
 }));
 
+// SRS 9.10: collection at a branch, digital products
+router.post("/:id/ready", handle(async (req, res) => res.json(await orders.readyForPickup(req.org, req.params.id, req.user.name))));
+router.post("/:id/collect", handle(async (req, res) => res.json(await orders.collect(req.org, req.params.id, req.body.code, req.user.name))));
+router.post("/:id/send-download", handle(async (req, res) => res.json(await orders.deliverDigital(req.org, req.params.id, req.user.name))));
+// SRS 9.13: what points of this customer are worth on this order
+router.get("/loyalty/quote", handle(async (req, res) => res.json(await orders.loyaltyValue(req.org, require("../lib/utils").normalizePhone(req.query.phone), Number(req.query.points) || 0, Number(req.query.subtotal) || 0).catch((e) => ({ points: 0, amount: 0, note: e.message })))));
 router.post("/:id/verify-cod", handle(async (req, res) => res.json(await orders.verifyCod(req.org, req.params.id, req.user.name))));
 router.post("/:id/no-answer", handle(async (req, res) => {
   res.json(await orders.noAnswer(req.org, req.params.id, req.user.name));

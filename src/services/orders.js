@@ -1,5 +1,6 @@
 // Orders (SRS 9.7): creating, pricing and moving through statuses. All money maths happens here, never in the AI.
-const { Order, Product, Organization, Counter, Conversation, Promotion, TaxRule, PriceList, Customer, Segment } = require("../models");
+const { Order, Product, Organization, Counter, Conversation, Promotion, TaxRule, PriceList, Customer, Segment, Branch } = require("../models");
+const { randomToken, sha256 } = require("../lib/crypto");
 const { fail } = require("../lib/errors");
 const { normalizePhone, isValidPhone, taka } = require("../lib/utils");
 const M = require("../lib/money");
@@ -102,16 +103,17 @@ async function inSegment(org, name, customer) {
 }
 
 // Prices, delivery fee, tax and total for a list of items + address. Used by the order form preview too.
-async function priceOrder(org, { items = [], address, district, discount = 0, promoCode = "", phone = "", tier = "", aiOnly = false, autoPromo = false }) {
+async function priceOrder(org, { items = [], address, district, discount = 0, promoCode = "", phone = "", tier = "", aiOnly = false, autoPromo = false, mode = "delivery", redeemPoints = 0 }) {
   const products = await Product.find({ organizationId: org, _id: { $in: items.map((i) => String(i.productId)) } }).lean();
   const priceFor = await priceLists(org, tier);
   const lines = await stock.withBundles(org, items.map((i) => stock.resolveLine(products, i, { priceFor })));
   const subtotal = lines.reduce((sum, l) => M.add(sum, M.mul(l.price, l.qty)), 0);
   const [org_, rules] = await Promise.all([Organization.findById(org).select("zones currency").lean(), TaxRule.find({ organizationId: org, active: true }).lean()]);
   const zone = findZone(org_?.zones, { address, district });
-  const deliveryFee = zone.freeOver && subtotal >= zone.freeOver ? 0 : zone.fee;
+  const deliveryFee = mode !== "delivery" ? 0 : zone.freeOver && subtotal >= zone.freeOver ? 0 : zone.fee; // pickup and digital: no courier
   const promo = promoCode || autoPromo ? await findPromotion(org, { code: promoCode, subtotal, phone, aiOnly: aiOnly || (autoPromo && !promoCode) }) : null;
-  const disc = M.clamp(M.add(Number(discount) || 0, promo?.amount || 0), 0, subtotal);
+  const loyalty = redeemPoints > 0 ? await loyaltyValue(org, phone, redeemPoints, subtotal) : { points: 0, amount: 0 };
+  const disc = M.clamp(M.add(Number(discount) || 0, promo?.amount || 0, loyalty.amount), 0, subtotal);
 
   // VAT: per rule, on the lines it covers, after their share of the discount. Inclusive rules are only shown.
   const weights = lines.map((l) => M.toMinor(M.mul(l.price, l.qty)));
@@ -122,8 +124,21 @@ async function priceOrder(org, { items = [], address, district, discount = 0, pr
     return { name: r.name, percent: r.percent, base, amount, inclusive: !!r.inclusive };
   }).filter((t) => t.amount > 0);
   const tax = taxLines.filter((t) => !t.inclusive).reduce((s, t) => M.add(s, t.amount), 0);
-  return { lines, subtotal, deliveryFee, discount: disc, promo, promoCode: promo?.promotion.code || "", tax, taxLines, currency: org_?.currency || "BDT", total: M.sub(M.add(subtotal, deliveryFee, tax), disc), zone, weightKg: lines.reduce((s, l) => s + l.weightKg * l.qty, 0) };
+  return { loyalty, lines, subtotal, deliveryFee, discount: disc, promo, promoCode: promo?.promotion.code || "", tax, taxLines, currency: org_?.currency || "BDT", total: M.sub(M.add(subtotal, deliveryFee, tax), disc), zone, weightKg: lines.reduce((s, l) => s + l.weightKg * l.qty, 0) };
 }
+
+// SRS 9.13: points -> money. Only points the customer has, at the shop's value, at most maxPercent of the items.
+async function loyaltyValue(org, phone, wanted, subtotal) {
+  const o = (await Organization.findById(org).select("loyalty").lean())?.loyalty || {};
+  if (o.enabled === false) throw fail(400, "Loyalty points are switched off for this shop");
+  const c = phone ? await Customer.findOne({ organizationId: org, phone, mergedInto: null }).select("loyaltyPoints").lean() : null;
+  const have = c?.loyaltyPoints || 0, value = Number(o.pointValue) || 1, maxPercent = Math.min(100, Number(o.maxPercent ?? 20));
+  if (!have) throw fail(400, "This customer has no loyalty points");
+  const cap = M.percent(subtotal, maxPercent);
+  const points = Math.min(Math.floor(Number(wanted) || 0), have, Math.floor(M.toMinor(cap) / M.toMinor(value)));
+  return { points: Math.max(0, points), amount: M.mul(value, Math.max(0, points)), customerId: c._id };
+}
+const giveBackPoints = (org, order) => (order.loyaltyPointsUsed && order.customerId ? Customer.updateOne({ _id: order.customerId, organizationId: org }, { $inc: { loyaltyPoints: order.loyaltyPointsUsed, loyaltyRedeemed: -order.loyaltyPointsUsed } }) : null);
 
 /* ---------- create ---------- */
 // input: { customerName, phone, address, district, items:[{productId, variantId, qty}], paymentMethod, discount, promoCode, notes,
@@ -136,7 +151,10 @@ async function createOrder(org, input, by) {
   const rules = await policy(org);
   const phone = normalizePhone(input.phone);
   const customerName = String(input.customerName || "").trim();
-  const address = String(input.address || "").trim();
+  const mode = ["pickup", "digital"].includes(input.fulfilment) ? input.fulfilment : "delivery";
+  const branch = mode === "pickup" ? await Branch.findOne({ _id: String(input.pickupBranchId || ""), organizationId: org, active: { $ne: false } }).lean() : null;
+  if (mode === "pickup" && !branch) throw fail(400, "Choose the branch where the customer collects the order");
+  const address = String(input.address || "").trim() || (mode === "pickup" ? `Collect at ${branch.name}${branch.address ? `, ${branch.address}` : ""}` : mode === "digital" ? "Digital delivery" : "");
   if (!customerName) throw fail(400, "Customer name is required");
   if (!isValidPhone(phone)) throw fail(400, "Enter a valid phone number like 01712345678");
   if (address.length < 6) throw fail(400, "Write the full delivery address");
@@ -144,7 +162,12 @@ async function createOrder(org, input, by) {
 
   // The AI may never give discounts of its own; only approved promotions (FR-COM-SA-03)
   const manual = input.source === "manual" || !input.source;
-  const price = await priceOrder(org, { items: input.items, address, district: input.district, discount: manual ? input.discount : 0, promoCode: input.promoCode, phone, tier: input.tier, aiOnly: !manual && !!input.promoCode });
+  const price = await priceOrder(org, { items: input.items, address, district: input.district || branch?.district, discount: manual ? input.discount : 0, promoCode: input.promoCode, phone, tier: input.tier, aiOnly: !manual && !!input.promoCode, mode, redeemPoints: Number(input.redeemPoints) || 0 });
+  if (mode === "digital") {
+    const prods = await Product.find({ organizationId: org, _id: { $in: price.lines.map((l) => l.productId) } }).select("name digital").lean();
+    const not = prods.filter((x) => !x.digital?.url && !x.digital?.fileKey);
+    if (not.length || prods.length !== new Set(price.lines.map((l) => l.productId)).size) throw fail(400, `Only digital products can be sent as a download: ${not.map((x) => x.name).join(", ") || "a product is missing"}`);
+  }
 
   // Regulated products (prescription, pharmacist): the order can't be confirmed before the rule is met (FR-DYN-02)
   const blocks = await taxonomy.orderBlocks(org, price.lines.map((l) => l.productId), phone);
@@ -156,8 +179,15 @@ async function createOrder(org, input, by) {
   }
 
   const orderNo = await nextOrderNo(org);
+  // the points are taken first; if the order fails they go back
+  if (price.loyalty.points) {
+    const took = await Customer.updateOne({ _id: price.loyalty.customerId, organizationId: org, loyaltyPoints: { $gte: price.loyalty.points } }, { $inc: { loyaltyPoints: -price.loyalty.points, loyaltyRedeemed: price.loyalty.points } });
+    if (!took.modifiedCount) throw fail(409, "The customer's points changed meanwhile: try again");
+  }
+  const back = () => (price.loyalty.points ? Customer.updateOne({ _id: price.loyalty.customerId, organizationId: org }, { $inc: { loyaltyPoints: price.loyalty.points, loyaltyRedeemed: -price.loyalty.points } }) : null);
   const held = await stock.reserveAll(org, price.lines, { orderNo, minutes: rules.reserveMinutes, warehouseId: input.warehouseId || null });
   if (!held.ok) {
+    await back();
     const line = held.line || price.lines[0];
     throw fail(409, `Not enough stock for ${line.label || line.name}${line.variantName ? " · " + line.variantName : ""}`, "NO_STOCK");
   }
@@ -169,6 +199,7 @@ async function createOrder(org, input, by) {
       organizationId: org, orderNo, status: "pending", stockState: "reserved", reserveUntil: rules.reserveMinutes ? new Date(Date.now() + rules.reserveMinutes * 60e3) : null,
       customerName, phone, address, district: price.zone.district, zone: price.zone.zone, customerId: customer?._id || null, branchId: input.branchId || null, warehouseId: input.warehouseId || null,
       items: price.lines.map(({ available, always, taxCategory, weightKg, ...l }) => l),
+      fulfilment: { mode, branchId: branch?._id || null }, loyaltyPointsUsed: price.loyalty.points, loyaltyDiscount: price.loyalty.amount,
       subtotal: price.subtotal, deliveryFee: price.deliveryFee, discount: price.discount, promoCode: price.promoCode, tax: price.tax, taxLines: price.taxLines, currency: price.currency, total: price.total, weightKg: price.weightKg,
       paymentMethod: ["COD", "bKash", "Nagad", "Card", "Bank transfer"].includes(input.paymentMethod) ? input.paymentMethod : "COD",
       source: input.source || "manual", conversationId: input.conversationId || null, psid: input.psid || null, idemKey: input.idemKey || null, attribution: input.attribution || customer?.touches?.[0] || null,
@@ -179,6 +210,7 @@ async function createOrder(org, input, by) {
     });
   } catch (e) {
     await stock.release(org, price.lines, orderNo);
+    await back();
     if (e.code === 11000 && input.idemKey) return Order.findOne({ organizationId: org, idemKey: input.idemKey }); // the same cart was sent twice at once
     throw e;
   }
@@ -267,6 +299,7 @@ async function changeStatus(org, orderId, to, options = {}) {
   order.status = to;
 
   const lines = order.items.filter((l) => l.variantId).map((l) => l.toObject?.() || l);
+  if (to === "cancelled") await giveBackPoints(org, order);
   if (to === "cancelled" && NOT_SENT.includes(from)) {
     if (order.stockState === "reserved") await stock.release(org, lines, order.orderNo);
     else if (order.stockState === "deducted") await stock.restore(org, lines, order.orderNo, order.warehouseId);
@@ -305,6 +338,61 @@ async function changeStatus(org, orderId, to, options = {}) {
   if (EVENT[to]) await emit(org, EVENT[to], { orderId: order._id, orderNo: order.orderNo, phone: order.phone, total: order.total, conversationId: order.conversationId, told: told?.sent || false }, { id: `${to}:${order._id}` });
   return { ...saved, told };
 }
+// Walks an order forward through the allowed steps (pickup and digital orders have no courier)
+async function advanceTo(org, orderId, target, options) {
+  const path = ["pending", "confirmed", "packed", "shipped", "delivered"];
+  for (let i = 0; i < 6; i++) {
+    const o = await Order.findOne({ _id: orderId, organizationId: org }).select("status").lean();
+    if (!o || o.status === target || !path.includes(o.status)) return o;
+    await changeStatus(org, orderId, path[path.indexOf(o.status) + 1], options);
+  }
+  return null;
+}
+// SRS 9.10 branch collection: ready -> the customer gets a code; collected with that code
+async function readyForPickup(org, orderId, by) {
+  const order = await Order.findOne({ _id: orderId, organizationId: org });
+  if (!order) throw fail(404, "Order not found");
+  if (order.fulfilment?.mode !== "pickup") throw fail(400, "This order is not collected at a branch");
+  if (!["confirmed", "processing", "packed"].includes(order.status)) throw fail(400, "Confirm the order first");
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  await Order.updateOne({ _id: orderId, organizationId: org }, { $set: { "fulfilment.pickupCode": code, "fulfilment.readyAt": new Date() } });
+  if (order.status !== "packed") await advanceTo(org, orderId, "packed", { by, note: "Ready for collection", tell: false });
+  const branch = await Branch.findOne({ _id: order.fulfilment.branchId, organizationId: org }).lean();
+  const conv = order.conversationId ? await Conversation.findOne({ _id: order.conversationId, organizationId: org }) : null;
+  if (conv && messenger.canReply(conv)) { await messenger.reply(org, conv, "ai", `Your order #${order.orderNo} is ready at ${branch?.name || "our shop"}${branch?.address ? `, ${branch.address}` : ""}. Collection code: ${code}`); await conv.save(); }
+  return { ...(await Order.findOne({ _id: orderId, organizationId: org }).lean()), pickupCode: code };
+}
+async function collect(org, orderId, code, by) {
+  const order = await Order.findOne({ _id: orderId, organizationId: org }).lean();
+  if (!order) throw fail(404, "Order not found");
+  if (order.fulfilment?.mode !== "pickup" || !order.fulfilment.pickupCode) throw fail(400, "Mark the order as ready for collection first");
+  if (String(code || "").trim() !== order.fulfilment.pickupCode) throw fail(400, "Wrong collection code");
+  await Order.updateOne({ _id: orderId, organizationId: org }, { $set: { "fulfilment.collectedAt": new Date() } });
+  return advanceTo(org, orderId, "delivered", { by, note: "Collected at the branch", courierName: "Branch collection" });
+}
+// SRS 9.10 digital products: after a verified payment the customer gets a link for 7 days (/d/<token>)
+async function deliverDigital(org, orderId, by = "system") {
+  const order = await Order.findOne({ _id: orderId, organizationId: org });
+  if (!order) throw fail(404, "Order not found");
+  if (order.fulfilment?.mode !== "digital") throw fail(400, "This order has no digital products");
+  if (!order.paid) throw fail(400, "Digital products are sent after the payment is verified");
+  const token = randomToken(24);
+  await Order.updateOne({ _id: orderId, organizationId: org }, { $set: { "fulfilment.digitalTokenHash": sha256(token), "fulfilment.digitalExpiresAt": new Date(Date.now() + 7 * 86400e3), "fulfilment.digitalSentAt": new Date() } });
+  const link = `${require("../config").PUBLIC_BASE_URL || ""}/d/${token}`;
+  const conv = order.conversationId ? await Conversation.findOne({ _id: order.conversationId, organizationId: org }) : null;
+  let sent = false;
+  if (conv && messenger.canReply(conv)) { const m = await messenger.reply(org, conv, "ai", `Thank you! Your download for order #${order.orderNo}: ${link} (valid for 7 days)`); await conv.save(); sent = !m.error; }
+  if (!sent) await notify(org, `Send the download of #${order.orderNo}`, `The customer could not be messaged. Send this link: ${link}`, "orders");
+  await advanceTo(org, orderId, "delivered", { by, note: sent ? "Download link sent" : "Download link made: send it to the customer", courierName: "Digital", tell: false });
+  return { link, sent };
+}
+async function digitalFiles(token) {
+  const order = await Order.findOne({ "fulfilment.digitalTokenHash": sha256(String(token || "")) }).lean();
+  if (!order || !order.fulfilment.digitalExpiresAt || order.fulfilment.digitalExpiresAt < new Date()) return null;
+  const prods = await Product.find({ organizationId: order.organizationId, _id: { $in: order.items.map((i) => i.productId) } }).select("name digital").lean();
+  return { order, files: prods.filter((p) => p.digital).map((p) => ({ name: p.name, url: p.digital.url, fileKey: p.digital.fileKey, note: p.digital.note })) };
+}
+
 async function saveStatus(order) {
   order.markModified("history");
   await order.save();
@@ -434,4 +522,4 @@ async function invoiceNo(org, order) {
   return (await Order.findOne({ _id: order._id, organizationId: org }).select("invoiceNo").lean()).invoiceNo;
 }
 
-module.exports = { STATUS_LABEL, NEXT, ACTIVE, AFTER_CONFIRM, policy, priceOrder, findPromotion, createOrder, changeStatus, editOrder, noAnswer, verifyCod, deductIfDue, tryRelease, completeOld, invoiceNo, findDouble };
+module.exports = { readyForPickup, collect, deliverDigital, digitalFiles, loyaltyValue, advanceTo, STATUS_LABEL, NEXT, ACTIVE, AFTER_CONFIRM, policy, priceOrder, findPromotion, createOrder, changeStatus, editOrder, noAnswer, verifyCod, deductIfDue, tryRelease, completeOld, invoiceNo, findDouble };

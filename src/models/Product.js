@@ -7,14 +7,14 @@
 //   onHand    = units physically in the shop
 //   reserved  = units held by open orders (not shipped yet)
 //   available = onHand - reserved  (what can still be sold)
-const { mongoose, Schema, newId, options } = require("./_base");
+const { mongoose, Schema, newId, options, f: { money, moneyOrNull, notNegative } } = require("./_base");
 
 const variantSchema = new Schema(
   {
     _id: { type: String, default: newId },
     name: { type: String, default: "Default" }, // "M", "L / Red"
     sku: { type: String, default: "" },
-    price: { type: Number, default: null }, // empty = use the product price
+    price: moneyOrNull, // empty = use the product price
     values: { type: Schema.Types.Mixed, default: undefined }, // variant axes: { size: "M", colour: "Red" }
     onHand: { type: Number, default: 0 },
     reserved: { type: Number, default: 0 },
@@ -31,8 +31,8 @@ const productSchema = new Schema(
     nameBn: { type: String, default: "" },
     sku: { type: String, default: "" },
     category: { type: String, default: "General" },
-    price: { type: Number, required: true, min: 0 },
-    costPrice: { type: Number, default: null },
+    price: { ...money, default: undefined, required: true, validate: notNegative },
+    costPrice: moneyOrNull,
     description: { type: String, default: "" },
     imageUrl: { type: String, default: "" }, // the first picture
     images: { type: [String], default: [] }, // all pictures, the first one is the cover (product_images)
@@ -49,6 +49,7 @@ const productSchema = new Schema(
     attributes: { type: Schema.Types.Mixed, default: {} }, // { fieldKey: value }: read copy of ProductAttributeValue
     taxCategory: { type: String, default: "" },
     weightKg: { type: Number, default: 0.5 },
+    digital: { type: new Schema({ url: { type: String, default: "" }, fileKey: { type: String, default: "" }, note: { type: String, default: "" } }, { _id: false }), default: null }, // SRS 9.10: sold as a download
     regulated: { type: Schema.Types.Mixed, default: null }, // { prescription: true, approval: true } = order-blocking rules
     status: { type: String, default: "active" }, // active | draft | archived
     source: { type: String, default: "manual" },

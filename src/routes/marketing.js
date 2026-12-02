@@ -51,14 +51,24 @@ marketing.put("/strategy/:id", handle(async (req, res) => {
 marketing.post("/strategy/:id/adopt", handle(async (req, res) => { need(req, "content.approve"); if (!(await M.StrategyDoc.exists(own(req, req.params.id)))) throw fail(404, "Not found"); await M.StrategyDoc.updateMany({ organizationId: req.org, status: "adopted" }, { status: "replaced" }); res.json(await M.StrategyDoc.findOneAndUpdate(own(req, req.params.id), { status: "adopted", adoptedBy: req.user.name }, { new: true }).lean()); }));
 crud(marketing, "/briefs", M.ContentBrief, { fields: ["brandId", "title", "goal", "platforms", "audience", "offerId", "productIds", "pillarId", "campaignId", "cta", "language", "tone", "from", "to"], required: ["title"], after: async (d, req) => { if (req.method === "POST") await emit(req.org, "brief.created", { briefId: d._id, title: d.title }, { id: `brief:${d._id}` }); } });
 marketing.post("/briefs/:id/approve", handle(async (req, res) => { need(req, "content.approve"); const b = await M.ContentBrief.findOneAndUpdate(own(req, req.params.id), { status: "approved" }, { new: true }).lean(); if (!b) throw fail(404, "Brief not found"); await emit(req.org, "brief.approved", { briefId: b._id, title: b.title }, { id: `brief-ok:${b._id}` }); res.json(b); }));
-marketing.get("/ideas", handle(async (req, res) => { const q = { organizationId: req.org }; if (req.query.from && req.query.to) q.date = { $gte: new Date(req.query.from), $lt: new Date(req.query.to) }; if (req.query.status) q.status = String(req.query.status); res.json(await M.ContentIdea.find(q).sort({ date: 1 }).limit(300).lean()); }));
-marketing.post("/plan", handle(async (req, res) => { need(req, "ai.use"); res.json(await studio.plan(req.org, req.body)); }));
-marketing.put("/ideas/:id", handle(async (req, res) => { const i = await M.ContentIdea.findOneAndUpdate(own(req, req.params.id), pick(req.body, ["date", "topic", "hook", "message", "cta", "funnel", "format", "pillar", "direction", "status"]), { new: true }).lean(); if (!i) throw fail(404, "Idea not found"); res.json(i); }));
+marketing.get("/ideas", handle(async (req, res) => { const q = { organizationId: req.org }; if (req.query.from && req.query.to) q.date = { $gte: new Date(req.query.from), $lt: new Date(req.query.to) }; if (req.query.status) q.status = String(req.query.status); if (req.query.campaignId) q.campaignId = String(req.query.campaignId) === "none" ? null : String(req.query.campaignId); res.json(await M.ContentIdea.find(q).sort({ date: 1 }).limit(300).lean()); }));
+// SRS 7.3 trending topics: counted from the shop's own messages, its products, the coming occasions and public searches
+marketing.get("/trends", handle(async (req, res) => res.json(await require("../services/trends").trends(req.org, { withPublic: req.query.public !== "0" }))));
+// a trend becomes an idea of the content plan (the person still writes and approves the post)
+marketing.post("/trends/idea", handle(async (req, res) => { const topic = String(req.body.topic || "").trim().slice(0, 200); if (!topic) throw fail(400, "Choose a topic"); res.json(await M.ContentIdea.create({ organizationId: req.org, date: req.body.date ? new Date(req.body.date) : new Date(Date.now() + 86400e3), topic, hook: String(req.body.hook || ""), message: "", cta: "", funnel: "awareness", format: "image", pillar: "", direction: `Trend: ${String(req.body.why || "").slice(0, 200)}`, campaignId: null })); }));
+marketing.post("/plan", handle(async (req, res) => { need(req, "ai.use"); if (req.body.campaignId && !(await M.Campaign.exists({ _id: String(req.body.campaignId), organizationId: req.org }))) throw fail(400, "Campaign not found"); res.json(await studio.plan(req.org, req.body)); }));
+// an idea may belong to a campaign of this shop (FR-MKT-PLN-03): grouped and filtered with the posts of the campaign
+async function ideaFields(req) {
+  const d = pick(req.body, ["date", "topic", "hook", "message", "cta", "funnel", "format", "pillar", "direction", "status", "campaignId"]);
+  if ("campaignId" in d) { d.campaignId = d.campaignId ? String(d.campaignId) : null; if (d.campaignId && !(await M.Campaign.exists({ _id: d.campaignId, organizationId: req.org }))) throw fail(400, "Campaign not found"); }
+  return d;
+}
+marketing.put("/ideas/:id", handle(async (req, res) => { const i = await M.ContentIdea.findOneAndUpdate(own(req, req.params.id), await ideaFields(req), { new: true }).lean(); if (!i) throw fail(404, "Idea not found"); res.json(i); }));
 marketing.post("/ideas/:id/duplicate", handle(async (req, res) => { const i = await M.ContentIdea.findOne(own(req, req.params.id)).lean(); if (!i) throw fail(404, "Idea not found"); const { _id, createdAt, updatedAt, ...c } = i; res.json(await M.ContentIdea.create({ ...c, contentId: null, status: "idea" })); }));
 marketing.post("/ideas/:id/draft", handle(async (req, res) => {
   const i = await M.ContentIdea.findOne(own(req, req.params.id));
   if (!i) throw fail(404, "Idea not found");
-  const item = await M.ContentItem.create({ organizationId: req.org, title: i.topic, text: [i.hook, i.message, i.cta].filter(Boolean).join("\n\n"), format: i.format, brandId: i.brandId, briefId: i.briefId, ownerId: req.user.id });
+  const item = await M.ContentItem.create({ organizationId: req.org, title: i.topic, text: [i.hook, i.message, i.cta].filter(Boolean).join("\n\n"), format: i.format, brandId: i.brandId, briefId: i.briefId, campaignId: i.campaignId || null, ownerId: req.user.id });
   Object.assign(i, { contentId: item._id, status: "drafted" }); await i.save();
   res.json(item);
 }));
@@ -215,12 +225,18 @@ const analytics = express.Router();
 // f = paid numbers, o = organic numbers
 async function analyticsFilter(req) {
   const q = req.query, f = {}, o = {}, applied = {};
-  for (const k of ["brandId", "accountId", "adAccountId", "campaignId", "pillarId", "contentId"]) if (q[k]) applied[k] = String(q[k]);
+  for (const k of ["brandId", "accountId", "adAccountId", "campaignId", "pillarId", "contentId", "creativeId"]) if (q[k]) applied[k] = String(q[k]);
   if (applied.adAccountId) { needAsset(req, applied.adAccountId); f.adAccountId = applied.adAccountId; }
   if (applied.campaignId) f.campaignId = applied.campaignId;
   else if (applied.brandId) f.campaignIds = await M.Campaign.distinct("_id", { organizationId: req.org, brandId: applied.brandId });
   if (applied.accountId) { needAsset(req, applied.accountId); const a = await M.SocialAccount.findOne({ organizationId: req.org, $or: [{ _id: applied.accountId }, { accountId: applied.accountId }] }).select("accountId").lean(); o.accountId = a?.accountId || applied.accountId; }
   const posts = {};
+  // one creative: the ads and the posts that use this file of the Creative Library
+  if (applied.creativeId) {
+    const ads = await M.Ad.find({ organizationId: req.org, assetId: applied.creativeId }).select("metaId").lean();
+    f.adIds = ads.flatMap((a) => [a._id, a.metaId].filter(Boolean));
+    posts.assetIds = applied.creativeId;
+  }
   if (applied.contentId) posts._id = applied.contentId;
   if (applied.pillarId) posts.pillarId = applied.pillarId;
   if (applied.brandId) posts.brandId = applied.brandId;
@@ -232,16 +248,18 @@ async function analyticsFilter(req) {
 }
 analytics.get("/filters", handle(async (req, res) => {
   const own = { organizationId: req.org };
-  const [brands, accounts, adAccounts, campaigns, pillars, posts] = await Promise.all([M.Brand.find(own).select("name").lean(), M.SocialAccount.find({ ...own, platform: { $in: ["Facebook", "Instagram"] } }).select("accountName platform").lean(), M.AdAccount.find(own).select("name").lean(), M.Campaign.find({ ...own, status: { $ne: "deleted" } }).select("name").sort({ updatedAt: -1 }).limit(150).lean(), M.ContentPillar.find(own).select("name").lean(), M.ContentItem.find({ ...own, "targets.postId": { $ne: null } }).select("title text publishedAt").sort({ publishedAt: -1 }).limit(100).lean()]);
+  const used = [...(await M.Ad.distinct("assetId", { ...own, assetId: { $ne: null } })), ...(await M.ContentItem.distinct("assetIds", { ...own, "targets.postId": { $ne: null } }))];
+  const [creatives, brands, accounts, adAccounts, campaigns, pillars, posts] = await Promise.all([M.CreativeAsset.find({ ...own, _id: { $in: used } }).select("name").sort({ updatedAt: -1 }).limit(150).lean(), M.Brand.find(own).select("name").lean(), M.SocialAccount.find({ ...own, platform: { $in: ["Facebook", "Instagram"] } }).select("accountName platform").lean(), M.AdAccount.find(own).select("name").lean(), M.Campaign.find({ ...own, status: { $ne: "deleted" } }).select("name").sort({ updatedAt: -1 }).limit(150).lean(), M.ContentPillar.find(own).select("name").lean(), M.ContentItem.find({ ...own, "targets.postId": { $ne: null } }).select("title text publishedAt").sort({ publishedAt: -1 }).limit(100).lean()]);
   const mine = (list) => list.filter((x) => !req.assetIds?.length || req.assetIds.includes(x._id));
-  res.json({ brands, pages: mine(accounts).filter((a) => a.platform === "Facebook"), instagram: mine(accounts).filter((a) => a.platform === "Instagram"), adAccounts: mine(adAccounts), campaigns, pillars, posts: posts.map((x) => ({ _id: x._id, name: x.title || x.text.slice(0, 50) })) });
+  res.json({ creatives, brands, pages: mine(accounts).filter((a) => a.platform === "Facebook"), instagram: mine(accounts).filter((a) => a.platform === "Instagram"), adAccounts: mine(adAccounts), campaigns, pillars, posts: posts.map((x) => ({ _id: x._id, name: x.title || x.text.slice(0, 50) })) });
 }));
 analytics.get("/", handle(async (req, res) => {
   const p = range(req.query), { f, o, applied } = await analyticsFilter(req);
   const [paid, paidDays, campaigns, creatives, organic, organicDays, sales, customers, profit, attributed, definitions] = await Promise.all([metrics.compare(metrics.paid, req.org, { ...p, ...f }), metrics.paid(req.org, { ...p, ...f, groupBy: "day" }), metrics.paid(req.org, { ...p, ...f, groupBy: "campaignId" }), metrics.paid(req.org, { ...p, ...f, groupBy: "adId" }), metrics.organic(req.org, { ...p, ...o }), metrics.organic(req.org, { ...p, ...o, groupBy: "day" }), metrics.compare(metrics.sales, req.org, p), metrics.customers(req.org, p), metrics.profitability(req.org, p), metrics.attributed(req.org, p), M.MetricDefinition.find().lean()]);
   const names = new Map((await M.Campaign.find({ organizationId: req.org }).select("name").lean()).map((c) => [c._id, c.name]));
+  const byCreative = await metrics.byCreative(req.org, p, { f, o });
   const flat = { ...(paid.now[0] || {}), revenue: sales.now.revenue, orders: sales.now.orders, leads: customers.leads };
-  res.json({ period: p, filter: applied, paid: { now: paid.now[0] || null, before: paid.before[0] || null, days: paidDays, campaigns: campaigns.map((c) => ({ ...c, name: names.get(c.key) || c.key })), creatives: creatives.slice(0, 20) }, organic: { now: organic[0] || null, days: organicDays }, sales, customers, profit, crmAttributed: attributed, targets: await metrics.targets(req.org, flat), anomalies: [...metrics.anomalies(paidDays, ["spend", "clicks", "leads"]), ...metrics.anomalies(sales.now.days, ["orders", "revenue"])], definitions, labels: { paid: "Reported by Meta, in its attribution window", crm: "From your own orders and leads", freshness: paid.now[0]?.syncedAt || null } });
+  res.json({ period: p, filter: applied, paid: { now: paid.now[0] || null, before: paid.before[0] || null, days: paidDays, campaigns: campaigns.map((c) => ({ ...c, name: names.get(c.key) || c.key })), creatives: creatives.slice(0, 20), byCreative: byCreative.slice(0, 50) }, organic: { now: organic[0] || null, days: organicDays }, sales, customers, profit, crmAttributed: attributed, targets: await metrics.targets(req.org, flat), anomalies: [...metrics.anomalies(paidDays, ["spend", "clicks", "leads"]), ...metrics.anomalies(sales.now.days, ["orders", "revenue"])], definitions, labels: { paid: "Reported by Meta, in its attribution window", crm: "From your own orders and leads", freshness: paid.now[0]?.syncedAt || null } });
 }));
 analytics.get("/reports", handle(async (req, res) => res.json(await M.Report.find({ organizationId: req.org }).select("-data").sort({ createdAt: -1 }).limit(60).lean())));
 analytics.post("/reports", handle(async (req, res) => res.json(await reports.create(req.org, req.body, req.user))));

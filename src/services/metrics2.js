@@ -16,12 +16,39 @@ const SUM = { spend: { $sum: "$spend" }, impressions: { $sum: "$impressions" }, 
 const ymd = (d) => new Date(d).toISOString().slice(0, 10);
 
 // groupBy: campaignId | adId | adSetId | day | adAccountId | null
-async function paid(org, { from, to, groupBy = null, campaignId, campaignIds, adAccountId, level = "ad", breakdown = "" }) {
+async function paid(org, { from, to, groupBy = null, campaignId, campaignIds, adAccountId, adIds, level = "ad", breakdown = "" }) {
   const match = { organizationId: org, kind: "paid", level, day: { $gte: ymd(from), $lte: ymd(to) }, verified: true, breakdown: breakdown ? new RegExp(`^${breakdown}:`) : "" };
   if (campaignId) match.campaignId = campaignId; else if (campaignIds) match.campaignId = { $in: campaignIds };
   if (adAccountId) match.adAccountId = adAccountId;
+  if (adIds) match.adId = { $in: adIds };
   const rows = await InsightSnapshot.aggregate([{ $match: match }, { $group: { _id: groupBy ? `$${groupBy}` : null, ...SUM, currency: { $first: "$currency" }, attribution: { $first: "$attribution" } } }, { $sort: groupBy === "day" ? { _id: 1 } : { spend: -1 } }]);
   return rows.map((r) => withMetrics({ key: r._id, ...r, days: r.days.length, spend: M.add(r.spend), conversionValue: M.add(r.conversionValue) }));
+}
+
+// Numbers per creative (FR-MKT-ANL-04): paid numbers of the ads that use a file of the Creative Library,
+// organic numbers of the posts that use it. A file used nowhere has no row.
+async function byCreative(org, p, { f = {}, o = {} } = {}) {
+  const { Ad, ContentItem, CreativeAsset } = require("../models");
+  const ads = await Ad.find({ organizationId: org, assetId: { $ne: null } }).select("assetId metaId").lean();
+  const adToAsset = new Map(ads.flatMap((a) => [[a._id, a.assetId], ...(a.metaId ? [[a.metaId, a.assetId]] : [])]));
+  const wanted = f.adIds ? [...adToAsset.keys()].filter((x) => f.adIds.includes(x)) : [...adToAsset.keys()];
+  const paidRows = wanted.length ? await paid(org, { ...p, ...f, adIds: wanted, groupBy: "adId" }) : [];
+  const posts = await ContentItem.find({ organizationId: org, "assetIds.0": { $exists: true }, "targets.postId": { $ne: null } }).select("assetIds targets.postId").lean();
+  const postToAssets = new Map();
+  for (const c of posts) for (const t of c.targets || []) if (t.postId) postToAssets.set(t.postId, c.assetIds);
+  const ids = o.objectIds ? [...postToAssets.keys()].filter((x) => o.objectIds.includes(x)) : [...postToAssets.keys()];
+  const orgRows = ids.length ? await organic(org, { ...p, ...o, objectIds: ids, groupBy: "metaId" }) : [];
+  const out = new Map();
+  const row = (id) => out.get(id) || out.set(id, { assetId: id, spend: 0, impressions: 0, clicks: 0, leads: 0, purchases: 0, conversionValue: 0, ads: 0, reach: 0, organicImpressions: 0, posts: 0 }).get(id);
+  for (const r of paidRows) {
+    const id = adToAsset.get(r.key); if (!id) continue;
+    const x = row(id); x.ads++;
+    for (const k of ["impressions", "clicks", "leads", "purchases"]) x[k] += r[k] || 0;
+    x.spend = M.add(x.spend, r.spend || 0); x.conversionValue = M.add(x.conversionValue, r.conversionValue || 0);
+  }
+  for (const r of orgRows) for (const id of postToAssets.get(r.key) || []) { const x = row(id); x.posts++; x.reach += r.reach || 0; x.organicImpressions += r.impressions || 0; }
+  const names = new Map((await CreativeAsset.find({ organizationId: org, _id: { $in: [...out.keys()] } }).select("name").lean()).map((a) => [a._id, a.name]));
+  return [...out.values()].map((x) => withMetrics({ ...x, name: names.get(x.assetId) || "(deleted file)" })).sort((a, b) => b.spend - a.spend || b.reach - a.reach);
 }
 
 // What counts as engagement is the shop's decision
@@ -150,4 +177,4 @@ function forecast(byDay, days = 60) {
 }
 
 const orgInfo = (org) => Organization.findById(org).select("name currency timezone").lean();
-module.exports = { ENGAGEMENT_PARTS, ENGAGEMENT_PER, engagementOf, FORMULAS, withMetrics, ratio, paid, organic, sales, attributed, profitability, customers, period, compare, anomalies, targets, demand, forecast, orgInfo, ymd };
+module.exports = { ENGAGEMENT_PARTS, ENGAGEMENT_PER, engagementOf, FORMULAS, withMetrics, ratio, paid, organic, byCreative, sales, attributed, profitability, customers, period, compare, anomalies, targets, demand, forecast, orgInfo, ymd };

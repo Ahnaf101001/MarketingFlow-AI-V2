@@ -459,6 +459,71 @@ test("a brand's logo is a picture of this shop's library, and a half edit keeps 
   assert.equal((await A.put(`/api/brand/brands/${b._id}`, { logoUrl: "" })).logoUrl, "");
 });
 
+test("branch collection, digital delivery and loyalty points (SRS 9.10, 9.13)", async () => {
+  const br = await A.post("/api/team/branches", { name: `Gulshan ${run}`, address: "Road 90, Gulshan 2", district: "Dhaka" });
+  const p = await A.post("/api/products", { name: `Pickup ${run}`, price: 1000, stock: 5 });
+  // collected at the branch: no delivery fee, a code, delivered only with that code
+  const o = await A.post("/api/orders", { customerName: "Collect", phone: "01755500001", fulfilment: "pickup", pickupBranchId: br._id, items: [{ productId: p._id, qty: 1 }] });
+  assert.equal(o.fulfilment.mode, "pickup"); assert.equal(o.deliveryFee, 0); assert.equal(o.total, 1000);
+  await A.no(400, "POST", `/api/orders/${o._id}/ready`); // not before it is confirmed
+  await A.post(`/api/orders/${o._id}/status`, { status: "confirmed" });
+  const ready = await A.post(`/api/orders/${o._id}/ready`);
+  assert.match(ready.pickupCode, /^\d{6}$/);
+  await A.no(400, "POST", `/api/orders/${o._id}/collect`, { code: "000000" });
+  assert.equal((await A.post(`/api/orders/${o._id}/collect`, { code: ready.pickupCode })).status, "delivered");
+  await A.no(400, "POST", "/api/orders", { customerName: "X", phone: "01755500009", fulfilment: "pickup", items: [{ productId: p._id, qty: 1 }] });
+  // digital: only for digital products, the link after the payment, valid only with the token
+  await A.no(400, "PUT", `/api/products/${p._id}`, { digital: { url: "http://insecure.example.com/f.pdf" } });
+  const d = await A.post("/api/products", { name: `Ebook ${run}`, price: 300, stock: 100, digital: { url: "https://files.example.com/book.pdf" } });
+  await A.no(400, "POST", "/api/orders", { customerName: "D", phone: "01755500002", fulfilment: "digital", items: [{ productId: p._id, qty: 1 }] });
+  const od = await A.post("/api/orders", { customerName: "Digi", phone: "01755500002", fulfilment: "digital", items: [{ productId: d._id, qty: 1 }] });
+  assert.equal(od.deliveryFee, 0);
+  await A.no(400, "POST", `/api/orders/${od._id}/send-download`);
+  mongo(`db.orders.updateOne({_id:"${od._id}"},{$set:{paid:true}})`);
+  const { link } = await A.post(`/api/orders/${od._id}/send-download`);
+  const page = await client().raw("GET", new URL(link, BASE).pathname);
+  assert.equal(page.status, 302, "one file: straight to it"); assert.equal(page.headers.get("location"), "https://files.example.com/book.pdf");
+  assert.equal((await client().raw("GET", "/d/not-a-real-token-123456")).status, 404);
+  // loyalty: points come from what was spent; at most the shop's share of the order; given back on cancel
+  mongo(`db.customers.updateOne({organizationId:"${org}",phone:"01755500001"},{$set:{loyaltyPoints:500}})`);
+  const q = await A.get(`/api/orders/loyalty/quote?phone=01755500001&points=500&subtotal=1000`);
+  assert.equal(q.points, 200, "20% of 1000 at 1 taka per point");
+  const ol = await A.post("/api/orders", { customerName: "Collect", phone: "01755500001", fulfilment: "pickup", pickupBranchId: br._id, redeemPoints: 500, items: [{ productId: p._id, qty: 1 }] });
+  assert.equal(ol.loyaltyPointsUsed, 200); assert.equal(ol.total, 800);
+  assert.equal(JSON.parse(mongo(`JSON.stringify(db.customers.findOne({organizationId:"${org}",phone:"01755500001"}).loyaltyPoints)`)), 300);
+  await A.post(`/api/orders/${ol._id}/status`, { status: "cancelled", note: "test" });
+  const cu = JSON.parse(mongo(`JSON.stringify(db.customers.findOne({organizationId:"${org}",phone:"01755500001"},{loyaltyPoints:1,loyaltyRedeemed:1,totalSpent:1}))`));
+  assert.equal(cu.loyaltyRedeemed, 0, "the points of a cancelled order come back");
+  assert.equal(cu.loyaltyPoints, 10, "1 point per 100 taka of the delivered order, nothing redeemed");
+  // money is a decimal in the database and a number in the API
+  assert.equal(mongo(`db.orders.findOne({_id:"${ol._id}"}).total instanceof Decimal128`).trim(), "true");
+});
+
+test("calls are logged and book an appointment with the free-place check; trends and campaign ideas", async () => {
+  const pkg = await A.post("/api/catalogue/services", { name: `Consult ${run}`, durationMin: 30, price: 500, capacity: 1 });
+  const call = await A.post("/api/crm/calls", { phone: "01755500003", direction: "inbound", outcome: "answered", durationSec: 95, summary: "Wants a consultation", customerName: "Caller" });
+  await A.no(400, "POST", "/api/crm/calls", { phone: "01755500003", outcome: "maybe" });
+  const slot = new Date(Date.now() + 3 * 86400e3).toISOString();
+  const r = await A.post(`/api/crm/calls/${call._id}/book`, { packageId: pkg._id, slot });
+  assert.equal(r.call.outcome, "booked"); assert.equal(r.booking.status, "confirmed");
+  const call2 = await A.post("/api/crm/calls", { phone: "01755500004", outcome: "answered" });
+  assert.equal((await A.no(409, "POST", `/api/crm/calls/${call2._id}/book`, { packageId: pkg._id, slot })).code, "SLOT_FULL");
+  const rep = await A.get("/api/crm/calls/report?days=7");
+  assert.equal(rep.total, 2); assert.equal(rep.booked, 1);
+  // trends: counted from the shop's own data; a trend becomes an idea
+  const t = await A.get("/api/marketing/trends?public=0");
+  assert.ok(Array.isArray(t.rising) && Array.isArray(t.occasions) && t.public === null);
+  const idea = await A.post("/api/marketing/trends/idea", { topic: `Eid ${run}`, why: "rising" });
+  // an idea belongs to a campaign of this shop only
+  const cid = crypto.randomBytes(12).toString("hex");
+  mongo(`db.campaigns.insertOne({_id:"${cid}",organizationId:"${org}",name:"Eid ${run}",status:"paused",createdAt:new Date(),updatedAt:new Date()})`);
+  await A.no(400, "PUT", `/api/marketing/ideas/${idea._id}`, { campaignId: "000000000000000000000000" });
+  await A.put(`/api/marketing/ideas/${idea._id}`, { campaignId: cid });
+  assert.deepEqual((await A.get(`/api/marketing/ideas?campaignId=${cid}`)).map((x) => x._id), [idea._id]);
+  assert.ok(Array.isArray((await A.get("/api/analytics/filters")).creatives));
+});
+
+
 test("a new password doesn't replace the second step (last: it locks this login)", async () => {
   const s = await A.post("/api/auth/mfa/setup");
   await A.post("/api/auth/mfa/confirm", { code: totp(s.secret) });

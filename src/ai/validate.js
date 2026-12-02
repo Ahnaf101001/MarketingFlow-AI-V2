@@ -97,6 +97,43 @@ function inject(text, values) {
   return { text: out, missing };
 }
 
+// FR-COM-AR-02: prices and stock in a model answer are written by code, not by the model.
+// In every sentence that names exactly one product, each amount of money becomes that product's live price (or price range)
+// and each stock figure becomes its live stock. products: [{ names: [..], prices: [n..], stock: n | "available" }]
+const NUM = "[0-9০-৯][0-9০-৯,]*(?:\\.[0-9০-৯]+)?";
+const MONEY_RE = new RegExp(`(৳|tk\\.?|bdt)(\\s*)(${NUM})|(${NUM})(\\s*)(taka|tk\\b|টাকা|৳|bdt)`, "gi");
+const STOCK_RE = new RegExp(`(${NUM})(\\s*)(pcs?\\b|pieces?\\b|units?\\b|left\\b|in stock|available|পিস|টি আছে|টা আছে)|(stock(?: is|:)?|স্টকে|only)(\\s*)(${NUM})`, "gi");
+const asNumber = (s) => Number(digits(s).replace(/,/g, ""));
+const plainName = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+function liveNumbers(text, products = []) {
+  let fixed = 0, last = null;
+  const named = products.map((p) => ({ ...p, keys: (p.names || []).map(plainName).filter((n) => n.length > 2) })).filter((p) => p.keys.length);
+  const out = String(text || "").split(/((?<=[.!?।\n])\s*)/).map((sentence) => {
+    const low = ` ${plainName(sentence)} `;
+    const hits = named.filter((p) => p.keys.some((k) => low.includes(` ${k} `) || low.includes(` ${k}`)));
+    // a sentence without a product name still talks about the one named just before ("Only 9 left.")
+    if (hits.length > 1) last = null; else if (hits.length === 1) last = hits[0];
+    if (hits.length > 1 || !last) return sentence;
+    const p = last, prices = [...new Set((p.prices || []).map(Number))].sort((a, b) => a - b);
+    const shown = prices.length > 1 ? `${prices[0]}–${prices[prices.length - 1]}` : String(prices[0] ?? "");
+    let s = sentence.replace(MONEY_RE, (m, sign, sp, n1, n2, sp2, unit, at) => {
+      const n = asNumber(n1 ?? n2);
+      if (!prices.length || prices.includes(n)) return m;
+      if (/deliver|shipping|charge|fee|cod|ডেলিভারি|চার্জ|খরচ|discount|off\b|ছাড়/i.test(sentence.slice(Math.max(0, at - 12), at).split(/[,;।]/).pop() + " " + sentence.slice(at + m.length).split(/[,;।]/)[0].slice(0, 12))) return m; // a fee or a discount, not the price
+      fixed++;
+      return sign ? `${sign}${sp}${shown}` : `${shown}${sp2}${unit}`;
+    });
+    if (p.stock !== undefined && p.stock !== null) s = s.replace(STOCK_RE, (m, n1, sp, unit, word, sp2, n2) => {
+      const n = asNumber(n1 ?? n2), live = p.stock === "available" ? null : Number(p.stock);
+      if (live === null || n === live) return m;
+      fixed++;
+      return n1 !== undefined ? `${live}${sp}${unit}` : `${word}${sp2}${live}`;
+    });
+    return s;
+  }).join("");
+  return { text: out, fixed };
+}
+
 // Money in another currency than the shop's ("$55" for taka). Models like dollars.
 const CURRENCY_SIGNS = { USD: /\$\s*\d|\d\s*(?:usd\b|us\s?dollars?|dollars?\b)|\busd\s*\d/i, EUR: /€|\beuros?\b/i, GBP: /£/, INR: /₹|\brupees?\b/i };
 const wrongCurrency = (text, currency = "BDT") => Object.entries(CURRENCY_SIGNS).filter(([c, re]) => c !== currency && re.test(String(text || ""))).map(([c]) => c);
@@ -132,4 +169,4 @@ function parrots(reply, given) {
   return said.some((x) => x.length >= 12 && (x.includes(r) || (r.includes(x) && x.length > r.length * 0.7)));
 }
 
-module.exports = { parrots, untrusted, INJECTION_RULE, INJECTION_SIGNS, maskPII, parseJSON, checkSchema, detectLanguage, languageOk, amountsIn, percentsIn, stockIn, daysIn, numbersIn, unsupported, inject, ungrounded, wrongCurrency, claimsIn, textsOf };
+module.exports = { parrots, untrusted, INJECTION_RULE, INJECTION_SIGNS, maskPII, parseJSON, checkSchema, detectLanguage, languageOk, amountsIn, percentsIn, stockIn, daysIn, numbersIn, unsupported, inject, liveNumbers, ungrounded, wrongCurrency, claimsIn, textsOf };

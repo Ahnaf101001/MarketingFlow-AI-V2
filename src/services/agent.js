@@ -10,7 +10,7 @@
 // a photo the customer sends is described by a vision model (services/vision.js) before the AI answers,
 // a voice message is turned into text (lib/voice.js), and the AI can send product photos (services/photos.js).
 // The AI never decides prices, delivery fees or totals: those come from the database (services/orders.js).
-const { Product, Organization, Order } = require("../models");
+const { Product, Organization, Order, Promotion } = require("../models");
 const vision = require("./vision");
 const voice = require("../lib/voice");
 const photos = require("./photos");
@@ -133,6 +133,8 @@ function relevantKnowledge(knowledge, recentText, budget = 3500) {
 
 // The shop's policies in exact words, and the values the code may put into an answer ({{return_days}}…)
 const policyLine = (s) => `POLICIES (exact): returns within ${s.commerce?.returnDays ?? 7} days of delivery if the rules are met.${s.returnPolicy ? ` ${String(s.returnPolicy).slice(0, 400)}` : ""}`;
+// Live price and stock of each product for V.liveNumbers (FR-COM-AR-02)
+const liveNumbersOf = (products = []) => products.map((p) => ({ names: [p.name, p.nameBn].filter(Boolean), prices: p.variants.map((v) => priceOf(p, v)), stock: p.alwaysAvailable ? "available" : p.variants.reduce((n, v) => n + Math.max(0, v.available), 0) }));
 function factValues(settings, products = []) {
   const zones = settings.zones?.length ? settings.zones : DEFAULT_ZONES;
   return {
@@ -242,7 +244,7 @@ Return JSON only: ${ANSWER_SHAPE}`;
   const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`].filter(Boolean).join("\n\n");
   // Too big for the AI plan's limit: the same question, shorter (fewer products, shorter chat)
   if (!tight && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, true);
-  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 800, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => d.reply, cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = r.text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
+  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 800, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => d.reply, cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
     if (!tight && /too large|reduce your message|context length|maximum context/i.test(e.message)) return null;
     throw e;
   });
@@ -463,7 +465,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (d.status !== "awaiting_confirm") {
     const canned = await support.cannedAnswer(org, ownWords);
     if (canned) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", canned.answer); m.meta = { via: "quick answer", id: canned._id }; return; }
-    const direct = (await directAnswer(org, settings, ownWords, d)) || (await suggestAnswer(org, conv, ownWords, d));
+    const direct = (await directAnswer(org, settings, ownWords, d)) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
     if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; return; }
   }
   const cacheKey = canCache(d, ownWords, conv) ? replyKey(org, conv, ownWords) : null;
@@ -600,6 +602,51 @@ async function suggestAnswer(org, conv, words, draft) {
   return { text: en ? `You may like these${budget ? ` (up to ${taka(budget)})` : ""}:\n${rows}\nWhich one would you like to see?` : `এগুলো দেখতে পারেন${budget ? ` (${taka(budget)} এর মধ্যে)` : ""}:\n${rows}\nকোনটা দেখতে চান? 😊`, intent: "suggestion", productIds: list.map((p) => p._id) };
 }
 
+// Objections and the budget (SRS 9.4): answered by rules from approved data only. Price -> active promotions the AI may
+// offer, else cheaper products in stock; trust -> return days, cash on delivery, warranty of the product; delivery -> fees.
+// Nothing is promised that the shop has not written down. A budget the customer names is kept on the chat (draft.budget).
+const OBJECTIONS = [
+  ["price", /\b(too (?:expensive|costly|much)|expensive|costly|dam beshi|beshi dam|kom (?:hobe|koren|korun|den)|discount|less(?:er)? price|cheaper)\b|দাম বেশি|দাম কম|কম হবে|ছাড় হবে|ডিসকাউন্ট/i],
+  ["trust", /\b(original|real|fake|authentic|trust|quality (?:kemon|bhalo|good)|guarantee|asol|nokol)\b|আসল|নকল|বিশ্বাস|কোয়ালিটি কেমন|গ্যারান্টি/i],
+  ["delivery", /\b(delivery charge (?:beshi|high|too)|shipping (?:cost|fee) (?:high|too)|late delivery|deri hobe)\b|ডেলিভারি চার্জ বেশি|দেরি হবে/i],
+];
+async function objectionAnswer(org, settings, conv, words, draft) {
+  const t = String(words || "").trim();
+  if (!t || t.length > 200) return null;
+  const budget = recommend.budgetIn(t);
+  if (budget) { conv.draft = { ...(conv.draft || {}), budget }; conv.markModified?.("draft"); }
+  const kind = OBJECTIONS.find(([, re]) => re.test(t))?.[0];
+  if (!kind) return null;
+  const en = V.detectLanguage(t) === "en", productId = draft.items?.[0]?.productId || conv.lastProductIds?.[0] || "";
+  const p = productId ? await Product.findOne({ _id: productId, organizationId: org, archived: { $ne: true } }).lean() : null;
+  const lines = [];
+  if (kind === "price") {
+    const now = new Date();
+    const promos = await Promotion.find({ organizationId: org, aiMayOffer: true, status: "active", $and: [{ $or: [{ startsAt: null }, { startsAt: { $lte: now } }] }, { $or: [{ endsAt: null }, { endsAt: { $gt: now } }] }] }).limit(2).lean();
+    for (const x of promos) lines.push(en ? `Offer: ${x.name}${x.code ? ` (code ${x.code})` : ""}.` : `অফার: ${x.name}${x.code ? ` (কোড ${x.code})` : ""}।`);
+    const price = p ? Math.min(...p.variants.map((v) => priceOf(p, v))) : 0, limit = budget || (price ? Math.floor(price * 0.85) : 0);
+    if (limit) {
+      const r = await recommend.recommend(org, { budget: limit, text: p?.category || "", limit: 3 });
+      const cheaper = r.matches.filter((x) => x._id !== productId && x.price < (price || Infinity)).slice(0, 3);
+      if (cheaper.length) lines.push((en ? "Within a lower budget:\n" : "কম বাজেটে:\n") + cheaper.map((x) => `• ${x.name}: ${taka(x.price)}`).join("\n"));
+    }
+    if (!lines.length) lines.push(en ? "This is our fixed price; we don't have a discount on it right now." : "এটি আমাদের নির্ধারিত দাম, এই মুহূর্তে এতে ছাড় নেই।");
+    if (!budget) lines.push(en ? "What is your budget? I can show you what fits." : "আপনার বাজেট কত? সেই অনুযায়ী দেখাতে পারি 😊");
+  } else if (kind === "trust") {
+    const days = settings.commerce?.returnDays;
+    if (days) lines.push(en ? `You can return it within ${days} days.` : `${days} দিনের মধ্যে রিটার্ন করতে পারবেন।`);
+    if (settings.commerce?.cod !== false) lines.push(en ? "You can pay cash on delivery, after you see the product." : "প্রোডাক্ট হাতে পেয়ে ক্যাশ অন ডেলিভারিতে টাকা দিতে পারবেন।");
+    const warranty = p?.attributes?.warranty || p?.attributes?.warrantyDuration;
+    if (warranty) lines.push(en ? `Warranty: ${warranty}.` : `ওয়ারেন্টি: ${warranty}।`);
+    if (!lines.length) return null; // nothing written down: the model or a person answers
+  } else {
+    const zones = (settings.zones?.length ? settings.zones : DEFAULT_ZONES).slice(0, 4);
+    lines.push((en ? "Delivery charges:\n" : "ডেলিভারি চার্জ:\n") + zones.map((z) => `• ${z.name}: ${taka(z.fee)}`).join("\n"));
+    if (settings.ai.deliveryTime) lines.push(en ? `Delivery time: ${settings.ai.deliveryTime}.` : `ডেলিভারি সময়: ${settings.ai.deliveryTime}।`);
+  }
+  return { text: lines.join("\n"), intent: `objection:${kind}`, ...(p ? { productId: p._id } : {}) };
+}
+
 // Live prices and stock as text (for the n8n agent): never from a model
 async function liveFacts(org, text) {
   const settings = await aiSettings(org);
@@ -734,4 +781,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffReasonFor, suggestAnswer, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText };
+module.exports = { handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText };

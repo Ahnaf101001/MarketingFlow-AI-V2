@@ -14,7 +14,7 @@ const DEFAULTS = {
   invoiceDueDays: 7,
   sellerName: "MarketingFlow AI", sellerAddress: "", sellerEmail: "", sellerTaxId: "", // printed on invoices and receipts
   payTo: "", // how customers pay, e.g. the bKash number: shown on their Billing page
-  requireAdminMfa: false, // every Super Admin has to use two-step login
+  requireAdminMfa: !require("../config").SANDBOX, // every Super Admin has to use two-step login (on by default outside the sandbox, SRS 15)
   aiTargetCost: 0, // alert above this self-hosted cost per request; 0 = AI_TARGET_COST_PER_REQUEST
 };
 let saved = {}, readAt = 0, reading = null;

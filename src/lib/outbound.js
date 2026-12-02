@@ -35,7 +35,8 @@ async function take(provider, { org = currentOrg(), limit = OUTBOUND[provider] ?
   }
 }
 
-// Meta writes how much of the limit is used in a header; at 95 % this shop waits
+// Meta writes how much of the limit is used in a header; at 95 % this shop waits. The highest share is kept for /metrics.
+const metaUsage = {}; // header -> { pct, at }
 function watchMeta(headers, org = currentOrg()) {
   for (const h of ["x-business-use-case-usage", "x-app-usage", "x-ad-account-usage"]) {
     let v;
@@ -44,9 +45,10 @@ function watchMeta(headers, org = currentOrg()) {
     const rows = Object.values(v).flatMap((x) => (Array.isArray(x) ? x : typeof x === "object" ? [x] : [])).concat([v]);
     for (const r of rows) {
       const used = Math.max(Number(r?.call_count) || 0, Number(r?.total_cputime) || 0, Number(r?.total_time) || 0, Number(r?.acc_id_util_pct) || 0);
+      metaUsage[h] = { pct: Math.max(used, metaUsage[h] && Date.now() - metaUsage[h].at < 300e3 ? metaUsage[h].pct : 0), at: Date.now() };
       if (used >= 95) return pause("meta", org, Math.min(600, Math.max(30, (Number(r.estimated_time_to_regain_access) || 1) * 60)));
     }
   }
 }
 
-module.exports = { take, pause, isPaused, watchMeta, counts };
+module.exports = { take, pause, isPaused, watchMeta, counts, metaUsage };

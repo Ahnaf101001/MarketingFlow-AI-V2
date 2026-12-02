@@ -43,6 +43,7 @@ const TIMERS = {
   "recover runs": ["automation", 600e3, () => require("./platform/events").recoverRuns()],
   "subscriptions": ["commerce", 3600e3, () => require("./ai/credits").renewDue()],
   "retention": ["reports", 86400e3, () => require("./services/governance").retention()],
+  "archive": ["reports", 86400e3, () => require("./services/governance").archive()], // FR-DATA-02: old messages and AI usage to the cold archive
   "ai cost": ["reports", 3600e3, () => require("./services/platformAlerts").run()], // subscriptions, payments, Pages and AI cost (AI-COST-04)
 };
 

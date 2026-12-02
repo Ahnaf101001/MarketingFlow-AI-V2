@@ -60,7 +60,7 @@ app.get("/photos/:id", systemRoute, (req, res, next) => require("./src/services/
 app.use(systemRouteFor(["/privacy", "/terms", "/data-deletion", "/api/meta/data-deletion", "/api/meta/deauthorize"]), require("./src/routes/legal"));
 app.use("/webhooks/meta", systemRoute, require("./src/routes/webhooks"));
 app.use("/internal", systemRoute, require("./src/routes/internal"));
-app.use(systemRouteFor(["/pay/", "/webhooks/payments/", "/webhooks/courier/", "/feedback/", "/assets/"]), require("./src/routes/publicPages"));
+app.use(systemRouteFor(["/pay/", "/webhooks/payments/", "/webhooks/courier/", "/feedback/", "/assets/", "/d/", "/shop/"]), require("./src/routes/publicPages"));
 app.use("/api/auth", noOperators, auditRequests, systemRoute, require("./src/routes/auth"));
 // The chat bubble on shops' own websites (public/widget.js) + a page to try it
 app.use("/api/widget", systemRoute, require("./src/routes/widget"));

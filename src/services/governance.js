@@ -105,4 +105,37 @@ async function retention() {
   return n;
 }
 
-module.exports = { KINDS, startExport, runExport, erase, metaDeletion, metaDeauthorise, disconnectMeta, retention, RETENTION_DEFAULTS: DEFAULTS };
+// Cold archive (FR-DATA-02): big tables keep only recent rows. Older chat messages and AI usage rows move,
+// month by month, into "<collection>_archive" (same fields, same indexes by shop and time) and leave the hot table.
+// Nothing is lost: the archive is a copy that is written first; a row leaves the hot table only once it is in the archive.
+// The audit log is never moved: no query may change or delete an audit row (models/_base.js appendOnly, SRS 15).
+const ARCHIVE = { Message: { field: "at", days: Number(process.env.ARCHIVE_MESSAGES_DAYS) || 365 }, AiUsageRecord: { field: "createdAt", days: Number(process.env.ARCHIVE_AI_USAGE_DAYS) || 180 } };
+async function archive({ now = Date.now(), batch = 5000 } = {}) {
+  const db = models.Message.db.db, moved = {};
+  for (const [name, { field, days }] of Object.entries(ARCHIVE)) {
+    const hot = db.collection(models[name].collection.collectionName), cold = db.collection(`${models[name].collection.collectionName}_archive`);
+    await cold.createIndex({ organizationId: 1, [field]: -1 }).catch(() => {});
+    const before = new Date(now - days * 86400e3);
+    moved[name] = 0;
+    for (;;) {
+      const rows = await hot.find({ [field]: { $lt: before } }).sort({ [field]: 1 }).limit(batch).toArray();
+      if (!rows.length) break;
+      await cold.bulkWrite(rows.map((r) => ({ replaceOne: { filter: { _id: r._id }, replacement: { ...r, archivedAt: new Date(now) }, upsert: true } })), { ordered: false });
+      const ids = rows.map((r) => r._id);
+      if ((await cold.countDocuments({ _id: { $in: ids } })) !== ids.length) throw new Error(`archive ${name}: not every row was copied`);
+      moved[name] += (await hot.deleteMany({ _id: { $in: ids } })).deletedCount;
+      if (rows.length < batch) break;
+    }
+  }
+  return moved;
+}
+// One shop's archived rows (support, export): read-only
+async function archived(org, name, { from, to, limit = 500 } = {}) {
+  const a = ARCHIVE[name];
+  if (!a) throw fail(400, "Nothing of this kind is archived");
+  const q = { organizationId: org };
+  if (from || to) q[a.field] = { ...(from ? { $gte: new Date(from) } : {}), ...(to ? { $lt: new Date(to) } : {}) };
+  return models[name].db.db.collection(`${models[name].collection.collectionName}_archive`).find(q).sort({ [a.field]: -1 }).limit(Math.min(5000, limit)).toArray();
+}
+
+module.exports = { KINDS, startExport, runExport, erase, metaDeletion, metaDeauthorise, disconnectMeta, retention, archive, archived, ARCHIVE, RETENTION_DEFAULTS: DEFAULTS };

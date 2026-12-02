@@ -1,7 +1,7 @@
 // CRM: leads, pipeline, all customers (360°), segments, follow-ups, assignment, duplicates
 import { withFace, tabs, resource, head, card, btn, ask, table, state, when, money, get, post, put, esc, num, toast, onAction, confirmBox, can, pill, t, kv, openModal } from "../kit.js";
 
-export const render = (root, p) => tabs(root, [["leads", "Leads", leads, "leads.view"], ["pipeline", "Pipeline", pipeline, "customers.view"], ["people", "Customers", people, "customers.view"], ["segments", "Segments", segments, "customers.view"], ["followups", "Follow-ups", followUps, "customers.view"], ["rules", "Assignment", rules, "customers.view"], ["dup", "Duplicates", duplicates, "customers.view"], ["forms", "Lead forms", forms, "leads.view"]], p.tab);
+export const render = (root, p) => tabs(root, [["leads", "Leads", leads, "leads.view"], ["pipeline", "Pipeline", pipeline, "customers.view"], ["people", "Customers", people, "customers.view"], ["segments", "Segments", segments, "customers.view"], ["followups", "Follow-ups", followUps, "customers.view"], ["rules", "Assignment", rules, "customers.view"], ["dup", "Duplicates", duplicates, "customers.view"], ["calls", "Calls", calls, "customers.view"], ["forms", "Lead forms", forms, "leads.view"]], p.tab);
 
 async function leads(box) {
   const rows = await get("/api/leads");
@@ -55,3 +55,21 @@ async function duplicates(box) {
   onAction(box, { keepLimit: async () => { await put("/api/settings/crm", { dedupThreshold: Number(slider.value) }); toast(t("Saved")); }, merge: async (el) => { const [keep, drop] = el.dataset.id.split("|"); if (await confirmBox("Merge these two?", "Merge")) { await post("/api/crm/merge", { keep, drop }); await duplicates(box); } } });
 }
 const forms = (box) => resource(box, { title: "Lead forms", sub: "Which answer goes to which field", api: "/api/leads/forms", perm: "leads.edit", top: btn("imp", "Import from Facebook", "light"), columns: [["Form", (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.formId)}</div>`], ["Mapping", (r) => `<code>${esc(JSON.stringify(r.fieldMap))}</code>`]], fields: [{ name: "formId", label: "Form id", required: true }, { name: "name", label: "Name" }, { name: "pageId", label: "Page id" }, { name: "fieldMap", label: "Mapping", type: "json", value: { full_name: "name", phone_number: "phone" } }], actions: { imp: async (r, draw) => { const x = await post("/api/leads/forms/import"); toast(`${x.imported} forms`); await draw(); } } });
+
+// Voice calls and appointments booked in them (FlowMind brief: Voice AI calling, voice call reports). A voice AI or a
+// telephone system logs its calls through POST /api/crm/calls (agent "ai"); people log theirs here.
+const OUTCOMES = [["answered", "Answered"], ["no_answer", "No answer"], ["busy", "Busy"], ["voicemail", "Voicemail"], ["booked", "Appointment booked"], ["ordered", "Ordered"], ["failed", "Failed"]];
+async function calls(box) {
+  const draw = async () => {
+    const [rows, r, services] = await Promise.all([get("/api/crm/calls"), get("/api/crm/calls/report?days=30"), get("/api/catalogue/services").catch(() => [])]);
+    const sec = (s) => (s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "–");
+    box.innerHTML = head("Calls", "Every call with a customer: by a person or a voice AI. Appointments booked in a call go to Catalogue → Bookings.", can("customers.edit") ? btn("log", "+ Log a call") : "") +
+      `<div class="kpis">${[["Calls (30 days)", num(r.total)], ["Answered", r.answerRate == null ? "–" : `${r.answerRate}%`], ["Average talk", sec(r.avgSeconds)], ["Appointments", num(r.booked)], ["Orders", num(r.ordered)], ["By voice AI", num(r.byAgent.ai)]].map(([l, v]) => `<div class="kpi"><div class="label">${esc(t(l))}</div><div class="value">${v}</div></div>`).join("")}</div>` +
+      card("", table([["When", (c) => when(c.startedAt)], ["Customer", (c) => `<b>${esc(c.customerName || c.phone)}</b><div class="small muted">${esc(c.phone)}</div>`], ["Direction", (c) => esc(t(c.direction === "outbound" ? "Outgoing" : "Incoming"))], ["By", (c) => (c.agent === "ai" ? pill("Voice AI", "purple") : esc(c.agent))], ["Length", (c) => sec(c.durationSec)], ["Result", (c) => state(c.outcome)], ["Summary", (c) => esc((c.summary || "").slice(0, 120))], ["", (c) => (can("customers.edit") && !c.bookingId && services.length ? btn("book", "Book appointment", "sm light", { id: c._id }) : c.bookingId ? `<span class="small muted">${esc(t("Booked"))}</span>` : "")]], rows, { emptyText: "No calls yet." }));
+    onAction(box, {
+      log: () => ask("Log a call", [{ name: "phone", label: "Phone", required: true, half: true }, { name: "customerName", label: "Name", half: true }, { name: "direction", label: "Direction", type: "select", options: [["inbound", "Incoming"], ["outbound", "Outgoing"]], half: true }, { name: "outcome", label: "Result", type: "select", options: OUTCOMES, half: true }, { name: "durationSec", label: "Length (seconds)", type: "number", half: true }, { name: "summary", label: "Summary", type: "textarea", rows: 3 }], { label: "Save", save: async (d) => { await post("/api/crm/calls", d); toast("Call saved"); await draw(); } }),
+      book: (el) => ask("Book an appointment", [{ name: "packageId", label: "Service", type: "select", required: true, options: services.map((s) => [s._id, s.name]) }, { name: "slot", label: "Time", type: "datetime", required: true }, { name: "seats", label: "People", type: "number", value: 1, half: true }, { name: "notes", label: "Notes" }], { label: "Book", save: async (d) => { await post(`/api/crm/calls/${el.dataset.id}/book`, d); toast("Appointment booked"); await draw(); } }),
+    });
+  };
+  await draw();
+}

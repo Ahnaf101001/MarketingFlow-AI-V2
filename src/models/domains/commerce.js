@@ -1,5 +1,6 @@
 // Support, knowledge, catalogue extras, inventory, payments, fulfilment, returns, risk, CRM
 const { define, f: { str, req, num, bool, date, list, any, money, currency } } = require("../_base");
+const { nameBlocks } = require("../../lib/names");
 
 module.exports = {
   /* ---------- support ---------- */
@@ -12,7 +13,7 @@ module.exports = {
   KnowledgeSource: define("KnowledgeSource", { kind: req, title: req, url: str(), file: str(), status: str("new"), lastSyncAt: date, syncEveryHours: num(0), hash: str(), error: str() }),
   // status: pending -> approved | rejected; approved -> outdated
   KnowledgeItem: define("KnowledgeItem", { sourceId: str(null), topic: str("general"), title: str(), text: req, language: str(), status: str("pending"), extractedAt: date, approvedBy: str(null), approvedAt: date, expiresAt: date, conflictWith: list, hash: str() }, { index: [{ status: 1, topic: 1 }, { hash: 1 }] }),
-  KnowledgeChunk: define("KnowledgeChunk", { itemId: req, text: req, vector: { type: [Number], default: [] }, model: str(), terms: list }, { index: [{ itemId: 1 }, { terms: 1 }] }),
+  KnowledgeChunk: define("KnowledgeChunk", { itemId: req, text: req, vector: { type: [Number], default: [] }, model: str(), terms: list, lsh: list }, { index: [{ itemId: 1 }, { terms: 1 }, { lsh: 1 }] }),
   KnowledgeConflict: define("KnowledgeConflict", { topic: str(), itemIds: list, reason: str(), status: str("open"), resolvedBy: str(null) }),
 
   /* ---------- catalogue extras ---------- */
@@ -20,6 +21,9 @@ module.exports = {
   PriceList: define("PriceList", { name: req, kind: str("retail"), currency, rows: any([]), active: bool(true) }), // rows: [{productId, variantId, minQty, price}]
   Promotion: define("Promotion", { name: req, code: str(), kind: str("percent"), value: money, minSubtotal: money, maxDiscount: money, startsAt: date, endsAt: date, segment: str(""), usageLimit: num(0), perCustomer: num(0), uses: num(), aiMayOffer: bool(), status: str("draft"), terms: str() }, { index: [{ code: 1 }] }),
   ServicePackage: define("ServicePackage", { name: req, tier: str(), kind: str("service"), durationMin: num(60), price: money, currency, capacity: num(1), branchId: str(null), schedule: str(), documents: list, staff: list, bookingPolicy: str(), cancellationPolicy: str(), active: bool(true) }),
+  // Voice calls (FlowMind brief: Voice AI calling, voice call reports): every call with the shop's customers, made by a person
+  // or by a voice AI / telephone system through the API. A call can end in an appointment (Booking) or an order.
+  CallLog: define("CallLog", { direction: str("inbound"), phone: req, customerId: str(null), customerName: str(), startedAt: date, durationSec: num(), outcome: str("answered"), agent: str("staff"), summary: str(), transcript: str(), recordingUrl: str(), bookingId: str(null), orderId: str(null), provider: str("manual"), providerCallId: str(null) }, { index: [{ startedAt: -1 }, { phone: 1 }, { outcome: 1 }], unique: [{ providerCallId: 1, $sparse: ["providerCallId"] }] }),
   Booking: define("Booking", { packageId: req, customerId: str(null), customerName: req, phone: str(), slot: { type: Date, required: true }, seats: num(1), status: str("pending"), total: money, notes: str() }, { index: [{ packageId: 1, slot: 1 }] }),
   CatalogueSync: define("CatalogueSync", { source: req, fieldTruth: any({}), lastRunAt: date, conflicts: any([]), status: str(), on: bool(), catalogId: str(), lastError: str(), result: any(null) }, { index: [{ source: 1 }] }),
   CatalogueConflict: define("CatalogueConflict", { source: req, productId: str(null), variantId: str(null), sku: req, label: str(), field: req, ours: str(), theirs: str(), status: str("open"), decision: str(), resolvedBy: str(null), resolvedAt: date, note: str(), seenAt: date }, { index: [{ status: 1 }, { source: 1, sku: 1, field: 1, status: 1 }] }),
@@ -61,7 +65,7 @@ module.exports = {
   RiskAssessment: define("RiskAssessment", { branchId: str(null), orderId: req, orderNo: str(), phone: str(), score: num(), level: str("Low"), factors: any([]), status: str("scored"), decision: str(), reviewer: str(null), reviewedAt: date, note: str() }, { index: [{ orderId: 1 }, { level: 1, status: 1 }] }),
 
   /* ---------- CRM ---------- */
-  Customer: define("Customer", { name: str(), phone: str(null), email: str(null), language: str(), district: str(), address: str(), stage: str("lead"), source: str(), tags: list, notes: str(), assignedTo: str(null), score: num(), scoreReasons: list, pipelineStage: str("new"), orderCount: num(), totalSpent: money, lastOrderAt: date, firstOrderAt: date, returns: num(), complaints: num(), loyaltyPoints: num(), churnRisk: str(""), csat: num(null), mergedInto: str(null), touches: any([]), priceTier: str("retail") }, { unique: [{ phone: 1, $sparse: ["phone"] }], index: [{ email: 1 }, { stage: 1 }, { pipelineStage: 1 }, { assignedTo: 1 }] }),
+  Customer: define("Customer", { name: str(), phone: str(null), email: str(null), language: str(), district: str(), address: str(), stage: str("lead"), source: str(), tags: list, notes: str(), assignedTo: str(null), score: num(), scoreReasons: list, pipelineStage: str("new"), orderCount: num(), totalSpent: money, lastOrderAt: date, firstOrderAt: date, returns: num(), complaints: num(), loyaltyPoints: num(), loyaltyRedeemed: num(), churnRisk: str(""), csat: num(null), mergedInto: str(null), touches: any([]), priceTier: str("retail"), nameKeys: list }, { unique: [{ phone: 1, $sparse: ["phone"] }], index: [{ email: 1 }, { stage: 1 }, { pipelineStage: 1 }, { assignedTo: 1 }, { nameKeys: 1 }], setup: nameBlocks }),
   CustomerIdentity: define("CustomerIdentity", { customerId: req, kind: req, value: req }, { unique: [{ kind: 1, value: 1 }] }),
   Segment: define("Segment", { retention: any(null), name: req, rules: any([]), count: num(), refreshedAt: date }, { unique: [{ name: 1 }] }),
   Pipeline: define("Pipeline", { name: req, stages: list, isDefault: bool() }),

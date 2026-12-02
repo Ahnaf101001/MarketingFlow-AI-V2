@@ -3,6 +3,7 @@ import { get, post, put } from "../api.js";
 import { esc, taka, table, orderPill, dateTime, shortTime, onAction, openModal, closeModal, toast, options, ORDER_STATUS, readForm, $, liveSearch, moreMenu, confirmBox } from "../ui.js";
 import { itemRow, readItems, districtList } from "../shared.js";
 import { updateCounts } from "../app.js";
+import { ask } from "../kit.js";
 
 // Tabs follow the work: call -> confirm -> pack -> ship. Finished orders are together under "Done".
 const TABS = [["", "All"], ["pending", "📞 To call"], ["on_hold,draft", "On hold"], ["confirmed,processing", "Confirmed"], ["packed", "Packed"], ["shipped,partially_fulfilled", "Shipped"], ["delivered,completed,returned,cancelled", "Done"]];
@@ -64,6 +65,8 @@ export async function openOrder(id, refresh) {
           ${o.conversationId ? `<button type="button" class="btn sm light" data-action="openChat">Open chat</button>` : ""}</div></div>
         <div class="box"><h4>Items</h4>${o.items.map((i) => `<div class="line"><span>${esc(i.name)}${i.variantName ? ` (${esc(i.variantName)})` : ""} × ${i.qty}${i.fullPrice > i.price ? ` <span class="pill p-pink">offer</span>` : ""}</span><b>${i.fullPrice > i.price ? `<s class="small muted">${taka(i.fullPrice * i.qty)}</s> ` : ""}${taka(i.price * i.qty)}</b></div>`).join("")}
           <div class="line"><span>Delivery</span><b>${taka(o.deliveryFee)}</b></div>${o.discount ? `<div class="line"><span>Discount</span><b>−${taka(o.discount)}</b></div>` : ""}
+          ${o.loyaltyPointsUsed ? `<div class="line"><span>Loyalty points (${o.loyaltyPointsUsed})</span><b>−${taka(o.loyaltyDiscount)}</b></div>` : ""}
+          ${o.fulfilment?.mode && o.fulfilment.mode !== "delivery" ? `<div class="line"><span>Delivery</span><b>${o.fulfilment.mode === "pickup" ? `Collect at the branch${o.fulfilment.pickupCode ? ` · code ${esc(o.fulfilment.pickupCode)}` : ""}` : "Digital download"}</b></div>` : ""}
           <div class="line"><span><b>Total</b></span><b>${taka(o.total)}</b></div><div class="small muted">${o.paymentMethod} · ${o.paid ? "paid" : "not paid yet"}</div></div>
       </div>
       ${o.trackingNo ? `<div class="box mt"><h4>Courier</h4>${esc(o.courierName)} · <b>${esc(o.trackingNo)}</b></div>` : ""}
@@ -72,6 +75,9 @@ export async function openOrder(id, refresh) {
         ${o.paymentMethod === "COD" && !o.codVerified && ["pending", "on_hold"].includes(o.status) ? `<button type="button" class="btn sm light" data-action="verifyCod">☎️ COD verified</button>` : o.codVerified ? `<span class="pill p-green">COD verified</span>` : ""}
         <a class="btn sm light" target="_blank" href="/api/orders/${o._id}/invoice">Print invoice</a>
         ${early ? `<button type="button" class="btn sm light" data-action="edit">Edit details</button>` : ""}
+        ${o.fulfilment?.mode === "pickup" && ["confirmed", "processing", "packed"].includes(o.status) && !o.fulfilment.pickupCode ? `<button type="button" class="btn sm" data-action="ready">🏬 Ready for collection</button>` : ""}
+        ${o.fulfilment?.mode === "pickup" && o.fulfilment.pickupCode && !o.fulfilment.collectedAt ? `<button type="button" class="btn sm" data-action="collect">✅ Collected (code)</button>` : ""}
+        ${o.fulfilment?.mode === "digital" && o.paid && !["delivered", "completed", "cancelled"].includes(o.status) ? `<button type="button" class="btn sm" data-action="sendDownload">⬇️ Send download link</button>` : ""}
         <button type="button" class="btn sm light" data-action="togglePaid">${o.paid ? "Mark as not paid" : "Mark as paid"}</button></div></div>
       <div class="box mt"><h4>Notes</h4><textarea id="orderNotes" rows="2">${esc(o.notes || "")}</textarea><button type="button" class="btn sm light mt" data-action="saveNotes">Save notes</button></div>
       <div class="box mt"><h4>History</h4>${o.history.slice().reverse().map((h) => `<div class="line small"><span>${esc(o.labels[h.status] || h.status)}${h.note ? ` · ${esc(h.note)}` : ""}</span><span>${esc(h.by || "")} · ${dateTime(h.at)}</span></div>`).join("")}</div>`,
@@ -87,6 +93,9 @@ export async function openOrder(id, refresh) {
     verifyCod: async () => { if (!(await confirmBox("Did you reach the customer, and do they take the parcel and pay cash?", "Yes, verified", false))) return; await post(`/api/orders/${o._id}/verify-cod`); done("Cash on delivery verified"); },
     edit: () => editDetails(o, done),
     noAnswer: async () => { await post(`/api/orders/${o._id}/no-answer`); done("Saved. Try again later"); },
+    ready: async () => { const r = await post(`/api/orders/${o._id}/ready`); done(`Ready. Collection code: ${r.pickupCode}`); },
+    collect: () => ask("Collected", [{ name: "code", label: "Collection code from the customer", required: true }], { label: "Hand over", save: async (d) => { await post(`/api/orders/${o._id}/collect`, d); done("Handed over"); } }),
+    sendDownload: async () => { const r = await post(`/api/orders/${o._id}/send-download`); done(r.sent ? "Download link sent" : `Send this link to the customer: ${r.link}`); },
   });
 }
 
@@ -150,13 +159,16 @@ function editDetails(o, done) {
 
 /* ---------- new order ---------- */
 export async function orderForm(refresh) {
-  const [products, settings] = await Promise.all([get("/api/products"), places || get("/api/settings")]);
+  const [products, settings, branches] = await Promise.all([get("/api/products"), places || get("/api/settings"), get("/api/team/branches").catch(() => [])]);
   places = settings;
   const body = openModal({
     title: "New order", wide: true, buttons: [["save", "Create order"]],
     body: `${districtList(settings.districts)}
       <div class="f3"><div><label>Customer name</label><input name="customerName" required></div><div><label>Phone</label><input name="phone" required placeholder="01XXXXXXXXX"></div><div><label>District</label><input name="district" list="districts" placeholder="Dhaka"></div></div>
-      <div class="mt"><label>Full address</label><input name="address" required placeholder="House, road, area"></div>
+      <div class="f3 mt"><div><label>Delivery</label><select name="fulfilment" aria-label="Delivery">${options([["delivery", "Home delivery (courier)"], ["pickup", "Collect at a branch"], ["digital", "Digital download"]])}</select></div>
+        <div><label>Branch for collection</label><select name="pickupBranchId" aria-label="Branch for collection">${options([["", "–"], ...branches.filter((b) => b.active !== false).map((b) => [b._id, b.name])])}</select></div>
+        <div><label>Use loyalty points</label><input type="number" name="redeemPoints" min="0" value="0" aria-label="Use loyalty points"></div></div>
+      <div class="mt"><label>Full address</label><input name="address" placeholder="House, road, area (not needed for collection or downloads)"></div>
       <h4 class="mt">Products</h4><div id="itemRows">${itemRow(products)}</div>
       <button type="button" class="btn sm light mt" data-action="addRow">+ Add product</button>
       <div class="f3 mt"><div><label>Payment</label><select name="paymentMethod">${options(["COD", "bKash", "Nagad"])}</select></div><div><label>Discount (৳)</label><input type="number" name="discount" min="0" value="0"></div>
@@ -188,7 +200,7 @@ export async function orderForm(refresh) {
     const items = readItems(d);
     if (!items.length) return;
     try {
-      const p = await post("/api/orders/quote", { items, address: d.address, district: d.district, discount: d.discount });
+      const p = await post("/api/orders/quote", { items, address: d.address, district: d.district, discount: d.discount, fulfilment: d.fulfilment, phone: d.phone, redeemPoints: d.redeemPoints });
       body.querySelector("#price").innerHTML = `<div class="line"><span>Products</span><b>${taka(p.subtotal)}</b></div><div class="line"><span>Delivery (${esc(p.zone?.zone || "")})</span><b>${taka(p.deliveryFee)}</b></div>${p.discount ? `<div class="line"><span>Discount</span><b>−${taka(p.discount)}</b></div>` : ""}<div class="line"><span><b>Total</b></span><b>${taka(p.total)}</b></div>`;
     } catch (e) { body.querySelector("#price").innerHTML = `<span class="small" style="color:var(--red)">${esc(e.message)}</span>`; }
   };

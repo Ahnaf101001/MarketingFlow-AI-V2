@@ -1,7 +1,7 @@
 // Delivery (SRS 9.10). Every courier has the same functions: quote, create, label, track, cancel, returnPickup.
 // Which courier is used is decided by rules: zone, weight, COD, cost, days (FR-COM-DEL-01).
 const crypto = require("crypto");
-const { Courier, Shipment, TrackingEvent, Order, Organization } = require("../models");
+const { Courier, Shipment, TrackingEvent, Order, Organization, Warehouse } = require("../models");
 const { fail } = require("../lib/errors");
 const M = require("../lib/money");
 const { encrypt, decrypt } = require("../lib/crypto");
@@ -60,7 +60,15 @@ const ADAPTERS = {
     },
     // Steadfast calls both a "return request": the rider brings the parcel back to the shop
     async cancel(c, s) { const r = await api(`${this.host}/create_return_request`, { headers: this.headers(c), body: { consignment_id: Number(s.providerId) || s.providerId, reason: "Cancelled by the shop" } }); if (!returnOk(r)) throw fail(502, r.message || "Steadfast did not accept the cancellation"); return { ref: returnRef(r) }; },
-    async returnPickup(c, s, o, parent) { if (!parent?.providerId) return byHand(this.name); const r = await api(`${this.host}/create_return_request`, { headers: this.headers(c), body: { consignment_id: Number(parent.providerId) || parent.providerId, reason: "Customer return" } }); if (!returnOk(r)) throw fail(502, r.message || "Steadfast did not accept the return"); return { trackingNo: `${parent.trackingNo || parent.providerId}-R`, providerId: returnRef(r) }; },
+    async returnPickup(c, s, o, parent, to) {
+      // no parcel of Steadfast to turn round: a new parcel from the customer to the shop's return address (create_order, the same call as a delivery)
+      if (!parent?.providerId) {
+        const p = returnPayload(o, s, to);
+        const r = await api(`${this.host}/create_order`, { headers: this.headers(c), body: { invoice: `${o.orderNo}-R${s._id.slice(-4)}`, recipient_name: p.to.name, recipient_phone: p.to.phone, recipient_address: p.to.address.slice(0, 250), cod_amount: 0, note: `Return pickup from ${p.from.name}, ${p.from.phone}, ${p.from.address}`.slice(0, 250) } });
+        if (!r.consignment) throw fail(502, r.message || "Steadfast did not accept the return parcel");
+        return { trackingNo: r.consignment.tracking_code, providerId: String(r.consignment.consignment_id) };
+      }
+      const r = await api(`${this.host}/create_return_request`, { headers: this.headers(c), body: { consignment_id: Number(parent.providerId) || parent.providerId, reason: "Customer return" } }); if (!returnOk(r)) throw fail(502, r.message || "Steadfast did not accept the return"); return { trackingNo: `${parent.trackingNo || parent.providerId}-R`, providerId: returnRef(r) }; },
   },
   pathao: {
     name: "Pathao", fields: ["client_id", "client_secret", "username", "password", "store_id", "cancel_path", "return_path"], optional: ["cancel_path", "return_path"], host: "https://api-hermes.pathao.com/aladdin/api/v1",
@@ -82,8 +90,8 @@ const ADAPTERS = {
       return status ? { status, note: t } : null;
     },
     // Pathao gives these two addresses only to some merchants: the shop writes them with its keys, otherwise it is done in the panel
-    async cancel(c, s) { const k = JSON.parse(decrypt(c.credentials)); if (!k.cancel_path) return byHand(this.name); await api(this.host + pathOf(k.cancel_path, s), { headers: await this.headers(c), body: { consignment_id: s.providerId, reason: "Cancelled by the shop" } }); return {}; },
-    async returnPickup(c, s, o, parent) { const k = JSON.parse(decrypt(c.credentials)); if (!k.return_path || !parent?.providerId) return byHand(this.name); const r = await api(this.host + pathOf(k.return_path, parent), { headers: await this.headers(c), body: { consignment_id: parent.providerId, reason: "Customer return", pickup_name: o.customerName, pickup_phone: o.phone, pickup_address: o.address } }); return { trackingNo: r.data?.consignment_id || `${parent.providerId}-R`, providerId: String(r.data?.consignment_id || "") }; },
+    async cancel(c, s) { const k = JSON.parse(decrypt(c.credentials)); if (!k.cancel_path) return byHand(this.name); if (!s.providerId) throw fail(400, "This parcel has no Pathao id: cancel it in the Pathao panel"); await api(this.host + pathOf(k.cancel_path, s), { headers: await this.headers(c), body: { consignment_id: s.providerId, merchant_order_id: s.orderNo, reason: "Cancelled by the shop" } }); return {}; },
+    async returnPickup(c, s, o, parent, to) { const k = JSON.parse(decrypt(c.credentials)); if (!k.return_path || !parent?.providerId) return byHand(this.name); const r = await api(this.host + pathOf(k.return_path, parent), { headers: await this.headers(c), body: (() => { const p = returnPayload(o, s, to); return { consignment_id: parent.providerId, merchant_order_id: `${o.orderNo}-R`, reason: "Customer return", pickup_name: p.from.name, pickup_phone: p.from.phone, pickup_address: p.from.address, recipient_name: p.to.name, recipient_phone: p.to.phone, recipient_address: p.to.address, item_quantity: p.items, item_weight: p.weightKg }; })() }); return { trackingNo: r.data?.consignment_id || `${parent.providerId}-R`, providerId: String(r.data?.consignment_id || "") }; },
   },
 };
 
@@ -124,6 +132,24 @@ function addressProblems(order) {
   return p;
 }
 
+// Where a return goes: the order's warehouse, else the default one, else any active warehouse with an address (FR-COM-DEL-01)
+async function returnAddressOf(org, order) {
+  const own = { organizationId: org, active: { $ne: false }, address: { $nin: ["", null] } };
+  const w = (order.warehouseId && await Warehouse.findOne({ ...own, _id: order.warehouseId }).lean()) || await Warehouse.findOne({ ...own, isDefault: true }).lean() || await Warehouse.findOne(own).sort({ createdAt: 1 }).lean();
+  const shop = await Organization.findById(org).select("name phone").lean();
+  const p = [];
+  if (!w || String(w.address).length < 10) p.push("the return address (Inventory → Warehouses: an address on the default warehouse)");
+  if (!/^01[3-9]\d{8}$/.test(String(shop?.phone || "").replace(/^\+?88/, ""))) p.push("the shop's phone number (Settings → Profile)");
+  if (p.length) throw fail(400, `Set ${p.join(" and ")} before booking a return pickup`);
+  return { name: `${shop.name}${w.name ? ` (${w.name})` : ""}`.slice(0, 100), phone: String(shop.phone).replace(/^\+?88/, ""), address: w.address };
+}
+// One payload for every courier: from the customer, to the shop
+function returnPayload(order, shipment, to) {
+  if (!to) throw fail(400, "The return address is missing");
+  const items = (shipment.items?.length ? shipment.items : order.items || []).reduce((n, i) => n + (Number(i.qty) || 1), 0) || 1;
+  return { from: { name: order.customerName, phone: order.phone, address: `${order.address}${order.district ? ", " + order.district : ""}` }, to, items, weightKg: shipment.weightKg || order.weightKg || 0.5 };
+}
+
 // two clicks (or two people) book one parcel
 async function createShipment(org, input, by) {
   const s = await withLock(`ship:${org}:${input.orderId}`, 90000, () => book(org, input, by));
@@ -133,11 +159,15 @@ async function createShipment(org, input, by) {
 async function book(org, { orderId, courierKey, weightKg, items, kind = "delivery", pickupAt }, by) {
   const order = await Order.findOne({ _id: orderId, organizationId: org }).lean();
   if (!order) throw fail(404, "Order not found");
+  if (order.fulfilment?.mode && order.fulfilment.mode !== "delivery") throw fail(400, order.fulfilment.mode === "pickup" ? "This order is collected at a branch: no courier" : "This is a digital order: no courier");
   if (kind === "delivery") {
     if (!["confirmed", "processing", "packed", "partially_fulfilled"].includes(order.status)) throw fail(400, "Confirm the order first");
     const bad = addressProblems(order);
     if (bad.length) throw fail(400, `Fix the address first: ${bad.join(", ")}`);
     if (await Shipment.exists({ organizationId: org, orderId, kind: "delivery", status: { $nin: ["cancelled", "returned", "failed"] }, ...(items?.length ? { items: [] } : {}) })) throw fail(409, "This order already has a parcel");
+  } else if (kind === "return") {
+    const bad = addressProblems(order);
+    if (bad.length) throw fail(400, `Fix the customer's pickup address first: ${bad.join(", ")}`);
   }
   const weight = Number(weightKg) || order.weightKg || 0.5;
   const options = await choose(org, order, weight);
@@ -148,7 +178,8 @@ async function book(org, { orderId, courierKey, weightKg, items, kind = "deliver
   try {
     const a = ADAPTERS[pick.courier.key];
     const parent = kind === "return" ? await Shipment.findOne({ organizationId: org, orderId, kind: "delivery", courierKey: pick.courier.key, providerId: { $ne: "" } }).sort({ createdAt: -1 }).lean() : null;
-    const r = kind === "return" ? await a.returnPickup(pick.courier, shipment, order, parent) : await a.create(pick.courier, shipment, order);
+    const to = kind === "return" && !["manual", "sandbox"].includes(pick.courier.key) ? await returnAddressOf(org, order) : null;
+    const r = kind === "return" ? await a.returnPickup(pick.courier, shipment, order, parent, to) : await a.create(pick.courier, shipment, order);
     Object.assign(shipment, { trackingNo: r.trackingNo || null, providerId: r.providerId || "", ...(r.byHand ? { failReason: r.byHand } : {}) });
     if (r.byHand) await notify(org, `Return pickup for #${order.orderNo}`, r.byHand, "fulfilment");
     await shipment.save();
@@ -228,4 +259,4 @@ async function label(org, id) {
 <h2>${e(shop?.name)}</h2>${e(shop?.phone)}<div class="b"><b>${e(c?.name || s.courierKey)}</b><div class="t">${e(s.trackingNo)}</div>Order ${e(s.orderNo)} · ${s.weightKg} kg${s.kind === "return" ? " · RETURN" : ""}</div><div class="b"><b>${e(o?.customerName)}</b><br>${e(o?.phone)}<br>${e(o?.address)}${o?.district ? ", " + e(o.district) : ""}</div><div class="b">${o?.items.map((i) => `${e(i.name)} ${e(i.variantName)} × ${i.qty}`).join("<br>")}</div><div class="b"><b style="font-size:20px">COD: ৳${s.cod}</b></div>`;
 }
 
-module.exports = { ADAPTERS, STATES, ensure, list, save, choose, createShipment, update, trackOne, pollAll, cancel, label, addressProblems };
+module.exports = { returnAddressOf, returnPayload, ADAPTERS, STATES, ensure, list, save, choose, createShipment, update, trackOne, pollAll, cancel, label, addressProblems };

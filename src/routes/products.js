@@ -72,7 +72,9 @@ async function dynamic(req, existing = null) {
   const regulated = req.body.regulated !== undefined ? (req.body.regulated && Object.values(req.body.regulated).some(Boolean) ? req.body.regulated : null) : taxonomy.regulatedFrom(form.fields, attributes);
   return { fields: form.fields, set: { businessTypeKey: form.businessTypeKey, attributes, regulated }, variants: built };
 }
-const extras = (b) => ({ ...(b.taxCategory !== undefined ? { taxCategory: String(b.taxCategory) } : {}), ...(b.weightKg !== undefined ? { weightKg: Math.max(0, Number(b.weightKg) || 0.5) } : {}), ...(["active", "draft"].includes(b.status) ? { status: b.status } : {}) });
+const extras = (b) => ({ ...(b.taxCategory !== undefined ? { taxCategory: String(b.taxCategory) } : {}), ...(b.weightKg !== undefined ? { weightKg: Math.max(0, Number(b.weightKg) || 0.5) } : {}), ...(["active", "draft"].includes(b.status) ? { status: b.status } : {}), ...(b.digital !== undefined ? { digital: digitalOf(b.digital) } : {}) });
+// SRS 9.10: a product sold as a download (a https link; a file of the library can be added as fileKey)
+function digitalOf(d) { if (!d || (!d.url && !d.fileKey)) return null; const url = String(d.url || "").trim(); if (url && !/^https:\/\/[^\s]+$/.test(url)) throw fail(400, "The download link must start with https://"); return { url, fileKey: String(d.fileKey || ""), note: String(d.note || "").slice(0, 200) }; }
 const changed = (org, id) => gateway.invalidate(org, `product:${id}`, "products"); // answers and texts that used the old price are forgotten
 
 router.post("/", handle(async (req, res) => {

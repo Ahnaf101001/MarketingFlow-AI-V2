@@ -150,7 +150,7 @@ function overlap(topic, recent) {
   return null;
 }
 
-async function plan(org, { brandId, briefId, from, days = 7, perWeek = 5, goal = "sales", platforms = ["Facebook"], language = "bn", productIds = [] }) {
+async function plan(org, { brandId, briefId, campaignId, from, days = 7, perWeek = 5, goal = "sales", platforms = ["Facebook"], language = "bn", productIds = [] }) {
   const whole = (v, low, high, what) => { const x = Math.round(Number(v)); if (!(x >= low && x <= high)) throw fail(400, `${what}: ${low} to ${high}`); return x; };
   days = whole(days, 1, 60, "Days"); perWeek = whole(perWeek, 1, 21, "Posts per week");
   const start = from ? new Date(from) : new Date();
@@ -183,7 +183,7 @@ async function plan(org, { brandId, briefId, from, days = 7, perWeek = 5, goal =
   for (const i of all) {
     const day = Math.max(1, Math.min(days, Math.round(Number(i.day) || 1)));
     const when = time.at(time.addDays(time.ymd(start, tz), day - 1), "19:00", tz);
-    ideas.push(await ContentIdea.create({ organizationId: org, briefId: briefId || null, brandId: brandId || null, date: when, topic: String(i.topic || "").slice(0, 200) || "Idea", hook: String(i.hook || ""), message: String(i.message || ""), cta: String(i.cta || ""), funnel: funnel.includes(i.funnel) ? i.funnel : "awareness", format: formats.includes(i.format) ? i.format : formats[0], pillar: String(i.pillar || ""), direction: String(i.direction || ""), overlap: overlap(`${i.topic} ${i.message}`, recent) }));
+    ideas.push(await ContentIdea.create({ organizationId: org, briefId: briefId || null, brandId: brandId || null, campaignId: campaignId || null, date: when, topic: String(i.topic || "").slice(0, 200) || "Idea", hook: String(i.hook || ""), message: String(i.message || ""), cta: String(i.cta || ""), funnel: funnel.includes(i.funnel) ? i.funnel : "awareness", format: formats.includes(i.format) ? i.format : formats[0], pillar: String(i.pillar || ""), direction: String(i.direction || ""), overlap: overlap(`${i.topic} ${i.message}`, recent) }));
   }
   return { ideas, degraded };
 }

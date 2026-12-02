@@ -2,6 +2,7 @@
 // searched for answers. Prices, stock and opening hours are never taken from here: they come live from the database.
 const crypto = require("crypto");
 const { KnowledgeSource, KnowledgeItem, KnowledgeChunk, KnowledgeConflict, SocialAccount, Organization } = require("../models");
+const vix = require("../lib/vectorIndex");
 const { fail } = require("../lib/errors");
 const { graph } = require("../lib/graph");
 const { decrypt } = require("../lib/crypto");
@@ -148,7 +149,7 @@ async function index(org, item) {
   const parts = item.text.length > 800 ? item.text.match(/[\s\S]{1,700}(?=\s|$)/g) : [item.text];
   const texts = parts.map((p) => `${item.title}: ${p}`);
   const e = await gateway.embed(org, texts);
-  await KnowledgeChunk.insertMany(texts.map((text, i) => ({ organizationId: org, itemId: item._id, text: parts[i].trim(), vector: e?.vectors[i] || [], model: e?.model || "", terms: terms(`${item.topic} ${text}`) })));
+  await KnowledgeChunk.insertMany(texts.map((text, i) => ({ organizationId: org, itemId: item._id, text: parts[i].trim(), vector: e?.vectors[i] || [], model: e?.model || "", terms: terms(`${item.topic} ${text}`), lsh: vix.bucketsOf(e?.vectors[i]) })));
 }
 async function approve(org, id, user) {
   const item = await KnowledgeItem.findOne({ _id: id, organizationId: org });
@@ -195,10 +196,12 @@ async function search(org, query, { limit = 6, minScore = 0.3 } = {}) {
   const items = await KnowledgeItem.find({ organizationId: org, status: "approved", $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] }).select("topic title text conflictWith sourceId").limit(3000).lean();
   if (!items.length) return { facts: [], conflict: false };
   const ok = new Map(items.map((i) => [i._id, i]));
-  const chunks = await KnowledgeChunk.find({ organizationId: org }).select("itemId text vector model terms").limit(5000).lean();
-  const e = chunks.some((c) => c.vector.length) ? await gateway.embed(org, [query]) : null;
+  // vector index (lib/vectorIndex.js): only the chunks in the question's buckets or with one of its words are read
+  const e = (await KnowledgeChunk.exists({ organizationId: org, "vector.0": { $exists: true } })) ? await gateway.embed(org, [query]).catch(() => null) : null;
   const v = e?.vectors[0];
-  const cosine = (a, b) => { let d = 0, x = 0, y = 0; for (let i = 0; i < a.length; i++) { d += a[i] * b[i]; x += a[i] ** 2; y += b[i] ** 2; } return d / (Math.sqrt(x) * Math.sqrt(y) || 1); };
+  const or = [{ terms: { $in: q } }, ...(v ? [{ lsh: { $in: vix.probesOf(v) } }, { lsh: { $size: 0 }, "vector.0": { $exists: true } }] : [])];
+  const chunks = await KnowledgeChunk.find({ organizationId: org, itemId: { $in: [...ok.keys()] }, $or: or }).select("itemId text vector model terms").limit(2000).lean();
+  const cosine = vix.cosine;
   const topic = topicOf(query);
   const best = new Map();
   for (const c of chunks) {

@@ -62,13 +62,17 @@ Every secret has its own data key, locked with `TOKEN_ENC_KEY`. To change it: pu
 | Someone asks to be deleted | Workspace → Audit → Data → Erase a person |
 | "Too many meta calls for this shop" | One shop uses up its share (`OUTBOUND_META` per minute), or Meta asked it to slow down: it goes on by itself |
 | Alert "the backup failed" | `docker logs mf2-backup`; disk full, or the folder is not writable |
-| Everybody of a workspace sees "needs two-step login" | Its owner switched it on (Setup → Policies). One person without a phone: their recovery codes |
+| Everybody of a workspace sees "needs two-step login" | Its owner switched it on (Setup → Policies). Outside the sandbox owners and admins always need it (default "admins"). One person without a phone: their recovery codes |
+| A role can't be changed: "needs a fresh code" | Every role change asks for a two-step code of the last minutes: log in again or enter the code when asked |
+| A return pickup is refused: "Set the return address" | Inventory → Warehouses: an address on the default warehouse; Settings → Profile: the shop's phone |
 | Paid AI expense is not 0 | Super Admin → AI usage → Paid-AI lock → Revoke |
 
 ## Monitoring
 
-`/api/ready` (database, Redis) for the load balancer. `/metrics` for Prometheus on web and worker (`Authorization: Bearer METRICS_TOKEN`): requests, times, queues, AI answers by task and model, tokens, waiting requests per model, provider health, calls to outside services. Log lines are JSON with `tenantId`, `userId` and `requestId` (`LOG_FORMAT=text` to read along). Super Admin → System settings → Health: queues, webhooks, publishing, accounts, workflow runs, dead letters. Super Admin → AI usage: latency, errors, cache, cost per shop. Logs go to stdout: ship them with your log agent. Every response has `X-Request-Id`, which is also in the audit log.
+`/api/ready` (database, Redis) for the load balancer. `/metrics` for Prometheus on web and worker (`Authorization: Bearer METRICS_TOKEN`): requests, times, queues, AI answers by task and model, tokens, waiting requests per model, provider health, calls to outside services. Log lines are JSON with `tenantId`, `userId` and `requestId` (`LOG_FORMAT=text` to read along). Super Admin → System settings → Health: queues, webhooks, publishing, accounts, workflow runs, dead letters. Super Admin → AI usage: latency, errors, cache, cost per shop. Logs go to stdout: ship them with your log agent. Every response has `X-Request-Id`, which is also in the audit log. Since 2 Dec 2026 also: `meta_quota_used_percent` (the usage header Meta sends), `sync_lag_seconds` and `sync_stale_assets`, `publish_targets_24h` and `publish_success_ratio_24h`, `ai_server_up` and `ai_server_model_bytes` (total and GPU memory of the loaded models), `container_memory_bytes` and `container_cpu_seconds_total`.
 
 ## Data retention (days, per shop in Workspace → Audit → Data)
 
 Webhook payloads 14, workflow runs 90, notifications 90, competitor captures 180, outbound messages 180, AI usage 400, conversations: kept. A shop can change them. The audit log is always kept.
+
+Archive: every night messages older than 365 days and AI usage older than 180 days are copied to `messages_archive` and `aiusagerecords_archive` and then removed from the working collections (`services/governance.js`). They stay readable. The audit log is never moved or changed.

@@ -80,8 +80,12 @@ const organizationSchema = new Schema(
     analytics: {
       engagement: { type: Schema.Types.Mixed, default: () => ({ parts: ["reactions", "comments", "shares", "saves"], per: "reach" }) },
     },
+    // SRS 9.13: what one loyalty point is worth when it is used, and how much of an order points may pay
+    loyalty: { type: Schema.Types.Mixed, default: () => ({ pointValue: 1, maxPercent: 20, enabled: true }) },
     security: {
-      requireMfa: { type: String, default: "off" }, // off | admins | everyone: who needs two-step login here
+      // off | admins | everyone: who needs two-step login here. Privileged people (owner, admins) need it by default (SRS 15);
+      // only the sandbox, whose demo logins have a known password anyway, starts with it off.
+      requireMfa: { type: String, default: () => (require("../config").SANDBOX ? "off" : "admins") },
     },
     ai: {
       enabled: { type: Boolean, default: true },

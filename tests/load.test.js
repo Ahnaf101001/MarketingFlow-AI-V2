@@ -110,6 +110,52 @@ test("60 orders at the same moment for the last 20 units: exactly 20 are taken",
   assert.deepEqual([after_.onHand, after_.reserved, after_.available], [20, 0, 20]);
 });
 
+test("insight sync volume: 20,000 synced Meta rows of one shop, analytics (also per creative) stays fast", async () => {
+  // what a long insight sync leaves behind: one row per ad and day for 50 ads over 400 days, written the way the sync writes them
+  const ads = 50 * X, days = 400;
+  mongo(`const org="${S.b}", now=Date.now(), rows=[], ads=[], assets=[];
+    for (let c=0;c<5;c++) assets.push({_id:"asset-${run}-"+c,organizationId:org,name:"Creative "+c,kind:"image",createdAt:new Date(),updatedAt:new Date()});
+    db.creativeassets.insertMany(assets);
+    db.campaigns.insertOne({_id:"camp-${run}",organizationId:org,adAccountId:"act-${run}",name:"Load campaign",objective:"OUTCOME_LEADS",status:"active",createdAt:new Date(),updatedAt:new Date()});
+    for (let a=0;a<${ads};a++) ads.push({_id:"ad-${run}-"+a,organizationId:org,adSetId:"set-${run}",campaignId:"camp-${run}",name:"Ad "+a,metaId:"m-${run}-"+a,assetId:"asset-${run}-"+(a%5),createdAt:new Date(),updatedAt:new Date()});
+    db.ads.insertMany(ads);
+    for (let a=0;a<${ads};a++) for (let d=0;d<${days};d++) rows.push({_id:"ins-${run}-"+a+"-"+d,organizationId:org,level:"ad",metaId:"m-${run}-"+a,adId:"m-${run}-"+a,campaignId:"camp-${run}",adAccountId:"act-${run}",day:new Date(now-d*864e5).toISOString().slice(0,10),kind:"paid",spend:NumberDecimal(String(10+a%7)),impressions:1000+d,reach:800,clicks:20+a%9,linkClicks:15,landingViews:10,leads:a%4,purchases:a%3,conversionValue:NumberDecimal("55.50"),verified:true,breakdown:"",source:"meta",syncedAt:new Date(),createdAt:new Date(),updatedAt:new Date()});
+    for (let i=0;i<rows.length;i+=5000) db.insightsnapshots.insertMany(rows.slice(i,i+5000),{ordered:false}); print(rows.length)`);
+  const urls = ["/api/analytics?days=30", "/api/analytics?days=365", `/api/analytics?days=90&campaignId=camp-${run}`, `/api/analytics?days=365&creativeId=asset-${run}-1`, "/api/analytics/filters"];
+  const started = Date.now(), r = await many(150 * X, 15, (i) => B.raw("GET", urls[i % urls.length]));
+  report("insight reads", r.map((x) => x.ms), Date.now() - started);
+  assert.ok(r.every((x) => x.status === 200), JSON.stringify(r.find((x) => x.status !== 200)?.json));
+  const one = r.find((x, i) => i % urls.length === 3).json;
+  assert.equal(one.filter.creativeId, `asset-${run}-1`);
+  assert.ok(one.paid.byCreative.length >= 1 && one.paid.byCreative.every((c) => c.assetId === `asset-${run}-1`), "per creative: only the chosen file");
+  assert.ok(one.paid.now.spend > 0, "the decimal spend is summed");
+  assert.ok(p(r.map((x) => x.ms), 95) < 5000, "p95 under 5 s");
+});
+
+test("agency workload: 8 client workspaces worked on at the same time, each sees only its own data (agency manager role)", async () => {
+  await A.post("/api/agency/enable");
+  const n = 8, email = `alpha.load.${run}@example.com`;
+  const clients = await many(n, 4, (i) => A.post("/api/agency/clients", { name: `Load client ${i} ${run}` }));
+  // one browser session per client, all as the same agency person
+  const sessions = await many(n, 4, async (i) => { const c = client(); await c.post("/api/auth/login", { email, password: "Passw0rd!x" }); await c.post("/api/workspaces/switch", { org: clients[i].clientOrgId }); for (let k = 0; k < 40; k++) { if ((await c.get("/api/auth/me")).org === clients[i].clientOrgId) break; await sleep(500); } return c; });
+  const started = Date.now(), ms = [];
+  await many(n, n, async (i) => {
+    const c = sessions[i];
+    for (let k = 0; k < 6; k++) { const r = await c.raw("POST", "/api/content", { title: `Client ${i} post ${k}`, text: `Client ${i} post ${k}: new arrivals this week` }); ms.push(r.ms); assert.equal(r.status, 200, JSON.stringify(r.json)); }
+    assert.equal((await c.raw("POST", "/api/products", { name: "not mine", price: 1 })).status, 403, "the agency manager can't change the client's catalogue");
+    for (const u of ["/api/products", "/api/overview?period=7d", "/api/content", "/api/analytics/filters"]) { const r = await c.raw("GET", u); ms.push(r.ms); assert.equal(r.status, 200, u); }
+  });
+  report("agency clients", ms, Date.now() - started);
+  for (let i = 0; i < n; i++) {
+    const got = await sessions[i].get("/api/content"), own = (Array.isArray(got) ? got : got.items || got.rows || []).filter((x) => /^Client \d+ post/.test(x.title || ""));
+    assert.equal(own.length, 6, `client ${i} has exactly its own 6 posts`);
+    assert.ok(own.every((x) => x.title.startsWith(`Client ${i} post`)), `client ${i} sees nothing of another client`);
+  }
+  const act = await A.get("/api/agency/activity").catch(() => null);
+  assert.ok(act !== null, "the agency still sees its activity log");
+  assert.ok(p(ms, 95) < 5000, "p95 under 5 s");
+});
+
 test("AI: 24 requests of two shops at the same time: limits hold, credits are exact, nobody waits for ever", async () => {
   const before_ = [(await A.get("/api/billing")).available, (await B.get("/api/billing")).available];
   const chat = async (c, i) => c.raw("POST", "/api/inbox/simulate", { text: `Do you have a red cup, model ${i}? Tell me about its material please` });

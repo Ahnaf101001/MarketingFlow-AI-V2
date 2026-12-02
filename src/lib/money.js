@@ -2,7 +2,7 @@
 // calculation, so 0.1 + 0.2 is 0.30. Percentages round half up.
 const toMinor = (v) => {
   if (v === "" || v == null) return 0;
-  const n = Number(v);
+  const n = typeof v === "object" && v._bsontype === "Decimal128" ? Number(v.toString()) : Number(v); // DECIMAL from the database
   if (!Number.isFinite(n)) throw Object.assign(new Error(`Not an amount: ${String(v).slice(0, 40)}`), { status: 400 });
   return Math.round(Number((n * 100).toPrecision(15)));
 };
