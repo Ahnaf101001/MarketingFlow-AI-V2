@@ -207,7 +207,9 @@ test("the stack stays on: restart policies, health checks, own n8n volumes, no l
   const names = ["mongo", "redis", "minio", "ollama", "web", "worker", ...(env.ORCHESTRATION_ENGINE === "n8n" ? ["n8n", "n8n-worker", "n8n-postgres"] : [])];
   for (const n of names) {
     const c = JSON.parse(docker("inspect", `mf2-${n}`))[0];
-    assert.equal(c.HostConfig.RestartPolicy.Name, "always", n);
+    // RESTART_POLICY in .env (docker-compose.yml): "always" by default; a development stack may use "unless-stopped" so
+    // that it stays stopped after a restart of Docker while the live stack runs. Both restart after a crash.
+    assert.equal(c.HostConfig.RestartPolicy.Name, env.RESTART_POLICY || "always", n);
     assert.equal(c.State.Health?.Status, "healthy", n);
   }
   for (const n of ["web", "worker"]) assert.equal(docker("inspect", `mf2-${n}`, "--format", "{{.HostConfig.Init}}"), "true", n);

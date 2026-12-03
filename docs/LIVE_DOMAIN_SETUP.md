@@ -207,6 +207,42 @@ git pull && bash scripts/deploy-live.sh            # update
   - n8n in production: see `docs/N8N_LICENSING_AND_COMPLIANCE.md`. `ORCHESTRATION_ENGINE=bullmq` runs the same workflows without n8n.
 - **Backups:** stored in `BACKUP_DIR` (`./backups/prod`) on the same server. Copy them to another place, for example with `rclone` to object storage.
 
+### Memory, restarts and AI speed (one computer for everything)
+
+**Incident, 3 Dec 2026.** A customer chat showed "AI error: Socket 'connect' timed out" and was handed to a person. What happened:
+- Docker restarted, and both stacks came back: the development stack had `restart: always` too.
+- The Docker VM (7.6 GB RAM, 2 GB swap) ran out of memory and swap. For several minutes MongoDB could not even answer its own ping.
+- The agent treated the database timeout like any other error and handed the chat to a person.
+
+What changed:
+- **Restart policy.** `docker-compose.yml` uses `restart: ${RESTART_POLICY:-always}`. The development `.env` sets `RESTART_POLICY=unless-stopped`, so a stopped development stack stays stopped after a restart of Docker. `deploy-live.sh` stops a running development stack before it starts the live one (`KEEP_DEV=1` keeps it running).
+- **MongoDB pool** (`src/db.js`): 4–30 connections (`MONGO_POOL_MIN`, `MONGO_POOL_MAX`), heartbeat every 5 s, retried reads and writes, connect timeout 10 s.
+- **No handoff on passing errors** (`src/services/agent.js`, `isTransient`):
+  - A database timeout, a busy model or a network error is not a reason for a person.
+  - The chat is answered from approved facts if one fits. Otherwise it is tried again after 8 s, 30 s and 90 s.
+  - After the last try the customer gets a short "we will answer soon" message in their language, and staff are told. The AI is not paused.
+  - A closed benchmark gate (`AI_NOT_LIVE`) is not a passing error.
+- **Models stay loaded.** In production `OLLAMA_KEEP_ALIVE=-1`. The worker loads the chat model and the embedding model again within 2 minutes after Ollama restarts (`src/ai/warm.js`, every 120 s; `AI_WARMUP=off` turns it off). `AI_FULL_GPU_MODELS` (default `qwen3:4b`) puts the whole model on the GPU: about 2.5 times faster than Ollama's own split on a 4 GB card. The deploy script waits for the model and reports where it runs.
+- **Fast answers without the model.** These come from the database or approved facts in 0.05–0.25 s:
+  - greetings;
+  - product, price, size, stock and category questions;
+  - delivery, payment, return and product questions that one approved fact answers in the customer's language.
+- **Windows / Docker Desktop.** The other projects' containers on the same Docker share this memory. If the computer has less than 1 GB free, Docker Desktop itself can stop answering. Close what you don't need, or give WSL a fixed size in `%USERPROFILE%\.wslconfig`.
+
+**Laptop GPU heat.** Under sustained load the RTX 3050 Ti reaches 87–88 °C and slows to about 15 tokens per second, against 31–49 when cool. Start a benchmark only on a cool GPU with nothing else running (`docs/BENCHMARK.md`).
+
+### Sample data for a presentation
+
+`scripts/seed-presentation.js` adds sample data around a workspace's real data. It never changes the workspace's products, Facebook Page or conversations.
+- It adds leads, orders of the real products (no stock is taken), a demo ad account with campaigns and 30 days of numbers, content items, approved Nagad facts, an EID10 offer (the AI may not offer it), AI usage for the other workspaces and AI cost allocations.
+- It records every id it adds, and `--clear` removes exactly those.
+
+```bash
+docker cp scripts/seed-presentation.js mfp-worker:/app/scripts/
+docker exec mfp-worker node scripts/seed-presentation.js [--org <id>]      # add
+docker exec mfp-worker node scripts/seed-presentation.js --clear [--org <id>]  # remove again
+```
+
 ## 4. URLs to register with Meta, WhatsApp and payment gateways
 
 ### Meta app (developers.facebook.com → your app)

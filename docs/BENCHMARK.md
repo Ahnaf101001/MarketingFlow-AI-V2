@@ -47,9 +47,33 @@ On the live server the gate is now open for 9 tasks: `support.reply`, `support.s
 
 Live chat after the run (website chat over the public address): prices and stock come from the database, and delivery, pickup and payment questions get model answers grounded on approved facts. A Banglish two-part question got a weak answer: it repeated the bKash part and answered only the exchange part. A reply that only repeats the question is now refused (`V.parrots`): the shop's approved fact or a person answers instead. WF-COM-016 ran through n8n with the same quality.
 
+## Live server again (3 Dec 2026, afternoon): Support failed on GPU heat
+
+Two later full runs on the same live server, the same model and the same 132 cases. Between them only the chat speed-ups changed (model fully on the GPU, stays loaded):
+
+| Run | Support p95 | Support tokens/s | Lead | Analysis | Content |
+|---|---|---|---|---|---|
+| `6b1183fe1c9d22a96b5afa45` | 9.4 s | 13–15 at the end | passed | passed | failed |
+| `6b1199240ab8b73021f46eb7` (GPU 70 °C at the start, nothing else running) | 9.6 s | 17.1 | passed (85.3%) | **failed**: 4 ungrounded numbers, p95 8.7 s | failed: 9 ungrounded amounts, no ratings |
+
+- Support's quality was fine in both: 0 invented facts, first token p95 0.2 s, grounded 91.7%, valid JSON 100%.
+- Support failed only on time. With 36 cases the p95 is the second-slowest answer; both slow answers were Bangla, 190–245 characters at 16–18 tokens per second.
+- The cause is heat. The laptop GPU reaches 88–89 °C after a few minutes of continuous load and clocks down to 320–390 MHz. Support runs last, so it runs on the hottest GPU. Cool, the same model writes 31–49 tokens per second, and Support passed at 7.2 s (run `6b108ea4…`).
+- The gate was not tuned to pass, and the runs were not repeated until one passed.
+
+**State on the live server now:** only `lead.qualify` and `classify.intent` use the model.
+
+What customers get:
+- Fast answers that don't need the model (0.05–0.25 s): greetings, products, prices, sizes, stock, categories, and questions that one approved fact answers.
+- Everything else goes to a person, with the reason "No approved answer, and the AI may not write one yet".
+
+To open Support:
+- run the AI on a cooled or desktop GPU, or on its own host, then run the benchmark again (Super Admin → AI → Benchmark);
+- or benchmark a smaller model (`qwen3:1.7b` is installed; its Bangla is weaker).
+
 ## What this means
 
-- With `AI_BENCHMARK_GATE=on` a family uses the model only after it passed on that server. On the live server that is Support, Lead and Analysis; content uses templates and people. The development stack keeps its own results (Support only).
+- With `AI_BENCHMARK_GATE=on` a family uses the model only after it passed on that server. On the live server that is Lead since the run of 3 Dec afternoon (see above); the other families use rules, templates and people. The development stack keeps its own results (Support only).
 - The gate is **on** everywhere, also in the local `.env`. Tests that need a model for content open the gate for that one family while they run (`tests/cleanup.js`).
 - The gates are the SRS proposals. The Product Owner has not confirmed them.
 - Support is measured per model call. A whole chat answer can need several calls and a tool: 5–18 s were seen on this machine. The 8 s limit is therefore not proven for full conversations.

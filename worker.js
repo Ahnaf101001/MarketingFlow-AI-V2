@@ -10,6 +10,7 @@ const health = require("./src/health");
 connectDB()
   .then(async () => {
     require("./src/ai/registry").watch();
+    require("./src/ai/warm").start(); // the chat and embedding models stay loaded: no customer waits for a model to load
     await startJobs();
     http.createServer(async (req, res) => {
       if (req.url === "/metrics") return require("./src/metrics").route("worker")(req, res).catch((e) => { res.statusCode = 500; res.end(e.message); });

@@ -16,6 +16,9 @@ name: marketingflow-ai-prod
 
 x-prod-env: &prod-env
   NODE_ENV: production
+  # qwen3:4b fits a 4 GB NVIDIA card completely: 2.5x faster answers than Ollama's own split (src/config.js). Without a
+  # GPU the setting does nothing. Leave a model out if the card is smaller or the model bigger.
+  AI_FULL_GPU_MODELS: ${AI_FULL_GPU_MODELS:-qwen3:4b}
 
 services:
   mongo:
@@ -26,6 +29,10 @@ services:
     container_name: mfp-minio
   ollama:
     container_name: mfp-ollama
+    environment:
+      # the chat and embedding models stay in memory: no customer waits 10-40 s for a model to load. After a restart of
+      # Ollama the worker loads them again within 2 minutes (src/ai/warm.js).
+      OLLAMA_KEEP_ALIVE: "-1"
   ollama-models:
     container_name: mfp-ollama-models
 

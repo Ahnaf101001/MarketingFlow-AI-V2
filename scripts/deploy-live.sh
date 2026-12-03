@@ -120,6 +120,21 @@ if [ "${DC[*]}" = "${DC[*]/no-gpu/}" ]; then
   fi
   gpu_ok && ok "Ollama uses the NVIDIA GPU" || bad "Ollama runs on the CPU although an NVIDIA GPU is there (docker logs mfp-ollama)"
 fi
+# The development stack (mf2-*) on the same computer: both stacks together need more than Docker's 8 GB, Docker swaps,
+# and MongoDB stops answering for minutes (chats then failed with "Socket 'connect' timed out"). It is stopped, and kept
+# stopped when Docker starts again (restart policy unless-stopped). KEEP_DEV=1 leaves it alone.
+if [ "${KEEP_DEV:-0}" != 1 ]; then
+  dev=$(docker ps -a --format '{{.Names}}' | grep '^mf2-' | grep -v -e ollama-models -e n8n-init || true)
+  if [ -n "$dev" ]; then
+    if docker ps --format '{{.Names}}' | grep -q '^mf2-'; then echo "  … the development stack (mf2-*) is running: stopping it (it needs the same memory)"; docker stop $dev >/dev/null 2>&1; fi
+    docker update --restart unless-stopped $dev >/dev/null 2>&1
+    ok "development stack stopped, and stays stopped after a restart of Docker"
+  fi
+fi
+# The worker loads the chat and embedding models at start and keeps them loaded (src/ai/warm.js, OLLAMA_KEEP_ALIVE=-1)
+for _ in $(seq 1 36); do "${DC[@]}" exec -T ollama ollama ps 2>/dev/null | grep -q '^qwen3' && break; sleep 5; done
+where=$("${DC[@]}" exec -T ollama ollama ps 2>/dev/null | awk '/^qwen3/{for(i=1;i<=NF;i++) if($i ~ /GPU|CPU/){print $(i-1), $i; exit}}')
+"${DC[@]}" exec -T ollama ollama ps 2>/dev/null | grep -q '^qwen3' && ok "AI chat model loaded and kept in memory (${where:-?})" || bad "the chat model is not loaded after 3 minutes (docker logs mfp-worker | grep warm-up)"
 
 # ---------- 4. checks ----------
 info "4. Verifying"
@@ -131,6 +146,8 @@ H=(-s -o /dev/null --max-time 20 --resolve "$DOMAIN:$HTTPS_PORT:127.0.0.1" --res
 url() { echo "https://$1:$HTTPS_PORT$2" | sed "s/:443\//\//"; }
 code() { curl "${H[@]}" -w '%{http_code}' "$@" || true; }
 expect() { local want=$1 name=$2; shift 2; local got; got=$(code "$@"); [[ " $want " == *" $got "* ]] && ok "$name → $got" || bad "$name → $got (expected $want)"; }
+# right after the web container was replaced, Caddy may answer 503 for some seconds (old connections): wait up to 60 s
+for _ in $(seq 1 30); do [ "$(code "$(url "$DOMAIN" /api/health)")" = 200 ] && break; sleep 2; done
 expect "200" "https://$DOMAIN/api/health" "$(url "$DOMAIN" /api/health)"
 expect "200" "https://$DOMAIN/api/ready" "$(url "$DOMAIN" /api/ready)"
 expect "200" "https://$DOMAIN/ (workspace)" "$(url "$DOMAIN" /)"

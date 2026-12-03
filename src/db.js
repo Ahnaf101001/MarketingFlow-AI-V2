@@ -4,10 +4,24 @@ const mongoose = require("mongoose");
 const { DATABASE_URL, DNS_SERVERS, DEFAULT_TENANT } = require("./config");
 const { runSystem } = require("./lib/tenant");
 
+// A few connections stay open all the time (minPoolSize), so a chat answer reuses one instead of opening a new socket
+// when the computer is busy; that new socket was what timed out after 30 s ("Socket 'connect' timed out"). Waits are
+// short: a chat that can't reach the database fails within seconds and is tried again (agent.js), instead of hanging.
+const MONGO_OPTIONS = {
+  maxPoolSize: Number(process.env.MONGO_POOL_MAX) || 30,
+  minPoolSize: Number(process.env.MONGO_POOL_MIN) || 4,
+  serverSelectionTimeoutMS: 15000,
+  connectTimeoutMS: 10000,
+  socketTimeoutMS: 60000,
+  heartbeatFrequencyMS: 5000,
+  retryReads: true,
+  retryWrites: true,
+};
+
 async function connectDB() {
   if (!DATABASE_URL) throw new Error("DATABASE_URL is missing in .env");
   if (DNS_SERVERS !== "system") dns.setServers(DNS_SERVERS.split(",").map((s) => s.trim()));
-  await mongoose.connect(DATABASE_URL);
+  await mongoose.connect(DATABASE_URL, MONGO_OPTIONS);
   console.log("✅ MongoDB connected");
   await runSystem(upgradeOldData).catch((e) => console.error("Data upgrade failed:", e.message));
 }
@@ -66,4 +80,4 @@ async function upgradeOldData() {
   await col("settings").updateOne({ _id: "legacyUpgrade" }, { $set: { value: new Date() } }, { upsert: true });
 }
 
-module.exports = { connectDB };
+module.exports = { connectDB, MONGO_OPTIONS };

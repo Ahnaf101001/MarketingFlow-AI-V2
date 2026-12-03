@@ -25,7 +25,9 @@ const DEFAULT_ZONES = [
 ];
 
 // "House #5, Road-2" -> " house 5 road 2 " (lowercase words with spaces around, for matching)
-const normalizeText = (s) => ` ${String(s || "").toLowerCase().replace(/[’'`]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim()} `;
+// NFC: Bangla য় ড় ঢ় can be one character (U+09DF…) or the letter + nukta (U+09AF U+09BC); NFC writes both the same way,
+// so "জাফরান আবায়া" typed on a phone finds the product saved from a website
+const normalizeText = (s) => ` ${String(s || "").normalize("NFC").toLowerCase().replace(/[’'`]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim()} `;
 const containsWord = (text, word) => text.includes(normalizeText(word));
 
 // Short form of an address, used to spot many orders going to the same place

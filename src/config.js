@@ -66,6 +66,10 @@ module.exports = {
     CHAT_WAIT_MS: (Number(env.AI_CHAT_WAIT_SECONDS) || 40) * 1000,
     WAIT_MS: (Number(env.AI_WAIT_SECONDS) || 150) * 1000,
     VOICE_LANGUAGE: env.AI_VOICE_LANGUAGE ?? "bn",
+    // Ollama models that run with all their layers on the GPU (num_gpu 99). Ollama's own estimate is careful and put
+    // 17% of qwen3:4b on the CPU of a 4 GB card although 1.7 GB were free: all on the GPU answered 2.5x faster
+    // (31-34 instead of 12-14 words per second). Only for models that fit; a model too big for the card fails to load.
+    FULL_GPU_MODELS: new Set(String(env.AI_FULL_GPU_MODELS || "").split(",").map((s) => s.trim()).filter(Boolean)),
   },
 
   S3: { ENDPOINT: env.S3_ENDPOINT || "", ACCESS_KEY: env.S3_ACCESS_KEY || "", SECRET_KEY: env.S3_SECRET_KEY || "", BUCKET: env.S3_BUCKET || "marketingflow-v2" },

@@ -22,6 +22,8 @@ async function probe(url) {
 const dataUrlToBase64 = (u) => String(u).replace(/^data:[^,]+,/, "");
 
 /* ---------- Ollama ---------- */
+// The same layers on the GPU for every request of a model (another value would load the model again)
+const gpuLayers = (model) => (AI.FULL_GPU_MODELS?.has(model) ? { num_gpu: 99 } : {});
 function ollama(baseUrl) {
   return {
     kind: "ollama",
@@ -31,7 +33,7 @@ function ollama(baseUrl) {
       const { json: r, ms } = await http(`${baseUrl}/api/chat`, {
         model, messages: msgs, stream: false, think: false,
         ...(schema ? { format: schema } : json ? { format: "json" } : {}), ...(tools?.length ? { tools } : {}),
-        options: { temperature, num_predict: maxTokens, num_ctx: contextLength },
+        options: { temperature, num_predict: maxTokens, num_ctx: contextLength, ...gpuLayers(model) },
       }, { timeoutMs });
       return {
         text: String(r.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim(),
@@ -46,6 +48,13 @@ function ollama(baseUrl) {
     },
     async transcribe() { throw fail(501, "Ollama can't turn speech into text"); },
     async health() { const r = await probe(`${baseUrl}/api/tags`); return { ok: !!r, models: (r?.models || []).map((m) => m.name.replace(/:latest$/, "")) }; },
+    // Models that are in memory right now (empty after a restart of Ollama)
+    async loaded() { const r = await probe(`${baseUrl}/api/ps`); return r ? (r.models || []).map((m) => m.name.replace(/:latest$/, "")) : null; },
+    // Loads a model with exactly the settings the chat uses (another num_ctx would load it a second time)
+    async warm({ model, embed, contextLength = 6144, timeoutMs = 180000 }) {
+      if (embed) return http(`${baseUrl}/api/embed`, { model, input: ["warm up"], options: { num_gpu: 0 } }, { timeoutMs });
+      return http(`${baseUrl}/api/chat`, { model, messages: [{ role: "user", content: "hi" }], stream: false, think: false, options: { num_predict: 1, num_ctx: contextLength, ...gpuLayers(model) } }, { timeoutMs });
+    },
   };
 }
 

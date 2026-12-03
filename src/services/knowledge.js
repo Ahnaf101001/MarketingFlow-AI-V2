@@ -14,7 +14,8 @@ const V = require("../ai/validate");
 const { notify } = require("../lib/notify");
 const { runSystem, runTenant } = require("../lib/tenant");
 
-const hash = (s) => crypto.createHash("sha256").update(normalizeText(s)).digest("hex").slice(0, 32);
+// the hash of a fact stays as it was saved (no NFC step), so a fact found again on the next sync is not added twice
+const hash = (s) => crypto.createHash("sha256").update(` ${String(s || "").toLowerCase().replace(/[’'`]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim()} `).digest("hex").slice(0, 32);
 const TOPICS = ["delivery", "returns", "refund", "payment", "pricing", "hours", "location", "contact", "products", "faq", "warranty", "about", "general"];
 const TOPIC_WORDS = [["delivery", /deliver|shipping|courier|ডেলিভারি|কুরিয়ার/i], ["returns", /return|exchange|ফেরত|বদল/i], ["refund", /refund|রিফান্ড|টাকা ফেরত/i], ["payment", /payment|bkash|nagad|cash|পেমেন্ট|বিকাশ|নগদ/i], ["hours", /open|close|hours|am\b|pm\b|খোলা|বন্ধ|সময়/i], ["location", /address|branch|showroom|location|ঠিকানা|শাখা|শোরুম/i], ["contact", /phone|email|whatsapp|call|ফোন|যোগাযোগ/i], ["warranty", /warranty|guarantee|ওয়ারেন্টি/i], ["faq", /\?|^q:|প্রশ্ন/im], ["pricing", /price|৳|taka|টাকা|দাম/i]];
 const topicOf = (t) => (TOPIC_WORDS.find(([, re]) => re.test(t)) || ["general"])[0];
@@ -122,17 +123,23 @@ async function sync(org, sourceId) {
   }
 }
 
-// Two facts of the same topic with different amounts or days (e.g. two delivery charges)
-const factNumbers = (t) => [...new Set([...V.amountsIn(t), ...[...String(t).matchAll(/(\d+)\s*(?:days?|hours?|দিন|ঘণ্টা)/gi)].map((m) => Number(m[1]))])].sort().join(",");
+// Two facts of the same topic with different amounts or days (e.g. two delivery charges). Money and days are compared
+// apart, and only when both facts give that kind of number: "1-2 days" and "80 taka, 1-2 days" agree, they don't conflict.
+// One set inside the other is no conflict either (a fact that lists more zones repeats the other one's numbers).
+const factNumbers = (t) => ({
+  money: new Set(V.amountsIn(t)),
+  days: new Set([...String(t).matchAll(/(\d+)\s*(?:days?|hours?|দিন|ঘণ্টা)/gi)].map((m) => Number(m[1]))),
+});
+const inside = (a, b) => [...a].every((n) => b.has(n));
+const disagree = (a, b) => ["money", "days"].some((k) => a[k].size && b[k].size && !inside(a[k], b[k]) && !inside(b[k], a[k]));
 const keyWords = (t) => normalizeText(t).split(" ").filter((w) => w.length > 3);
 async function findConflicts(org, item) {
   const mine = factNumbers(item.text);
-  if (!mine) return;
+  if (!mine.money.size && !mine.days.size) return;
   const others = await KnowledgeItem.find({ organizationId: org, topic: item.topic, status: { $in: ["approved", "pending"] }, _id: { $ne: item._id } }).limit(200).lean();
   const words = new Set(keyWords(item.text));
   for (const o of others) {
-    const theirs = factNumbers(o.text);
-    if (!theirs || theirs === mine) continue;
+    if (!disagree(mine, factNumbers(o.text))) continue;
     const shared = keyWords(o.text).filter((w) => words.has(w)).length / Math.max(3, Math.min(words.size, keyWords(o.text).length));
     if (shared < 0.5) continue;
     await KnowledgeItem.updateOne({ _id: item._id, organizationId: org }, { $addToSet: { conflictWith: o._id } });
@@ -199,7 +206,9 @@ async function search(org, query, { limit = 6, minScore = 0.3 } = {}) {
   // vector index (lib/vectorIndex.js): only the chunks in the question's buckets or with one of its words are read
   const e = (await KnowledgeChunk.exists({ organizationId: org, "vector.0": { $exists: true } })) ? await gateway.embed(org, [query]).catch(() => null) : null;
   const v = e?.vectors[0];
-  const or = [{ terms: { $in: q } }, ...(v ? [{ lsh: { $in: vix.probesOf(v) } }, { lsh: { $size: 0 }, "vector.0": { $exists: true } }] : [])];
+  // words indexed before the NFC step may hold the one-character য় ড় ঢ়: both spellings are looked for
+  const legacy = (w) => w.replace(/\u09AF\u09BC/g, "\u09DF").replace(/\u09A1\u09BC/g, "\u09DC").replace(/\u09A2\u09BC/g, "\u09DD");
+  const or = [{ terms: { $in: [...new Set([...q, ...q.map(legacy)])] } }, ...(v ? [{ lsh: { $in: vix.probesOf(v) } }, { lsh: { $size: 0 }, "vector.0": { $exists: true } }] : [])];
   const chunks = await KnowledgeChunk.find({ organizationId: org, itemId: { $in: [...ok.keys()] }, $or: or }).select("itemId text vector model terms").limit(2000).lean();
   const cosine = vix.cosine;
   const topic = topicOf(query);
@@ -207,7 +216,8 @@ async function search(org, query, { limit = 6, minScore = 0.3 } = {}) {
   for (const c of chunks) {
     const item = ok.get(c.itemId);
     if (!item) continue;
-    const words = q.filter((w) => c.terms.includes(w)).length / q.length;
+    const have = new Set(c.terms.map((t) => t.normalize("NFC")));
+    const words = q.filter((w) => have.has(w)).length / q.length;
     const meaning = v && c.vector.length === v.length && c.model === e.model ? cosine(v, c.vector) : 0;
     const s = meaning ? meaning * 0.8 + words * 0.2 + (item.topic === topic ? 0.05 : 0) : words * 0.7 + (item.topic === topic && topic !== "general" ? 0.3 : 0);
     if (s >= minScore && s > (best.get(c.itemId)?.score || 0)) best.set(c.itemId, { id: c.itemId, topic: item.topic, title: item.title, text: item.text, score: Math.round(s * 100) / 100, conflict: item.conflictWith?.length > 0 });
@@ -227,4 +237,4 @@ async function syncDue() {
   for (const i of old) await runTenant(i.organizationId, async () => { await KnowledgeItem.updateOne({ _id: i._id, organizationId: i.organizationId }, { status: "outdated" }); await notify(i.organizationId, "A fact is outdated", i.text.slice(0, 120), "knowledge"); });
 }
 
-module.exports = { TOPICS, sync, extract, findConflicts, approve, reject, save, resolveConflict, search, syncDue, fileText, topicOf, orgName: (org) => Organization.findById(org).select("name").lean() };
+module.exports = { TOPICS, sync, extract, findConflicts, numbersDisagree: (a, b) => disagree(factNumbers(a), factNumbers(b)), approve, reject, save, resolveConflict, search, syncDue, fileText, topicOf, orgName: (org) => Organization.findById(org).select("name").lean() };

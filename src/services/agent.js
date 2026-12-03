@@ -10,7 +10,7 @@
 // a photo the customer sends is described by a vision model (services/vision.js) before the AI answers,
 // a voice message is turned into text (lib/voice.js), and the AI can send product photos (services/photos.js).
 // The AI never decides prices, delivery fees or totals: those come from the database (services/orders.js).
-const { Product, Organization, Order, Promotion } = require("../models");
+const { Product, Organization, Order, Promotion, Conversation } = require("../models");
 const vision = require("./vision");
 const voice = require("../lib/voice");
 const photos = require("./photos");
@@ -151,10 +151,13 @@ async function knowledgeFor(org, settings, recentText, draft, focusIds = [], tig
   // Send the 40 products that best match the chat (and everything already in the draft)
   const words = normalizeText(recentText).split(" ").filter((w) => w.length > 1);
   const inDraft = new Set([...(draft?.items || []).map((i) => i.productId), ...(focusIds || []).map(String)]); // always sent
+  const limit = tight ? 15 : 40;
+  // When every product fits, they keep one fixed order: the start of the request is then the same for every chat of
+  // this shop, and the model server reuses what it already read (the first word comes seconds sooner)
   const scored = all
     .map((p) => ({ p, score: (inDraft.has(p._id) ? 100 : 0) + words.filter((w) => normalizeText(`${p.name} ${p.nameBn} ${p.category}`).includes(w)).length }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, tight ? 15 : 40);
+    .sort((a, b) => (all.length <= limit ? String(a.p._id).localeCompare(String(b.p._id)) : b.score - a.score))
+    .slice(0, limit);
   const ranked = scored.map((x) => x.p);
   // Full details for the products the chat is about: in the order / shown in a photo or ad, or named by the
   // customer ("নূর আবায়া নিব"). A shared word ("বোরকা") is not enough. A shop with only a few products: all.
@@ -166,8 +169,9 @@ async function knowledgeFor(org, settings, recentText, draft, focusIds = [], tig
     `BUSINESS: ${settings.name || "our shop"}`,
     `DELIVERY FEES: ${zones.map((z) => `${z.name} ${taka(z.fee)}`).join(", ")}. Delivery time: ${settings.ai.deliveryTime || "ask the team"}. Payment: cash on delivery.`,
     policyLine(settings),
-    settings.ai.knowledge ? `BUSINESS INFO / POLICIES / FAQ:\n${relevantKnowledge(settings.ai.knowledge, recentText, tight ? 1000 : 2500)}` : "",
     `PRODUCTS (productId | name | options as variantId=name price stock | details written by the shop). Products with "options (summary)" are shown short: once the customer picks one, its full option list comes with the next message; to order it now, ask which option they want:\n${productLines(ranked, full, tight, await time.tzOf(org)) || "(no products yet)"}`,
+    // after the products: the sections chosen for this question differ from chat to chat
+    settings.ai.knowledge ? `BUSINESS INFO / POLICIES / FAQ:\n${relevantKnowledge(settings.ai.knowledge, recentText, tight ? 1000 : 2500)}` : "",
   ].filter(Boolean).join("\n\n");
   return { text, products: all };
 }
@@ -192,6 +196,16 @@ function ordersText(orders, tz) {
   }).join("\n");
 }
 
+// The last line before the answer: the language the reply is checked for. The products are written in Bangla, and
+// without this line a small model often answered an English or Banglish question in Bangla (refused, asked again: +10 s).
+// The same rule as the check in the gateway (V.languageOk with V.detectLanguage of the message).
+function replyLanguage(latestText) {
+  if (/^\[/.test(String(latestText || "").trim())) return "";
+  const lang = V.detectLanguage(latestText);
+  const name = { bn: "Bangla, in Bangla script (বাংলা)", banglish: "Banglish: Bangla words written in English letters, like the customer (no Bangla script)", en: "English (no Bangla script)" }[lang];
+  return name ? `WRITE "reply" IN: ${name}` : "";
+}
+
 // About how many tokens a text is (Bangla takes more tokens per letter than English)
 const tokensOf = (s) => Math.ceil(String(s).replace(/[^\x00-\x7F]/g, "").length / 4 + String(s).replace(/[\x00-\x7F]/g, "").length / 1.6);
 const PROMPT_TOKENS = Number(process.env.AI_PROMPT_TOKENS) || 4200; // the model's context, minus the answer
@@ -207,8 +221,9 @@ async function askAgent(org, settings, conv, latestText, history = { orders: [],
   const d = conv.draft || {};
   const currentDraft = d.status === "placed" ? { items: [] } : { items: (d.items || []).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })), name: d.name || "", phone: d.phone || "", address: d.address || "", district: d.district || "" };
 
-  const system = `You are the sales assistant of a Bangladeshi online shop, chatting on ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}.
-Reply in the customer's language and script (Bangla, Banglish or English). Short and warm, max 3-4 lines. Tone: ${settings.ai.tone}.${introSent ? "\nA greeting that says you are the shop's AI assistant was just sent. Do not greet or introduce yourself again: answer the message directly." : ""}
+  // The system text is the same for every chat of a shop (what changes per chat comes last in "user"): see knowledgeFor
+  const system = `You are the sales assistant of a Bangladeshi online shop, chatting with a customer (the channel is given below).
+Reply in the customer's language and script (Bangla, Banglish or English). Short and warm, max 3-4 lines. Tone: ${settings.ai.tone}.
 RULES
 - Answer the customer's latest message directly, with the facts below. Don't start with a greeting.
 - Use ONLY the business info and PRODUCTS below. Never invent prices, stock, discounts, delivery times or policies. If you don't know, say you'll check with the team and set needsHuman=true.
@@ -234,6 +249,11 @@ Return JSON only: ${ANSWER_SHAPE}`;
   // Approved knowledge that fits the question (9.2). Facts that contradict each other are left out; then a person answers.
   const found = await knowledge.search(org, latestText, { limit: tight ? 3 : 6 });
   const promo = conv.draft?.items?.length ? await findPromotion(org, { subtotal: draftTotal(conv.draft).subtotal, phone: conv.draft.phone, aiOnly: true }).catch(() => null) : null;
+  // A shop writes the same fact in Bangla, Banglish and English: the customer's own language first, the others only for
+  // a topic that has no fact in that language (the request stays short: Bangla text costs many tokens)
+  const lang = writtenIn(latestText);
+  const ownLang = found.facts.filter((f) => writtenIn(f.text) === lang);
+  found.facts = [...ownLang, ...found.facts.filter((f) => !ownLang.includes(f) && !ownLang.some((o) => o.topic === f.topic))].slice(0, tight ? 3 : 4);
   const approved = found.facts.length ? `APPROVED FACTS (cite the numbers you use in "sources"):\n${found.facts.map((f, i) => `[${i + 1}] ${f.text.slice(0, tight ? 250 : 500)}`).join("\n")}` : "";
   const promoText = promo ? `PROMOTION the customer may use: ${promo.promotion.name}, code ${promo.promotion.code}, saves ${taka(promo.amount)}` : "";
   const wants = recommend.asksForSuggestion(latestText) || (conv.draft?.items || []).length > 0;
@@ -241,10 +261,11 @@ Return JSON only: ${ANSWER_SHAPE}`;
   const line = (x) => `${x.name} ${taka(x.price)} (productId ${x._id})`;
   const suggestions = picks && (picks.matches.length || picks.crossSell.length || picks.upsell.length) ? `SUGGESTIONS (chosen by rules, in stock): ${[...new Set([...picks.crossSell, ...picks.matches, ...picks.upsell].map(line))].slice(0, 6).join("; ")}` : "";
   const facts = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org))].join("\n"); // what an answer may be based on
-  const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`].filter(Boolean).join("\n\n");
+  const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHANNEL: ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}${introSent ? ". A greeting that says you are the shop's AI assistant was just sent: do not greet or introduce yourself again, answer the message directly" : ""}`, `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`, replyLanguage(latestText)].filter(Boolean).join("\n\n");
   // Too big for the AI plan's limit: the same question, shorter (fewer products, shorter chat)
   if (!tight && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, true);
-  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 800, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => d.reply, cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
+  // 500 tokens: a 3-4 line reply plus the draft JSON. More only lets a confused answer ramble for 30 s before it is refused.
+  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 500, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => d.reply, cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
     if (!tight && /too large|reduce your message|context length|maximum context/i.test(e.message)) return null;
     throw e;
   });
@@ -438,12 +459,14 @@ async function confirmOrder(org, conv, settings) {
 async function handleCustomerMessage(org, conv, text, options = {}) {
   return runTenant(org, () => handleInShop(org, conv, text, options));
 }
-async function handleInShop(org, conv, text, { images = [], captions = [], audios = [], shared = [] } = {}) {
+async function handleInShop(org, conv, text, { images = [], captions = [], audios = [], shared = [], attempt = 0 } = {}) {
   const settings = await aiSettings(org);
-  conv.language = V.detectLanguage(text) === "en" && /[\u0980-\u09FF]/.test(conv.lastMessage || "") ? conv.language || "bn" : V.detectLanguage(text);
-  await leads.fromConversation(org, conv).catch((e) => console.warn("lead:", e.message));
-  conv.lastCustomerAt = new Date();
-  conv.unread = (conv.unread || 0) + 1;
+  if (!attempt) { // a retry (see retryLater) answers the same message again: it was counted the first time
+    conv.language = V.detectLanguage(text) === "en" && /[\u0980-\u09FF]/.test(conv.lastMessage || "") ? conv.language || "bn" : V.detectLanguage(text);
+    await leads.fromConversation(org, conv).catch((e) => console.warn("lead:", e.message));
+    conv.lastCustomerAt = new Date();
+    conv.unread = (conv.unread || 0) + 1;
+  }
   if (conv.status === "closed") conv.status = "open";
   if (require("./crm").OPT_OUT.test(String(text || "").trim())) {
     const address = conv.channel === "WhatsApp" ? conv.psid.replace(/^wa_/, "+") : conv.draft?.phone || conv.psid;
@@ -495,7 +518,18 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (HUMAN_WORDS.test(text)) return handToHuman(org, conv, `Customer said: "${text.slice(0, 80)}"`, settings.ai.handoffMessage);
   // The customer came from an ad (in the last day): find the product it shows, so "Price?" gets a real answer
   const ad = conv.adContext;
-  if (ad && !ad.used && Date.now() - new Date(ad.at).getTime() < 24 * 3600e3) {
+  const adFresh = ad && !ad.used && Date.now() - new Date(ad.at).getTime() < 24 * 3600e3;
+  // Only a greeting ("hi", "Assalamu Alaikum", "হাই"): answered at once, without a model (a shop's own quick answer wins)
+  if (!adFresh && d.status !== "awaiting_confirm" && isGreeting(ownWords) && !(await support.cannedAnswer(org, ownWords))) {
+    gateway.ruleAnswer(org, "support.reply");
+    const intro = !conv.messages.some((m) => m.from === "ai" || m.from === "agent") && settings.ai.introOn !== false;
+    const example = intro ? await Product.findOne({ organizationId: org, archived: { $ne: true } }).select("name").sort({ updatedAt: -1 }).lean() : null;
+    const m = await messenger.reply(org, conv, "ai", intro ? fillIntro(introText(settings.ai), settings.name, example?.name) : greetingReply(ownWords));
+    m.meta = { via: "greeting", intent: "greeting", confidence: 100 };
+    conv.slaDueAt = null;
+    return;
+  }
+  if (adFresh) {
     const fromAd = await productFromAd(org, conv, ad).catch((e) => { console.warn("ad:", e.message); return { products: [] }; });
     conv.adContext = { ...ad, used: true }; conv.markModified?.("adContext");
     if (fromAd.products.length) conv.lastProductIds = fromAd.products.map((p) => p._id);
@@ -507,6 +541,15 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     if (canned) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", canned.answer); m.meta = { via: "quick answer", id: canned._id }; return; }
     const direct = (await directAnswer(org, settings, ownWords, d)) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
     if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; return; }
+    // A usual question (delivery, payment, exchange, size) that an approved fact answers fully: the shop's own words
+    const faq = !adFresh && !(d.items || []).length ? await faqAnswer(org, ownWords) : null;
+    if (faq) {
+      gateway.ruleAnswer(org, "support.reply");
+      const m = await messenger.reply(org, conv, "ai", faq.text);
+      m.meta = { via: "knowledge", intent: "question", confidence: Math.round(faq.score * 100), sources: faq.ids };
+      conv.slaDueAt = null;
+      return;
+    }
   }
   const cacheKey = canCache(d, ownWords, conv) ? replyKey(org, conv, ownWords) : null;
   if (cacheKey) {
@@ -531,7 +574,8 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   }
   if (!aiReady()) {
     if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords))) return;
-    return handToHuman(org, conv, "No AI model is running", settings.ai.handoffMessage);
+    // the model server may only be restarting: try again in a moment, the chat stays with the AI
+    return notAnsweredYet(org, conv, text, attempt, "No AI model is running", settings);
   }
 
   // New chat: once, the AI says it is the shop's AI assistant (and how to reach a person), then answers
@@ -546,7 +590,11 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   const history = await customerHistory(org, conv);
   try { result = await askAgent(org, settings, conv, text, history, firstAnswer && settings.ai.introOn !== false); }
   catch (e) {
-    if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords))) return;
+    if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords).catch(() => false))) return;
+    // A slow database or model (timeout, busy, unreachable) is no reason to give the chat to a person: try again
+    if (isTransient(e)) return notAnsweredYet(org, conv, text, attempt, e.message, settings);
+    // the model may not write chat answers on this server yet (AI-BENCH-04) and no approved fact fits: no fault, a person answers
+    if (e.code === "AI_NOT_LIVE") return handToHuman(org, conv, "No approved answer, and the AI may not write one yet (benchmark not passed)", settings.ai.handoffMessage);
     return handToHuman(org, conv, `AI error: ${e.message}`, settings.ai.handoffMessage);
   }
   const { answer, products } = result;
@@ -597,6 +645,125 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   await sendProductPhotos(org, conv, products, answer, ownWords, draft);
 }
 
+/* ---------- answers without a model: greetings and usual questions ---------- */
+// A message made only of greeting words (any order, with "apu" / "bhai" / emoji): "hi", "Assalamu Alaikum", "হাই আপু"
+const GREETING_WORDS = new Set(("hi hii hiii hy hey heyy hello helo hellow hlw hallo salam slm salaam assalam assalamu asalamu " +
+  "assalamualaikum asalamualaikum assalamu'alaikum aslamualaikum alaikum alaykum alaikom walaikum wa alaikumussalam rahmatullah " +
+  "good morning afternoon evening there dear apu apa bhai vai bhaiya vaiya sir madam maam mam " +
+  "হাই হ্যালো হেলো হেই সালাম আসসালামু আস্সালামু আসসালামুয়ালাইকুম আসসালামু আলাইকুম আলাইকুম ওয়ালাইকুম " +
+  "শুভ সকাল সন্ধ্যা বিকাল আপু আপা ভাই ভাইয়া স্যার ম্যাডাম").split(/\s+/));
+const SALAM = /salam|slm|alaikum|alaykum|সালাম|আলাইকুম/i;
+function isGreeting(words) {
+  const t = String(words || "").toLowerCase().replace(/[^\p{L}\p{M}\s']/gu, " ").replace(/\s+/g, " ").trim();
+  if (!t || t.length > 60) return false;
+  const parts = t.split(" ");
+  return parts.every((w) => GREETING_WORDS.has(w)) && parts.some((w) => !/^(apu|apa|bhai|vai|bhaiya|vaiya|sir|madam|maam|mam|dear|there|আপু|আপা|ভাই|ভাইয়া|স্যার|ম্যাডাম)$/.test(w));
+}
+function greetingReply(words) {
+  const salam = SALAM.test(words), lang = /\b(apu|apa|bhai|vai|bhaiya|vaiya)\b/i.test(words) ? "banglish" : V.detectLanguage(words);
+  if (lang === "bn") return `${salam ? "ওয়ালাইকুম আসসালাম" : "হ্যালো"}! 😊 কীভাবে সাহায্য করতে পারি? দাম, সাইজ, ডেলিভারি বা অর্ডার, যা জানতে চান লিখুন।`;
+  if (lang === "banglish" || salam) return `${salam ? "Walaikum assalam" : "Hello"}! 😊 Ki jante chan? Dam, size, delivery ba order, je kono kichu jiggesh korun.`;
+  return "Hello! 😊 How can I help you? Ask me about prices, sizes, delivery or ordering.";
+}
+
+// Usual questions answered word for word by the shop's approved facts (no model, nothing generated, FR-COM-KB-03).
+// Strict, so a wrong fact is never sent: the question's topic must be found by words AND the fact must be about it, the
+// fact must come up in the search, and every specific word of the question must be in the fact ("Canada", "PayPal",
+// "Nagad" not in the payment fact -> the model answers). Two topics in one question -> up to two facts.
+const FAQ_TOPICS = [
+  { topic: "delivery", ask: /deliver|shipping|courier|kobe pab|koto din|koy din|kotodin|ডেলিভারি|কুরিয়ার|কত দিন|কয় দিন|কবে পাব|চার্জ/i, fact: /deliver|ডেলিভারি/i },
+  { topic: "payment", ask: /\bpay|bkash|bikash|cash on|\bcod\b|payment|পেমেন্ট|বিকাশ|ক্যাশ অন|টাকা (?:দেব|দিব|দেওয়া|দেয়া)/i, fact: /cash on|ক্যাশ অন|bkash|বিকাশ/i },
+  { topic: "returns", ask: /exchange|return|change kor|bodla|bodol|এক্সচেঞ্জ|রিটার্ন|বদল|পাল্টা/i, fact: /exchange|এক্সচেঞ্জ|বদলা|change kora/i },
+  { topic: "products", ask: /\bsize|chart|height|lomba|সাইজ|মাপ|উচ্চতা|লম্বা/i, fact: /\bsize|সাইজ/i },
+];
+// Bangla script, or English vs Banglish by their small everyday words (the shop has a fact in each; send the matching one)
+const EN_SMALL = new Set("the is are was a an and or of to in on at for with can do does you your we our how what which when after before if within inside outside days take takes it be by please there".split(" "));
+const BANGLISH_SMALL = new Set("ki koto ache achhe ase jabe jay korte kora kori parbo er e te din diner moddhe baire shoho holo hole hoy amader apnar apnader chaile dite dibo por sob ar kobe pabo kivabe kemon na hobe dewa deya theke jonno".split(" "));
+function writtenIn(text) {
+  if (V.detectLanguage(text) === "bn") return "bn";
+  const words = String(text).toLowerCase().split(/[^a-z']+/);
+  const en = words.filter((w) => EN_SMALL.has(w)).length, bl = words.filter((w) => BANGLISH_SMALL.has(w)).length;
+  return bl > en ? "banglish" : "en";
+}
+const FAQ_SKIP =/\b(order|track|parcel|wholesale|paikari)\b|অর্ডার|পার্সেল|পাইকারি/i;
+// words that say nothing specific (question words, fillers, topic words): the others must appear in the chosen fact
+const FAQ_FILLER = new Set(("a an the is are am be do does did can could would should will shall may i you we they it its my your our " +
+  "me us what which when where who why how much many long take takes taking there here have has had any some about for to of in on at by with " +
+  "from and or if please plz pls tell know want need get give is it charge charges cost costs fee fees price policy policies days day time " +
+  "delivery deliver shipping ship courier pay payment paying cash return returns exchange change size sizes chart height feet foot inch tall " +
+  "inside outside within city dhaka dhakar baire bahire moddhe vitore koto kotodin din diner dine kobe pabo pab pabe kemon ki kii kivabe " +
+  "ache achhe ase ache? jabe jay jai korte kora kori korbo korben parbo parben dite dibo diben dewa deya chai chaile hobe hoy amar amake " +
+  "apnar apnader apnara ekta ar r o na ki? policy? taka tk abaya abayas borka burka hijab product products item order").split(/\s+/));
+async function faqAnswer(org, words) {
+  const t = String(words || "").trim();
+  if (t.length < 4 || t.length > 140 || FAQ_SKIP.test(t) || V.INJECTION_SIGNS.test(t)) return null;
+  const asked = FAQ_TOPICS.filter((x) => x.ask.test(x.topic === "delivery" ? t.replace(/cash on delivery|ক্যাশ অন ডেলিভারি/gi, " ") : t)).slice(0, 2);
+  if (!asked.length) return null;
+  const found = await knowledge.search(org, t, { limit: 10, minScore: 0.3 }).catch(() => null);
+  if (!found?.facts.length || found.conflict) return null;
+  const lang = writtenIn(t);
+  const fits = (f) => writtenIn(f.text) === lang;
+  const picks = [];
+  for (const x of asked) {
+    const about = found.facts.filter((f) => f.topic === x.topic && x.fact.test(f.text) && f.score >= 0.4);
+    const pick = about.find(fits) || (lang === "banglish" ? about.find((f) => writtenIn(f.text) === "en") : null);
+    if (!pick) return null; // one part has no fact: the model answers the whole question
+    if (!picks.includes(pick)) picks.push(pick);
+    // a second fact of the same topic in the same language (charge + days)
+    const more = about.find((f) => f !== pick && fits(f) && f.score >= pick.score - 0.1);
+    if (more && asked.length === 1 && !picks.includes(more)) picks.push(more);
+  }
+  const given = normalizeText(picks.map((f) => f.text).join(" "));
+  const specific = normalizeText(t).split(" ").filter((w) => w.length > 2 && !/^\d+$/.test(w) && !FAQ_FILLER.has(w) && !/^[ঀ-৿]/.test(w));
+  const bnNames = t.match(/নগদ|রকেট|কার্ড|পেপাল|উপায়|বিদেশ|দেশের বাইরে/g) || []; // Bangla names of things the facts may not cover
+  if (specific.some((w) => !given.includes(w)) || bnNames.some((w) => !given.includes(normalizeText(w)))) return null;
+  return { text: picks.map((f) => f.text).join("\n\n"), ids: picks.map((f) => f.id), score: Math.min(...picks.map((f) => f.score)) };
+}
+
+/* ---------- a slow database or model: try again instead of handing over ---------- */
+// The database or the model did not answer in time (a busy computer, a restart): nothing is wrong with the question.
+// A closed benchmark gate (AI_NOT_LIVE, also a 503) is no delay: it stays closed, so it is not tried again.
+const isTransient = (e) => !!(e && e.code !== "AI_NOT_LIVE" && (e.aiDown || e.overload || e.status >= 500 || /Mongo|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|socket|network|fetch failed|took too long|very busy|not running|pool/i.test(`${e.name} ${e.message}`)));
+const RETRY_MS = [8e3, 30e3, 90e3];
+const WAIT_TEXT = {
+  bn: "দুঃখিত, উত্তর দিতে একটু দেরি হচ্ছে 🙏 একটু পরেই এখানে জানাচ্ছি।",
+  banglish: "Sorry, uttor dite ektu deri hocche 🙏 ektu porei ekhane janacchi.",
+  en: "Sorry, it is taking a little longer to answer 🙏 We'll reply here shortly.",
+};
+// The chat stays with the AI (not paused, no "passed to the team"): the same message is tried again after 8 s, 30 s, 90 s.
+// Still nothing: the customer gets a short "a moment please" and the team sees the chat as unanswered (SLA alert).
+async function notAnsweredYet(org, conv, text, attempt, reason, settings) {
+  const why = String(reason || "").slice(0, 160);
+  if (attempt < RETRY_MS.length) {
+    messenger.addMessage(conv, "system", `AI could not answer yet (${why}). Trying again in ${RETRY_MS[attempt] / 1000} s.`);
+    retryLater(org, conv, text, attempt + 1, RETRY_MS[attempt]);
+    return;
+  }
+  messenger.addMessage(conv, "system", `AI could not answer after ${RETRY_MS.length + 1} tries (${why}). Please answer this chat.`);
+  await support.watchUnanswered(org, conv);
+  await messenger.reply(org, conv, "ai", WAIT_TEXT[conv.language] || WAIT_TEXT[V.detectLanguage(text)] || WAIT_TEXT.bn).catch((e) => console.warn("wait text:", e.message));
+  await notify(org, `${conv.customerName} is waiting for an answer`, `The AI could not answer: ${why}`, `inbox?open=${conv._id}`).catch(() => {});
+}
+const isIntroMessage = (m) => m.from === "ai" && /AI সহকারী/.test(m.text || "");
+function retryLater(org, conv, text, attempt, ms) {
+  const { _id: id, psid } = conv;
+  const asked = [...(conv.messages || [])].reverse().find((m) => m.from === "customer");
+  const askedAt = asked?.at ? new Date(asked.at).getTime() : Date.now() - 1000;
+  setTimeout(() => runTenant(org, () => messenger.oneAtATime(`${org}:${psid}`, async () => {
+    const fresh = await Conversation.findOne({ _id: id, organizationId: org });
+    if (!fresh || fresh.aiPaused || fresh.status === "needs_human") return;
+    // answered meanwhile (a person, the AI), or the customer wrote again (that message is answered on its own)
+    const later = fresh.messages.filter((m) => new Date(m.at).getTime() > askedAt && m.from !== "system" && !isIntroMessage(m));
+    if (later.length) return;
+    await handleInShop(org, fresh, text, { attempt });
+    await fresh.save();
+  })).catch((e) => {
+    // the database itself was not reachable for the retry: try once more later, as long as tries are left
+    console.warn("AI retry:", e.message);
+    if (attempt < RETRY_MS.length) retryLater(org, conv, text, attempt + 1, RETRY_MS[attempt]);
+  }), ms).unref?.();
+}
+
 // A general question in a chat without an order can have the same answer for everybody in this shop (FR-COM-AR-01).
 // Words that make it personal ("my order", "this one", a phone number) keep it out of the cache.
 const PERSONAL = /\b(my|mine|this|that|it|me)\b|আমার|আমাকে|এটা|এটি|ওটা|সেটা|\b(amar|amake|eta|ota|seta)\b|\d{5,}|[০-৯]{5,}/i;
@@ -619,7 +786,13 @@ async function directAnswer(org, settings, words, draft) {
   if (!price && !stockAsk) return null;
   const all = await Product.find({ organizationId: org, archived: { $ne: true } }).lean();
   const said = normalizeText(t);
-  const hits = all.filter((p) => [p.name, p.nameBn].filter(Boolean).some((n) => said.includes(normalizeText(n)) && normalizeText(n).trim().length > 2));
+  let hits = all.filter((p) => [p.name, p.nameBn].filter(Boolean).some((n) => said.includes(normalizeText(n)) && normalizeText(n).trim().length > 2));
+  // no product named: a kind of product ("hijab er dam koto?", "আবায়ার দাম?") -> the products of that category
+  if (!hits.length) {
+    const kinds = categoryWords(said);
+    hits = all.filter((p) => p.category && (kinds.has(categoryKey(p.category)) || (categoryKey(p.category).length > 3 && !/^(other|others|general|misc)$/.test(categoryKey(p.category)) && said.includes(` ${normalizeText(p.category).trim()}`))));
+    if (hits.length > 1) return categoryAnswer(hits, t, price);
+  }
   if (hits.length !== 1) return null;
   const p = hits[0];
   const prices = [...new Set(p.variants.map((v) => priceOf(p, v)))].sort((a, b) => a - b);
@@ -632,6 +805,31 @@ async function directAnswer(org, settings, words, draft) {
     ? [price && `${p.name}: ${money}${offer ? ` (${offerLabel(offer)})` : ""}.`, open.length ? `In stock${names ? `: ${names}` : ""}. Would you like to order?` : "Sorry, it is out of stock right now."]
     : [price && `${p.name} এর দাম ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}।`, open.length ? `স্টকে আছে ✅${names ? ` (${names})` : ""} অর্ডার করতে চাইলে জানাবেন 😊` : "দুঃখিত, এটি এখন স্টকে নেই 🙏"];
   return { text: bits.filter(Boolean).join("\n"), intent: price ? "price" : "availability", productId: p._id };
+}
+
+// The names customers use for a category, in English, Banglish and Bangla (the shop's own category name always counts)
+const CATEGORY_NAMES = {
+  hijab: ["hijab", "hijaab", "hijabs", "হিজাব"], abaya: ["abaya", "abayas", "abaiya", "আবায়া", "আবায়া", "আবাইয়া"],
+  borka: ["borka", "borkha", "burka", "burqa", "borkas", "বোরকা", "বোরখা"], saree: ["saree", "sari", "shari", "শাড়ি", "শাড়ী"],
+  panjabi: ["panjabi", "punjabi", "পাঞ্জাবি"], kurti: ["kurti", "kurta", "কুর্তি"], three_piece: ["three piece", "3 piece", "থ্রি পিস"],
+};
+const categoryKey = (c) => normalizeText(c).trim().replace(/\s+/g, "_");
+function categoryWords(said) {
+  const found = new Set();
+  for (const [key, names] of Object.entries(CATEGORY_NAMES)) if (names.some((n) => said.includes(` ${normalizeText(n).trim()}`))) found.add(key);
+  return found;
+}
+// Several products of the asked kind: each with its lowest price today (offers included) and if it is in stock
+function categoryAnswer(list, t, price) {
+  const en = V.detectLanguage(t) === "en";
+  const rows = list.slice(0, 8).map((p) => {
+    const low = Math.min(...p.variants.map((v) => priceOf(p, v)));
+    const open = p.alwaysAvailable || p.variants.some((v) => v.available > 0);
+    return `• ${p.name}: ${en ? "from " : ""}${taka(low)}${en ? "" : " থেকে"}${open ? "" : en ? " (out of stock)" : " (স্টকে নেই)"}`;
+  });
+  const head = en ? (price ? "Our prices:" : "We have:") : price ? "আমাদের দাম:" : "আমাদের আছে:";
+  const more = list.length > 8 ? (en ? `\n…and ${list.length - 8} more.` : `\n…আরও ${list.length - 8}টি আছে।`) : "";
+  return { text: `${head}\n${rows.join("\n")}${more}\n${en ? "Which one would you like to see?" : "কোনটা দেখতে চান? 😊"}`, intent: price ? "price" : "availability", productIds: list.slice(0, 8).map((p) => p._id) };
 }
 
 // "৩০০০ টাকার মধ্যে কী আছে?": the rule-based recommendations, word for word from the catalogue (FR-COM-SA-01)
@@ -720,7 +918,9 @@ async function checkAndSend(org, conv, aiText, question) {
 }
 async function answerNow(org, conv, question) {
   const settings = await aiSettings(org);
-  const r = await askAgent(org, settings, conv, question, await customerHistory(org, conv)).catch((e) => ({ answer: { needsHuman: true, handoffReason: e.message } }));
+  let error = null;
+  const r = await askAgent(org, settings, conv, question, await customerHistory(org, conv)).catch((e) => { error = e; return { answer: { needsHuman: true, handoffReason: e.code === "AI_NOT_LIVE" ? "No approved answer, and the AI may not write one yet (benchmark not passed)" : e.message } }; });
+  if (error && isTransient(error)) return notAnsweredYet(org, conv, question, 0, error.message, settings); // slow, not wrong: try again
   if (r.answer.needsHuman) return handToHuman(org, conv, r.answer.handoffReason || "not sure", settings.ai.handoffMessage);
   const m = await messenger.reply(org, conv, "ai", r.answer.reply);
   m.meta = { via: "model", confidence: r.answer.confidence };
@@ -828,4 +1028,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, categoryAnswer };

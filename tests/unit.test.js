@@ -555,3 +555,79 @@ test("support: a reply that only repeats the customer's question is caught", () 
   assert.equal(V.parrots("Bkash e payment kora jabe? Exchange policy ki?", q), true);
   assert.equal(V.parrots("Hae, bKash e payment kora jay. 7 diner moddhe exchange kora jay.", q), false);
 });
+
+test("support: greetings are answered without a model, in the customer's language", () => {
+  const { isGreeting, greetingReply } = require("../src/services/agent");
+  for (const g of ["hi", "Hello!", "Assalamu Alaikum", "আসসালামু আলাইকুম", "hello apu", "salam bhai", "হাই 👋", "good morning"]) assert.ok(isGreeting(g), g);
+  for (const q of ["apu", "hi, price of AFIYA?", "hello, delivery charge koto?", "আসসালামু আলাইকুম, দাম কত?"]) assert.ok(!isGreeting(q), q);
+  assert.match(greetingReply("আসসালামু আলাইকুম"), /ওয়ালাইকুম আসসালাম/);
+  assert.match(greetingReply("Assalamu Alaikum"), /Walaikum assalam/);
+  assert.match(greetingReply("hello apu"), /Ki jante chan/);
+  assert.match(greetingReply("hi"), /How can I help/);
+});
+
+test("support: a slow database or model is retried, not handed to a person", () => {
+  const { isTransient } = require("../src/services/agent");
+  assert.ok(isTransient(new Error("Socket 'connect' timed out after 32921ms (connectTimeoutMS: 30000)")));
+  assert.ok(isTransient(Object.assign(new Error("Server selection timed out"), { name: "MongoServerSelectionError" })));
+  assert.ok(isTransient(Object.assign(new Error("The AI took too long to answer"), { aiDown: true })));
+  assert.ok(isTransient(Object.assign(new Error("The AI is very busy"), { overload: true })));
+  assert.ok(!isTransient(new Error("Cannot read properties of undefined (reading 'x')")));
+  assert.ok(!isTransient(Object.assign(new Error("This AI feature is not live yet"), { status: 503, code: "AI_NOT_LIVE" })), "a closed gate is not retried");
+});
+
+test("knowledge: days and charges of the same topic are no conflict, two different charges are", () => {
+  const { numbersDisagree } = require("../src/services/knowledge");
+  assert.equal(numbersDisagree("Delivery takes 1-2 days inside Dhaka and 3-5 days outside Dhaka.", "Delivery charge: inside Dhaka 80 taka, outside Dhaka 130 taka. 1-2 days inside Dhaka, 3-5 days outside."), false);
+  assert.equal(numbersDisagree("Delivery inside Dhaka 80 taka.", "Delivery inside Dhaka 80 taka, suburbs 100 taka, outside 130 taka."), false);
+  assert.equal(numbersDisagree("Delivery inside Dhaka 80 taka.", "Delivery inside Dhaka 60 taka."), true);
+  assert.equal(numbersDisagree("Exchange within 7 days.", "Exchange within 3 days."), true);
+});
+
+test("support: usual questions get the shop's approved fact only when it covers the whole question", async () => {
+  const knowledge = require("../src/services/knowledge");
+  const agent = require("../src/services/agent");
+  const F = [
+    { id: "d1", topic: "delivery", score: 0.67, text: "Dhaka city te delivery charge 80 taka, Dhakar baire 130 taka. Dhakay 1-2 din, baire 3-5 din." },
+    { id: "d2", topic: "delivery", score: 0.62, text: "Delivery charge: inside Dhaka city 80 taka, outside Dhaka 130 taka. Delivery takes 1-2 days inside Dhaka and 3-5 days outside." },
+    { id: "p1", topic: "payment", score: 0.64, text: "Cash on delivery all over Bangladesh (check the abaya before paying), bKash (the shop sends its bKash number after the order is confirmed)." },
+    { id: "p2", topic: "payment", score: 0.7, text: "সারা দেশে ক্যাশ অন ডেলিভারি (পণ্য দেখে টাকা দিন)। বিকাশে দিতে চাইলে অর্ডার কনফার্মের পর আমাদের বিকাশ নম্বর পাঠানো হয়।" },
+    { id: "r1", topic: "returns", score: 0.51, text: "Size or colour can be exchanged within 7 days of delivery if the abaya is unused and the tag is on." },
+  ];
+  const real = knowledge.search;
+  knowledge.search = async () => ({ facts: F, conflict: false });
+  try {
+    assert.deepEqual((await agent.faqAnswer("org", "How much is delivery outside Dhaka and how long does it take?")).ids, ["d2"]);
+    assert.deepEqual((await agent.faqAnswer("org", "Do you have cash on delivery?")).ids, ["p1"]); // not the delivery fact
+    assert.deepEqual((await agent.faqAnswer("org", "বিকাশে পেমেন্ট করা যাবে?")).ids, ["p2"]);
+    assert.equal(await agent.faqAnswer("org", "Do you ship to Canada and can I pay with PayPal?"), null); // Canada, PayPal: not in the facts
+    assert.equal(await agent.faqAnswer("org", "nagad e taka dewa jabe?"), null);
+    assert.equal(await agent.faqAnswer("org", "what fabric is the abaya made of?"), null); // no topic of ours
+    assert.equal(await agent.faqAnswer("org", "where is my order? delivery kobe pabo"), null); // a personal order question
+    knowledge.search = async () => ({ facts: F, conflict: true });
+    assert.equal(await agent.faqAnswer("org", "Do you have cash on delivery?"), null); // facts that disagree: never sent
+  } finally { knowledge.search = real; }
+});
+
+test("support: a kind of product lists that category with today's prices", () => {
+  const { categoryWords, categoryAnswer } = require("../src/services/agent");
+  const { normalizeText } = require("../src/lib/places");
+  assert.deepEqual([...categoryWords(normalizeText("hijab er dam koto?"))], ["hijab"]);
+  assert.deepEqual([...categoryWords(normalizeText("আবায়ার দাম কত?"))], ["abaya"]);
+  const v = (available) => ({ _id: "v", name: "কালো / 52", price: null, available });
+  const list = [
+    { _id: "a", name: "AFIYA ABAYA", price: 1250, variants: [v(5)] },
+    { _id: "b", name: "জাফরান আবায়া", price: 1250, offer: { kind: "amount", value: 150 }, variants: [v(2)] },
+    { _id: "c", name: "ইকরা আবায়া", price: 999, variants: [v(0)] },
+  ];
+  const en = categoryAnswer(list, "price of abaya?", true);
+  assert.match(en.text, /AFIYA ABAYA: from ৳1,250/); assert.match(en.text, /জাফরান আবায়া: from ৳1,100/); assert.match(en.text, /ইকরা আবায়া: from ৳999 \(out of stock\)/);
+  assert.deepEqual(en.productIds, ["a", "b", "c"]);
+  assert.match(categoryAnswer(list, "আবায়ার দাম কত?", true).text, /আমাদের দাম:[\s\S]*কোনটা দেখতে চান/);
+});
+
+test("text matching: Bangla য় written as one character or as য + nukta is the same word", () => {
+  const { normalizeText } = require("../src/lib/places");
+  assert.equal(normalizeText("জাফরান আবায়া"), normalizeText("জাফরান আবায়া"));
+  assert.ok(normalizeText("জাফরান আবায়া কি স্টকে আছে?").includes(normalizeText("জাফরান আবায়া")));
+});
