@@ -10,6 +10,7 @@ import { isPhone } from "../app.js";
 import { can } from "../kit.js";
 import { drawWebsite } from "../website.js";
 import { drawWebChat } from "../webchat.js";
+import { drawAdAccounts } from "../adAccounts.js";
 
 let showForm = false;
 
@@ -102,21 +103,10 @@ async function draw(root, justConnected) {
     <div class="card" id="webChatBox"><p class="small muted">Loading…</p></div>
 
 `;
-  drawAds(root.querySelector("#adBox")).catch((e) => { const b = root.querySelector("#adBox"); if (b) b.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
+  drawAdAccounts(root.querySelector("#adBox"), { compact: true }).catch((e) => { const b = root.querySelector("#adBox"); if (b) b.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
   if (!can("settings.view")) { for (const x of ["#webChatBox", "#websiteBox"]) root.querySelector(x).innerHTML = `<p class="small muted">Your role doesn't include this. Ask the owner.</p>`; return; }
   drawWebChat(root.querySelector("#webChatBox")).catch((e) => { const b = root.querySelector("#webChatBox"); if (b) b.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
   drawWebsite(root.querySelector("#websiteBox")).catch((e) => { const b = root.querySelector("#websiteBox"); if (b) b.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
-}
-
-// Ad accounts (with a tick: used or not) and the Business Portfolios they belong to
-async function drawAds(box) {
-  if (!can("ads.view")) { box.innerHTML = `<p class="small muted">Your role doesn't include this.</p>`; return; }
-  const [rows, portfolios] = await Promise.all([get("/api/ads/accounts"), get("/api/ads/businesses").catch(() => [])]);
-  if (!box.isConnected) return;
-  box.innerHTML = `${table([["Use", (a) => `<input type="checkbox" data-ad="${a._id}" ${a.selected ? "checked" : ""} ${can("accounts.edit") ? "" : "disabled"} aria-label="Use ${esc(a.name)}">`], ["Ad account", (a) => `<b>${esc(a.name)}</b><div class="small muted">${esc(a.accountId)} · ${esc(a.currency)}</div>`], ["State", (a) => pill(a.state, a.state === "Connected" ? "green" : "red")], ["Business Portfolio", (a) => esc(portfolios.find((b) => b.businessId === a.businessId)?.name || "–")]], rows, { emptyText: "No ad account connected" })}
-    ${portfolios.length ? `<p class="small muted mt">Business Portfolios: ${portfolios.map((b) => `${esc(b.name)}${b.verification ? ` (${esc(b.verification)})` : ""}`).join(", ")}</p>` : ""}
-    <a class="btn light mt" href="/api/meta/connect?with=ads">${rows.length ? "Add ad accounts" : "Connect with ads permission"}</a>`;
-  box.onchange = async (e) => { const id = e.target.dataset?.ad; if (!id) return; try { const a = await put(`/api/ads/accounts/${id}`, { selected: e.target.checked }); toast(a.selected ? "It is used now" : "It is not used any more"); } catch (err) { e.target.checked = !e.target.checked; toast(err.message, true); } };
 }
 
 // Instagram works through the Facebook Page, so this card shows only after a Page is connected

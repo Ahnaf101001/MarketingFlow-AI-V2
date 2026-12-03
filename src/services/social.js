@@ -80,7 +80,7 @@ async function saveConnection(org, { token, expiresIn, user }) {
   const c = await MetaConnection.findOneAndUpdate({ organizationId: org, metaUserId: me.id }, { name: me.name, userId: user?.id || "", token: encrypt(token), scopes, declined, expiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000) : null, status: "Connected", lastCheckAt: new Date(), lastError: "" }, { upsert: true, new: true });
   await audit(org, "meta.connected", { entity: "MetaConnection", entityId: c._id, summary: `${me.name}: ${scopes.length} permissions`, after: { scopes, declined }, actor: user });
   if (scopes.includes("ads_read") || scopes.includes("ads_management")) await require("./ads").discover(org, c, token).catch((e) => console.warn("ad accounts:", e.message));
-  if (scopes.includes("business_management")) for (const b of await graphAll("/me/businesses", { token, params: { fields: "id,name,verification_status" } }).catch(() => [])) await BusinessPortfolio.updateOne({ organizationId: org, businessId: b.id }, { name: b.name, verification: b.verification_status || "" }, { upsert: true });
+  if (scopes.includes("business_management")) await require("./ads").discoverPortfolios(org, token).catch((e) => console.warn("portfolios:", e.message));
   return { scopes, declined };
 }
 

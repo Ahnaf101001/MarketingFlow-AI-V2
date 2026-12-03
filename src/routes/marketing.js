@@ -141,7 +141,10 @@ const adsRoutes = express.Router();
 const inPlan = (name) => handle(async (req, res, next) => { await feature(req, name); next(); });
 adsRoutes.use(inPlan("ads"));
 adsRoutes.get("/options", (req, res) => res.json({ editable: ads.EDITABLE, previews: Object.keys(meta.PREVIEW), formats: ["image", "video", "carousel"], objectives: ads.OBJECTIVES, goals: ads.GOALS, placements: ads.PLACEMENTS, ctas: ads.CTAS, special: ads.SPECIAL }));
-adsRoutes.get("/accounts", handle(async (req, res) => res.json((await M.AdAccount.find({ organizationId: req.org }).lean()).filter((a) => !req.assetIds?.length || req.assetIds.includes(a._id)))));
+// ad accounts with Meta's status in words, the owning Business Portfolio and the person's role on each (FR-MKT-ACC-05)
+adsRoutes.get("/accounts", handle(async (req, res) => res.json(await ads.accountsView(req.org, req.assetIds))));
+adsRoutes.get("/permissions", handle(async (req, res) => res.json(await ads.permissions(req.org))));
+adsRoutes.post("/accounts/refresh", handle(async (req, res) => { need(req, "accounts.edit"); res.json(await ads.refreshAccounts(req.org)); }));
 adsRoutes.put("/accounts/:id", handle(async (req, res) => { need(req, "accounts.edit"); res.json(await M.AdAccount.findOneAndUpdate(own(req, req.params.id), { selected: !!req.body.selected }, { new: true }).lean()); }));
 adsRoutes.get("/accounts/:id/history", handle(async (req, res) => { needAsset(req, req.params.id); res.json(await M.AdAccountSnapshot.find({ organizationId: req.org, adAccountId: req.params.id }).sort({ day: -1 }).limit(120).lean()); }));
 const acct = async (req, id) => { needAsset(req, id); const a = await ads.accountOf(req.org, id); return { a, token: await ads.tokenFor(req.org, a) }; };

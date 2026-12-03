@@ -109,6 +109,17 @@ ok "$n services running and healthy, restart: always"
 [ "$ENGINE" = "n8n" ] && { "${DC[@]}" logs n8n-init 2>/dev/null | grep -E "credentials|workflow" | sed 's/^[^|]*| */    n8n-init: /' | tail -3; }
 models=$("${DC[@]}" ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | awk '$1=="ollama-models"{print $2, $3}')
 case "$models" in "exited 0") ok "Ollama models are in place";; running*) echo "  … Ollama is still downloading its models (about 5 GB); until then AI tasks use templates, rules or people";; *) bad "ollama-models: $models";; esac
+# With an NVIDIA GPU: Ollama looks for it once at start. When many services start at the same time that search can time
+# out, and every answer then runs on the CPU (3-4 times slower, the AI benchmark fails). One restart of Ollama finds it.
+if [ "${DC[*]}" = "${DC[*]/no-gpu/}" ]; then
+  gpu_ok() { "${DC[@]}" logs ollama 2>/dev/null | grep 'inference compute' | tail -1 | grep -q 'library=CUDA'; }
+  if ! gpu_ok; then
+    echo "  … Ollama did not find the GPU at start: restarting Ollama once"
+    "${DC[@]}" restart ollama >/dev/null 2>&1
+    for _ in $(seq 1 30); do [ "$("${DC[@]}" ps --format '{{.Service}} {{.Health}}' | awk '$1=="ollama"{print $2}')" = healthy ] && break; sleep 3; done
+  fi
+  gpu_ok && ok "Ollama uses the NVIDIA GPU" || bad "Ollama runs on the CPU although an NVIDIA GPU is there (docker logs mfp-ollama)"
+fi
 
 # ---------- 4. checks ----------
 info "4. Verifying"

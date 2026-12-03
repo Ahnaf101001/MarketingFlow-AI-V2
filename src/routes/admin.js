@@ -164,11 +164,12 @@ router.get("/pages", handle(async (req, res) => {
 
 // Everything else the shops connected: ad accounts, WhatsApp numbers, the people's Meta logins (F23)
 router.get("/assets", handle(async (req, res) => {
-  const [ads, wa, logins, orgs] = await Promise.all([models.AdAccount.find().lean(), models.WhatsAppNumber.find().lean(), models.MetaConnection.find().lean(), Organization.find().select("name").lean()]);
+  const [ads, wa, logins, orgs, portfolios] = await Promise.all([models.AdAccount.find().lean(), models.WhatsAppNumber.find().lean(), models.MetaConnection.find().lean(), Organization.find().select("name").lean(), models.BusinessPortfolio.find().lean()]);
+  const adView = (a) => require("../services/ads").accountView(a, portfolios.filter((p) => p.organizationId === a.organizationId));
   const row = (kind, x, o) => ({ _id: x._id, kind, organizationId: x.organizationId, business: orgs.find((y) => y._id === x.organizationId)?.name || "(deleted)", ...o });
   const soon = (d) => d && new Date(d) < new Date(Date.now() + 7 * DAY);
   res.json([
-    ...ads.map((a) => row("Ad account", a, { name: a.name || a.accountId, ref: a.accountId, state: a.state, checkedAt: a.lastSyncAt, note: a.lastError || a.disableReason || a.currency })),
+    ...ads.map((x) => adView(x)).map((a) => row("Ad account", a, { name: a.name || a.accountId, ref: a.accountId, state: a.state, checkedAt: a.lastSyncAt, statusLabel: a.statusLabel, paymentIssue: a.paymentIssue, portfolio: a.portfolio?.name || (a.personal ? "Personal ad account" : ""), detail: [a.currency, a.timezone, a.tasks.join(" · ")].filter(Boolean).join(" · "), note: a.lastError || a.disableLabel || (a.selected ? "" : "not used by the shop") })),
     ...wa.map((w) => row("WhatsApp", w, { name: w.name || w.display, ref: w.display || w.phoneNumberId, state: w.status, checkedAt: w.lastWebhookAt, note: w.lastError || "" })),
     ...logins.map((c) => row("Meta login", c, { name: c.name, ref: c.metaUserId, state: c.status === "Connected" && c.expiresAt && new Date(c.expiresAt) < new Date() ? "Token Expired" : c.status, checkedAt: c.lastCheckAt, expiresAt: c.expiresAt, expiresSoon: !!soon(c.expiresAt), note: c.lastError || (c.declined?.length ? `declined: ${c.declined.join(", ")}` : "") })),
   ]);

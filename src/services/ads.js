@@ -1,6 +1,6 @@
 // Meta ads (SRS 7.8 - 7.10, 8). Everything is made as a draft here, approved by a person, created PAUSED at Meta, and
 // activated only after a second approval. n8n never holds a token: every Meta call is in this backend.
-const { AdAccount, Campaign, AdSet, Ad, MetaConnection, SocialAccount, CampaignChange, InsightSnapshot, BudgetPlan, Recommendation, Organization, CreativeAsset, AudienceReference, PixelAsset, ConversionEvent, Approval } = require("../models");
+const { AdAccount, Campaign, AdSet, Ad, MetaConnection, SocialAccount, CampaignChange, InsightSnapshot, BudgetPlan, Recommendation, Organization, CreativeAsset, AudienceReference, PixelAsset, ConversionEvent, Approval, BusinessPortfolio } = require("../models");
 const { graph, graphAll } = require("../lib/graph");
 const { decrypt, sha256 } = require("../lib/crypto");
 const { fail } = require("../lib/errors");
@@ -37,6 +37,69 @@ async function discover(org, connection, token) {
   const rows = await graphAll("/me/adaccounts", { token, params: { fields: "account_id,name,currency,timezone_name,account_status,disable_reason,spend_cap,business{id,name},user_tasks", limit: 100 } });
   for (const a of rows) await AdAccount.updateOne({ organizationId: org, accountId: String(a.account_id) }, { $set: { name: a.name, currency: a.currency, timezone: a.timezone_name, accountStatus: a.account_status, state: ACCOUNT_STATE[a.account_status] || "Provider Error", disableReason: a.disable_reason ? String(a.disable_reason) : "", access: a.user_tasks || [], connectionId: connection._id, businessId: a.business?.id || "", spendCap: Number(a.spend_cap || 0) / 100, lastSyncAt: new Date(), lastError: "" }, $setOnInsert: { selected: true } }, { upsert: true });
   return rows.length;
+}
+// The Business Portfolios the person may see (business_management): name and verification
+async function discoverPortfolios(org, token) {
+  const rows = await graphAll("/me/businesses", { token, params: { fields: "id,name,verification_status", limit: 100 } });
+  for (const b of rows) await BusinessPortfolio.updateOne({ organizationId: org, businessId: b.id }, { name: b.name, verification: b.verification_status || "" }, { upsert: true });
+  return rows.length;
+}
+// "Sync now": every Meta login of the shop is asked again for its ad accounts and portfolios (read only, nothing changes at Meta)
+async function refreshAccounts(org) {
+  const conns = await MetaConnection.find({ organizationId: org }).select("+token scopes name").lean();
+  if (!conns.length) throw fail(400, "Connect Facebook with ads permission first");
+  let accounts = 0, portfolios = 0; const problems = [];
+  for (const c of conns) {
+    const token = c.token ? decrypt(c.token) : null;
+    if (!token) continue;
+    try {
+      if (c.scopes?.some((x) => x === "ads_read" || x === "ads_management")) accounts += await discover(org, c, token);
+      if (c.scopes?.includes("business_management")) portfolios += await discoverPortfolios(org, token);
+      await MetaConnection.updateOne({ _id: c._id, organizationId: org }, { lastCheckAt: new Date(), lastError: "" });
+    } catch (e) {
+      problems.push(`${c.name}: ${e.message}`);
+      await MetaConnection.updateOne({ _id: c._id, organizationId: org }, { lastCheckAt: new Date(), lastError: e.message.slice(0, 300), ...(/token|session|expired/i.test(e.message) ? { status: "Token Expired" } : {}) });
+    }
+  }
+  return { accounts, portfolios, problems };
+}
+
+// What Meta's codes mean, for people (FR-MKT-ACC-05): account_status and disable_reason of an ad account
+const ACCOUNT_STATUS = { 1: "Active", 2: "Disabled by Meta", 3: "Unpaid balance: payment problem", 7: "Under risk review", 8: "Payment pending settlement", 9: "In grace period: payment due", 100: "Closing", 101: "Closed" };
+const DISABLE_REASON = { 1: "Ads integrity policy", 2: "Intellectual property review", 3: "Payment risk", 4: "Account shut down", 5: "Ad review", 6: "Business integrity review", 7: "Permanently closed", 8: "Unused reseller account", 9: "Unused account" };
+const TASKS = { MANAGE: "Manage", ADVERTISE: "Advertise", ANALYZE: "Analyse", DRAFT: "Draft" };
+function accountView(a, portfolios = []) {
+  const p = a.businessId ? portfolios.find((b) => b.businessId === a.businessId) : null;
+  const problem = a.accountStatus != null && a.accountStatus !== 1;
+  return {
+    ...a,
+    statusLabel: a.accountStatus == null ? "Not checked yet" : ACCOUNT_STATUS[a.accountStatus] || `Meta status ${a.accountStatus}`,
+    disableLabel: a.disableReason && a.disableReason !== "0" ? DISABLE_REASON[a.disableReason] || `reason ${a.disableReason}` : "",
+    paymentIssue: [3, 8, 9].includes(a.accountStatus),
+    problem,
+    portfolio: p ? { name: p.name, verification: p.verification || "" } : null,
+    personal: !a.businessId,
+    tasks: (a.access || []).map((t) => TASKS[t] || t),
+    canSpend: !a.access?.length || a.access.some((t) => ["ADVERTISE", "MANAGE"].includes(t)),
+  };
+}
+async function accountsView(org, assetIds) {
+  const [rows, portfolios] = await Promise.all([AdAccount.find({ organizationId: org }).sort({ name: 1 }).lean(), BusinessPortfolio.find({ organizationId: org }).lean()]);
+  return rows.filter((a) => !assetIds?.length || assetIds.includes(a._id)).map((a) => accountView(a, portfolios));
+}
+// Page permissions and ad permissions are separate grants at Meta: shown apart (FR-MKT-ACC-05, FR-MKT-ADS-01)
+const PAGE_SCOPES = ["pages_show_list", "pages_messaging", "pages_read_engagement", "pages_manage_metadata", "pages_read_user_content", "pages_manage_posts", "pages_manage_engagement", "instagram_basic", "instagram_manage_messages", "instagram_manage_comments", "instagram_content_publish"];
+const ADS_SCOPES = ["ads_read", "ads_management", "business_management", "read_insights", "leads_retrieval", "catalog_management"];
+async function permissions(org) {
+  const conns = await MetaConnection.find({ organizationId: org }).lean();
+  return conns.map((c) => {
+    const has = new Set(c.scopes || []);
+    return {
+      _id: c._id, name: c.name, status: c.status, expiresAt: c.expiresAt, lastCheckAt: c.lastCheckAt, lastError: c.lastError,
+      page: PAGE_SCOPES.filter((x) => has.has(x)), ads: ADS_SCOPES.filter((x) => has.has(x)),
+      missingAds: ["ads_read", "ads_management"].filter((x) => !has.has(x)), declined: c.declined || [],
+    };
+  });
 }
 async function accountOf(org, id) {
   const a = await AdAccount.findOne({ organizationId: org, $or: [{ _id: id }, { accountId: String(id) }] }).lean();
@@ -495,4 +558,4 @@ async function sendConversion(org, { order, eventName = "Purchase" }) {
 }
 
 const pending = (org) => Approval.countDocuments({ organizationId: org, status: "pending", kind: { $in: ["campaign_create", "campaign_activate", "ad_change", "recommendation"] } });
-module.exports = { EDITABLE, newBudget, cleanAudience, usable, OBJECTIVES, GOALS, PLACEMENTS, CTAS, SPECIAL, discover, accountOf, tokenFor, plannedSpend, utm, saveCampaign, saveAdSet, saveAd, tree, reviewProblems, submit, createAtMeta, requestActivation, setStatus, proposeChange, applyChange, rollback, syncInsights, syncAll, pacing, checkBudgets, detect, guardOk, createAudience, sendConversion, pending };
+module.exports = { ACCOUNT_STATUS, DISABLE_REASON, accountView, accountsView, permissions, refreshAccounts, discoverPortfolios, EDITABLE, newBudget, cleanAudience, usable, OBJECTIVES, GOALS, PLACEMENTS, CTAS, SPECIAL, discover, accountOf, tokenFor, plannedSpend, utm, saveCampaign, saveAdSet, saveAd, tree, reviewProblems, submit, createAtMeta, requestActivation, setStatus, proposeChange, applyChange, rollback, syncInsights, syncAll, pacing, checkBudgets, detect, guardOk, createAudience, sendConversion, pending };

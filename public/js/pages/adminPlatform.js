@@ -124,7 +124,7 @@ async function creditList(b) {
 export async function pages(root, params) {
   await paged(root, "Pages", "Connected Pages", "Every Facebook Page, Instagram account and other asset of every customer. Checked by itself every 6 hours.", [["pages", "Pages", (b) => pagesList(b)], ["assets", "Ad accounts, WhatsApp, logins", async (b) => {
     const rows = await get("/api/admin/assets");
-    b.innerHTML = head("Other assets", "Health of everything else that customers connected") + card("", table([["Kind", (x) => esc(x.kind)], ["Name", (x) => `<b>${esc(x.name)}</b><div class="small muted">${esc(x.ref)}</div>`], ["Customer", (x) => customerLink(x.organizationId, x.business)], ["Health", (x) => `${state(x.state)}${x.expiresSoon ? ` ${pill(`${t("token ends")} ${dateOnly(x.expiresAt)}`, "yellow")}` : ""}`], ["Checked", (x) => when(x.checkedAt)], ["Note", (x) => esc(x.note)]], rows, { emptyText: t("Nothing connected yet") }));
+    b.innerHTML = head("Other assets", "Health of everything else that customers connected") + card("", table([["Kind", (x) => esc(x.kind)], ["Name", (x) => `<b>${esc(x.name)}</b><div class="small muted">${esc(x.ref)}${x.detail ? ` · ${esc(x.detail)}` : ""}</div>${x.portfolio ? `<div class="small">${t("Business Portfolio")}: ${esc(x.portfolio)}</div>` : ""}`], ["Customer", (x) => customerLink(x.organizationId, x.business)], ["Health", (x) => `${state(x.state)}${x.paymentIssue ? ` ${pill(t("Payment problem"), "red")}` : ""}${x.statusLabel ? `<div class="small muted">${esc(x.statusLabel)}</div>` : ""}${x.expiresSoon ? ` ${pill(`${t("token ends")} ${dateOnly(x.expiresAt)}`, "yellow")}` : ""}`], ["Checked", (x) => when(x.checkedAt)], ["Note", (x) => esc(x.note)]], rows, { emptyText: t("Nothing connected yet") }));
   }]], params);
 }
 

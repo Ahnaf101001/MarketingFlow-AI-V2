@@ -252,6 +252,8 @@ Return JSON only: ${ANSWER_SHAPE}`;
   // the sources of the answer, for the shop (never shown to the customer)
   answer.sourceIds = [].concat(answer.sources || []).map((n) => found.facts[Number(n) - 1]?.id).filter(Boolean);
   if (found.conflict && answer.intent === "question" && !answer.sourceIds.length) Object.assign(answer, { needsHuman: true, handoffReason: "two approved facts contradict each other" });
+  // a reply that only repeats the customer's words is no answer: an approved fact or a person takes over
+  if (typeof answer.reply === "string" && !answer.needsHuman && V.parrots(answer.reply, V.untrusted(latestText, "customer message"))) Object.assign(answer, { needsHuman: true, parroted: true, handoffReason: "the AI only repeated the question", reply: "" });
   return { answer, products: k.products };
 }
 
@@ -513,7 +515,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     if (known) {
       const k = await knowledgeFor(org, settings, ownWords, d, conv.lastProductIds, true), found = await knowledge.search(org, ownWords);
       const given = [k.text, ...found.facts.map((f) => f.text)].join("\n");
-      if (!groundingProblems(known, given, `${given}\n${ownWords}`).length) {
+      if (!groundingProblems(known, given, `${given}\n${ownWords}`).length && !V.parrots(known.reply, V.untrusted(ownWords, "customer message"))) {
         gateway.ruleAnswer(org, "support.reply", "hit");
         const m = await messenger.reply(org, conv, "ai", known.reply);
         m.meta = { via: "cache", intent: known.intent, confidence: known.confidence, sources: known.sources || [] };
@@ -573,6 +575,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   const weak = (Number(answer.confidence) || 0) < below;
   if (weak && !answer.needsHuman && /\?|কোন|কত/.test(answer.reply || "") && (conv.failedAnswers || 0) < (settings.support?.failedAnswers ?? 2) - 1) conv.failedAnswers = (conv.failedAnswers || 0) + 1; // one clarifying question first
   else if (!weak) conv.failedAnswers = 0;
+  if (answer.parroted && (await answerFromKnowledge(org, conv, ownWords))) return;
   if (answer.needsHuman || (weak && (conv.failedAnswers || 0) === 0) || (conv.failedAnswers || 0) >= (settings.support?.failedAnswers ?? 2)) {
     conv.failedAnswers = 0;
     return handToHuman(org, conv, answer.handoffReason || `AI was not sure (${answer.confidence ?? 0}%)`, answer.reply || settings.ai.handoffMessage);

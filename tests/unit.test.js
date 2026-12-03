@@ -536,3 +536,22 @@ test("handoff: the customer is always told, in their own language", () => {
   assert.equal(handoffText(chat("আমি রিফান্ড চাই"), own), own); // the shop's own text when it fits
   assert.match(handoffText(chat("I want a refund"), own), /member of our team/); // a Bangla text is not sent to an English customer
 });
+
+test("ad accounts: Meta's status in words, payment problems, portfolio or personal, view-only roles (FR-MKT-ACC-05)", () => {
+  const { accountView } = require("../src/services/ads");
+  const p = [{ businessId: "b1", name: "Rubina Fashion Ghar", verification: "not_verified" }];
+  const ok = accountView({ accountStatus: 1, state: "Connected", businessId: "b1", access: ["MANAGE", "ADVERTISE"] }, p);
+  assert.equal(ok.statusLabel, "Active"); assert.equal(ok.problem, false); assert.equal(ok.portfolio.name, "Rubina Fashion Ghar"); assert.equal(ok.canSpend, true);
+  const unpaid = accountView({ accountStatus: 3, state: "Action Required", businessId: "", access: ["ANALYZE"] }, p);
+  assert.equal(unpaid.paymentIssue, true); assert.match(unpaid.statusLabel, /payment/i); assert.equal(unpaid.personal, true); assert.equal(unpaid.canSpend, false);
+  const off = accountView({ accountStatus: 2, state: "Restricted", disableReason: "3" }, p);
+  assert.equal(off.statusLabel, "Disabled by Meta"); assert.equal(off.disableLabel, "Payment risk");
+  assert.equal(accountView({ accountStatus: null }).statusLabel, "Not checked yet");
+});
+
+test("support: a reply that only repeats the customer's question is caught", () => {
+  const V = require("../src/ai/validate");
+  const q = V.untrusted("bkash e payment kora jabe? exchange policy ki?", "customer message");
+  assert.equal(V.parrots("Bkash e payment kora jabe? Exchange policy ki?", q), true);
+  assert.equal(V.parrots("Hae, bKash e payment kora jay. 7 diner moddhe exchange kora jay.", q), false);
+});

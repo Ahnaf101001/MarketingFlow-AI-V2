@@ -1,6 +1,7 @@
 // Ads workspace: accounts, campaign tree (campaigns, ad sets, ads), drafts, approval, live changes, previews, findings,
 // budgets, experiments, audiences, tracking, attribution.
 import { shot, tabs, resource, head, card, btn, ask, tiles, table, state, when, money, meter, bars, get, post, put, del, esc, num, toast, onAction, confirmBox, can, pill, t, kv, openModal, options, empty } from "../kit.js";
+import { drawAdAccounts } from "../adAccounts.js";
 
 export const render = (root, p) => tabs(root, [["campaigns", "Campaigns", campaigns], ["accounts", "Accounts", accountsTab], ["optimise", "Optimise", optimise], ["budget", "Budget", budget, "budget.view"], ["experiments", "Experiments", experiments, "experiments.view"], ["audiences", "Audiences", audiences], ["tracking", "Tracking", tracking]], p.tab);
 
@@ -110,16 +111,17 @@ async function campaigns(box) {
 }
 
 // Which ad accounts are used, their history at Meta, the Business Portfolios, and the attribution windows
+async function showHistory(id) { const h = await get(`/api/ads/accounts/${id}/history`); openModal({ title: t("History"), wide: true, buttons: [], body: h.length ? table([["Day", (x) => esc(x.day)], ["State", (x) => state(x.state)], ["Spent so far", (x) => money(x.amountSpent, x.currency)], ["Spend cap", (x) => money(x.spendCap, x.currency)], ["Balance", (x) => money(x.balance, x.currency)]], h) : empty(t("No history yet"), t("One line per day, with every sync")) });  }
+
 async function accountsTab(box) {
   const [rows, businesses, att] = await Promise.all([get("/api/ads/accounts"), get("/api/ads/businesses").catch(() => []), get("/api/ads/attribution")]);
-  const edit = can("accounts.edit");
-  box.innerHTML = head("Ad accounts", "Only selected accounts are read and used", `<a class="btn light" href="/api/meta/connect?with=ads">${t("Connect more")}</a>`) +
-    card("", table([["Use", (r) => `<input type="checkbox" data-action="use" data-id="${r._id}" ${r.selected ? "checked" : ""} ${edit ? "" : "disabled"} aria-label="${esc(r.name)}">`], ["Account", (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.accountId)} · ${esc(r.currency)} · ${esc(r.timezone)}</div>`], ["State", (r) => `${state(r.state)}${r.lastError ? `<div class="small muted">${esc(r.lastError)}</div>` : ""}`], ["Spend cap", (r) => money(r.spendCap, r.currency)], ["Last sync", (r) => when(r.lastSyncAt)], ["", (r) => btn("history", "History", "sm light", { id: r._id })]], rows)) +
-    card("Business Portfolios", businesses.length ? businesses.map((b) => `<div class="box mt"><b>${esc(b.name)}</b> ${b.verification ? pill(b.verification, b.verification === "verified" ? "green" : "yellow") : ""}<div class="small muted">${esc(b.businessId)}</div><div class="small">${b.adAccounts.length ? `${t("Ad accounts")}: ${esc(b.adAccounts.map((a) => a.name).join(", "))}` : t("No ad account of it is connected")}</div></div>`).join("") : empty(t("No Business Portfolio"), t("They are listed after Connect Facebook with ads permission"))) +
+  box.innerHTML = head("Ad accounts", "Only selected accounts are read and used") + card("", `<div id="adAccountsBox"><p class="small muted">${t("Loading…")}</p></div><div class="mt">${btn("historyPick", "History of an account", "sm light")}</div>`) +
+    card("Business Portfolios", businesses.length ? businesses.map((b) => `<div class="box mt"><b>${esc(b.name)}</b> ${b.verification ? pill(b.verification === "verified" ? t("Verified") : t(b.verification.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase())), b.verification === "verified" ? "green" : "yellow") : ""}<div class="small muted">${esc(b.businessId)}</div><div class="small">${b.adAccounts.length ? `${t("Ad accounts")}: ${esc(b.adAccounts.map((a) => a.name).join(", "))}` : t("No ad account of it is connected")}</div></div>`).join("") : empty(t("No Business Portfolio"), t("They are listed after Connect Facebook with ads permission"))) +
     card("Attribution", `${kv({ "Click window": `${att.clickDays} ${t("days")}`, "View window": att.viewDays ? `${att.viewDays} ${t("day")}` : t("off"), "Own records": `${att.crmModel} (${att.crmDays} ${t("days")})` })}${can("ads.approve") ? `<div class="mt">${btn("att", "Change", "light")}</div>` : ""}`, "Which click or view counts for a sale. Numbers from Meta and from your own orders are always shown apart.");
+  drawAdAccounts(box.querySelector("#adAccountsBox")).catch((e) => { const x = box.querySelector("#adAccountsBox"); if (x) x.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
   onAction(box, {
-    use: async (el) => { const r = rows.find((x) => x._id === el.dataset.id); const a = await put(`/api/ads/accounts/${r._id}`, { selected: !r.selected }); toast(a.selected ? t("It is used now") : t("It is not used any more")); await accountsTab(box); },
-    history: async (el) => { const h = await get(`/api/ads/accounts/${el.dataset.id}/history`); openModal({ title: t("History"), wide: true, buttons: [], body: h.length ? table([["Day", (x) => esc(x.day)], ["State", (x) => state(x.state)], ["Spent so far", (x) => money(x.amountSpent, x.currency)], ["Spend cap", (x) => money(x.spendCap, x.currency)], ["Balance", (x) => money(x.balance, x.currency)]], h) : empty(t("No history yet"), t("One line per day, with every sync")) }); },
+    historyPick: () => ask("History of an account", [{ name: "id", label: "Ad account", type: "select", options: rows.map((r) => [r._id, r.name]) }], { save: (d) => showHistory(d.id) }),
+    history: async (el) => showHistory(el.dataset.id),
     att: () => ask("Attribution", [{ name: "clickDays", label: "After a click (days)", type: "select", options: [[7, "7"], [1, "1"]], half: true }, { name: "viewDays", label: "After a view (days)", type: "select", options: [[1, "1"], [0, t("off")]], half: true }, { name: "crmModel", label: "Own records", type: "select", options: [["first", t("First touch")], ["last", t("Last touch before the order")], ["linear", t("Shared between all touches")]], half: true }, { name: "crmDays", label: "Touches of the last (days)", type: "number", half: true }], { values: att, save: async (d) => { await put("/api/ads/attribution", d); await accountsTab(box); } }),
   });
 }

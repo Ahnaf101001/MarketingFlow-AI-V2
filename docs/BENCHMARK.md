@@ -30,9 +30,26 @@ The prompts of `classify.intent`, `lead.qualify`, `report.narrative` and `ads.ex
 
 Result: the tuning did **not** make Lead pass (still below 85%), Content still needs human ratings and has ungrounded amounts. The gate is unchanged: only Support uses the model. A run with free memory (close other programs, or the AI on its own host) is needed before the numbers count. Interrupted runs show in Super Admin → AI usage → Benchmark.
 
+## Live server (3 Dec 2026): Support, Lead and Analysis passed
+
+The live stack (`docker-compose.prod.yml`, https://backrest-steed-glimmer.ngrok-free.dev) had never run the benchmark, so every gate there was closed. A first Support-only run (36 requests) failed: p95 9.3 s and first token 4.2 s. The cause was not the model. When all 12 services started at once, Ollama's search for the GPU timed out ("GPU discovery watchdog timed out") and every answer ran on the CPU. After one restart of Ollama the same model ran 83% on the GPU. `scripts/deploy-live.sh` now checks for this and restarts Ollama once when needed ("Ollama uses the NVIDIA GPU").
+
+Run `6b108ea439ca5e7db31b22e4`: qwen3:4b, Ollama on the RTX 3050 Ti (4 GB), context 6144, 132 requests one at a time, 0 errors, valid.
+
+| Family | n | p95 | First token p95 | Valid JSON | Quality | Result |
+|---|---|---|---|---|---|---|
+| Support | 36 | 7.2 s | 0.4 s | 100% | 0 invented facts; handoff right 91.7%; grounded 91.7% | **Passed** |
+| Lead | 34 | 5.1 s | 0.3 s | 100% | accuracy 85.3% | **Passed** |
+| Analysis | 22 | 10.0 s | 0.3 s | 100% | 0 ungrounded numbers | **Passed** |
+| Content | 40 | 38.5 s | 0.3 s | 85% | 11 ungrounded amounts; right language 95%; no human ratings | **Failed** |
+
+On the live server the gate is now open for 9 tasks: `support.reply`, `support.suggest`, `support.summary`, `agent.chat` (WF-COM-016), `lead.qualify`, `classify.intent`, `report.narrative`, `ads.explain` and `competitor.summary`. Content stays on templates and people.
+
+Live chat after the run (website chat over the public address): prices and stock come from the database, and delivery, pickup and payment questions get model answers grounded on approved facts. A Banglish two-part question got a weak answer: it repeated the bKash part and answered only the exchange part. A reply that only repeats the question is now refused (`V.parrots`): the shop's approved fact or a person answers instead. WF-COM-016 ran through n8n with the same quality.
+
 ## What this means
 
-- With `AI_BENCHMARK_GATE=on` only Support uses the model. Lead uses rules, analysis uses computed numbers without a text, content uses templates and people.
+- With `AI_BENCHMARK_GATE=on` a family uses the model only after it passed on that server. On the live server that is Support, Lead and Analysis; content uses templates and people. The development stack keeps its own results (Support only).
 - The gate is **on** everywhere, also in the local `.env`. Tests that need a model for content open the gate for that one family while they run (`tests/cleanup.js`).
 - The gates are the SRS proposals. The Product Owner has not confirmed them.
 - Support is measured per model call. A whole chat answer can need several calls and a tool: 5–18 s were seen on this machine. The 8 s limit is therefore not proven for full conversations.

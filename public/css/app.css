@@ -746,3 +746,9 @@ a.mk-card:hover { border-color: var(--line-2); }
 .ad-cards > div { flex: 0 0 160px; display: grid; gap: 4px; }
 .ad-cards img { width: 160px; aspect-ratio: 1; object-fit: cover; border-radius: 8px; }
 .ad-frame { width: 100%; height: 620px; border: 0; }
+
+/* ad accounts card (js/adAccounts.js): permissions of each Meta login side by side */
+.perm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.perm-grid .box { border: 1px solid var(--line, #e5e7eb); border-radius: 12px; padding: 12px 14px; }
+code.scope { font-size: 11.5px; background: var(--soft, #f1f2f6); padding: 1px 6px; border-radius: 6px; margin: 2px 2px 0 0; display: inline-block; }
+.bad-text { color: #b91c1c; }

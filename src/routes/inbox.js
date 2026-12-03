@@ -80,8 +80,8 @@ router.post("/:id/reply", handle(async (req, res) => {
   const c = await findConversation(req);
   await messenger.oneAtATime(`${req.org}:${c.psid}`, async () => {
     const fresh = await Conversation.findById(c._id);
-    await messenger.sendText(req.org, fresh, text, [], { human: true });
-    messenger.addMessage(fresh, "agent", text);
+    const sent = await messenger.sendText(req.org, fresh, text, [], { human: true }); // throws when Meta refuses: nothing is saved then
+    messenger.addMessage(fresh, "agent", text, { mid: sent?.message_id || null }); // Meta's id: delivery and read receipts find it
     await support.replied(req.org, fresh, req.user.id);
     fresh.suggestion = null;
     fresh.aiPaused = true;
