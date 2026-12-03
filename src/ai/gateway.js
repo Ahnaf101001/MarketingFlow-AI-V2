@@ -118,7 +118,10 @@ async function run(opts) {
   const system = `${prompt.system}${opts.systemExtra ? `\n${opts.systemExtra}` : ""}\n${V.INJECTION_RULE}${schema && !opts.system ? `\nJSON fields: ${Object.keys(schema.properties || {}).join(", ")}` : ""}`;
   const { route, models: able } = await registry.candidates(task, t.cap);
   const closed = AI.BENCHMARK_GATE && t.family && !route?.passed; // not passed yet: rules, templates or people (AI-BENCH-04)
-  const models = closed ? [] : able;
+  // once a family passed, only the model(s) that passed answer it: another one never passed here, and on a single GPU
+  // it would first push the running model out (30 s or more for the customer)
+  const tested = AI.BENCHMARK_GATE && t.family && route?.passed && route.modelIds?.length ? able.filter((m) => route.modelIds.includes(m._id)) : able;
+  const models = closed ? [] : tested;
 
   // 3. cache
   const cacheable = t.cache > 0 && !opts.messages && !images.length && !opts.noCache;

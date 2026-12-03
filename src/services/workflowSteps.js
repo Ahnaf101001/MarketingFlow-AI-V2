@@ -34,7 +34,8 @@ async function tellCustomer(org, { conversationId, phone, text, template, params
 
 const STEPS = {
   /* ----- marketing ----- */
-  "accounts.check": async (org) => { const h = await S("social").checkAll(org); return { bad: [...h.pages, ...h.adAccounts, ...h.whatsapp].filter((x) => x.state !== "Connected").map((x) => ({ name: x.name, state: x.state, fix: x.fix })) }; },
+  // a demo account ("Demo") is never connected on purpose: nothing for the owner to fix
+  "accounts.check": async (org) => { const h = await S("social").checkAll(org); return { bad: [...h.pages, ...h.adAccounts, ...h.whatsapp].filter((x) => !["Connected", "Demo"].includes(x.state)).map((x) => ({ name: x.name, state: x.state, fix: x.fix })) }; },
   "accounts.notify": async (org, s) => { if (s.bad?.length) await notify(org, `${s.bad.length} connected accounts need you`, s.bad.map((b) => `${b.name}: ${b.state}`).join(", "), "accounts"); return { told: s.bad?.length || 0 }; },
   "content.plan": async (org, s) => { const b = await models.ContentBrief.findOne({ _id: s.briefId, organizationId: org }).lean(); if (!b) return { stop: true }; const days = b.from && b.to ? Math.max(1, Math.min(60, Math.round((b.to - b.from) / DAY))) : 7; const p = await S("studio").plan(org, { brandId: b.brandId, briefId: b._id, from: b.from, days, goal: b.goal || "sales", platforms: b.platforms.length ? b.platforms : ["Facebook"], language: b.language, productIds: b.productIds }); return { ideas: p.ideas.length }; },
   "content.tasks": async (org, s) => { await notify(org, "Content plan is ready", `${s.ideas} ideas are waiting for your review`, "plan"); return {}; },

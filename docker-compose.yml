@@ -101,7 +101,7 @@ services:
     container_name: mf2-ollama-models
     restart: "no"
     environment: { OLLAMA_HOST: "http://ollama:11434" }
-    entrypoint: ["/bin/sh", "-c", "ollama pull qwen3:4b && ollama pull qwen3:1.7b && ollama pull bge-m3 && ollama list"]
+    entrypoint: ["/bin/sh", "-c", "ollama pull qwen3:4b-instruct-2507-q4_K_M && ollama pull qwen3:4b && ollama pull qwen3:1.7b && ollama pull bge-m3 && ollama list"]
     networks: [ai]
     depends_on: { ollama: { condition: service_healthy } }
 

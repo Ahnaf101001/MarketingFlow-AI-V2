@@ -222,11 +222,16 @@ What changed:
   - The chat is answered from approved facts if one fits. Otherwise it is tried again after 8 s, 30 s and 90 s.
   - After the last try the customer gets a short "we will answer soon" message in their language, and staff are told. The AI is not paused.
   - A closed benchmark gate (`AI_NOT_LIVE`) is not a passing error.
-- **Models stay loaded.** In production `OLLAMA_KEEP_ALIVE=-1`. The worker loads the chat model and the embedding model again within 2 minutes after Ollama restarts (`src/ai/warm.js`, every 120 s; `AI_WARMUP=off` turns it off). `AI_FULL_GPU_MODELS` (default `qwen3:4b`) puts the whole model on the GPU: about 2.5 times faster than Ollama's own split on a 4 GB card. The deploy script waits for the model and reports where it runs.
+- **Models stay loaded.** In production `OLLAMA_KEEP_ALIVE=-1`. The worker loads the chat model and the embedding model again within 2 minutes after Ollama restarts (`src/ai/warm.js`, every 120 s; `AI_WARMUP=off` turns it off). `AI_FULL_GPU_MODELS` (default `qwen3:4b-instruct-2507-q4_K_M,qwen3:4b`) puts the whole model on the GPU: about 2.5 times faster than Ollama's own split on a 4 GB card. The deploy script waits for the model and reports where it runs.
 - **Fast answers without the model.** These come from the database or approved facts in 0.05–0.25 s:
   - greetings;
   - product, price, size, stock and category questions;
+  - colour and size questions ("Do you have black abaya in size 54?"), answered from the variants that are in stock;
+  - "what do you sell?" ("ki ki product ache?", "What types sale", "কি কি পণ্য আছে?"): the products in stock by category, with prices;
   - delivery, payment, return and product questions that one approved fact answers in the customer's language.
+- **Knowledge.** `scripts/seed-knowledge.js` adds approved facts in English, Bangla and Banglish, then rebuilds the search index of all approved facts (`--clear` removes them again).
+  - For the real workspace it only adds facts taken from its own approved facts and catalogue.
+  - The address, opening hours, fabrics and care instructions of a real shop must come from its owner (Setup → AI Training).
 - **Windows / Docker Desktop.** The other projects' containers on the same Docker share this memory. If the computer has less than 1 GB free, Docker Desktop itself can stop answering. Close what you don't need, or give WSL a fixed size in `%USERPROFILE%\.wslconfig`.
 
 **Laptop GPU heat.** Under sustained load the RTX 3050 Ti reaches 87–88 °C and slows to about 15 tokens per second, against 31–49 when cool. Start a benchmark only on a cool GPU with nothing else running (`docs/BENCHMARK.md`).

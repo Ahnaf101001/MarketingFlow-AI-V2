@@ -626,6 +626,58 @@ test("support: a kind of product lists that category with today's prices", () =>
   assert.match(categoryAnswer(list, "আবায়ার দাম কত?", true).text, /আমাদের দাম:[\s\S]*কোনটা দেখতে চান/);
 });
 
+test("support: colour and size questions are answered from the variants, a catalogue question lists what is in stock", async () => {
+  const agent = require("../src/services/agent");
+  const { normalizeText } = require("../src/lib/places");
+  const { Product } = require("../src/models");
+  assert.equal(agent.askedColour(normalizeText("Do you have black abaya in size 54?")).en, "black");
+  assert.equal(agent.askedColour(normalizeText("কালো আবায়া আছে?")).en, "black");
+  assert.equal(agent.askedColour(normalizeText("abaya ache?")), null);
+  assert.equal(agent.askedSize("Do you have black abaya in size 54?"), "54");
+  assert.equal(agent.askedSize("54 size ache?"), "54");
+  assert.equal(agent.askedSize("সাইজ ৫২ হবে?"), "52");
+  assert.equal(agent.askedSize("size M ache"), "m");
+  assert.equal(agent.askedSize("price 1250 size?"), null); // a price is no size
+  assert.equal(agent.askedSize("I'm looking for an abaya"), null);
+  const v = (name, available) => ({ _id: name, name, price: null, available });
+  const list = [
+    { _id: "a", name: "AFIYA ABAYA", price: 1250, variants: [v("কালো / 52", 5), v("কালো / 54", 3), v("নেভি / 54", 0)] },
+    { _id: "b", name: "Queen Abaya", price: 1000, variants: [v("কালো / 54", 0), v("কালো / 56", 2)] },
+  ];
+  const yes = agent.variantAnswer(list, agent.askedColour(normalizeText("black abaya size 54")), "54", "Do you have black abaya in size 54?");
+  assert.match(yes.text, /^Yes! black, size 54 is in stock:\n• AFIYA ABAYA: ৳1,250 \(কালো \/ 54\)/); assert.deepEqual(yes.productIds, ["a"]);
+  const no = agent.variantAnswer(list, agent.askedColour(normalizeText("navy")), "54", "navy 54 size ache?");
+  assert.match(no.text, /^Dukkhito, navy, size 54 ekhon stock e nei\.\nStock e ache: কালো \/ 52, কালো \/ 54, কালো \/ 56/);
+  assert.equal(agent.variantAnswer([{ _id: "c", name: "Hijab", price: 450, variants: [v("Default", 9)] }], agent.askedColour(normalizeText("black")), null, "black hijab ache?"), null); // variants say no colour: nothing guessed
+
+  for (const q of ["Assalamu alaikum, ki ki product ache?", "What types sale", "what products do you sell?", "show me your collection", "কি কি পণ্য আছে?", "apnader ki ki ache?"]) assert.ok(agent.CATALOG_ASK.test(q), q);
+  const real = Product.find;
+  Product.find = () => ({ sort: () => ({ lean: async () => [
+    { _id: "a", name: "AFIYA ABAYA", category: "abaya", price: 1250, variants: [v("কালো / 52", 5)] },
+    { _id: "h", name: "জিপার রেডি হিজাব", category: "hijab", price: 600, offer: { kind: "amount", value: 150 }, variants: [v("কালো / ফ্রি সাইজ", 9)] },
+    { _id: "x", name: "Sold Out Borka", category: "borka", price: 2000, variants: [v("কালো / 52", 0)] },
+  ] }) });
+  try {
+    const bl = await agent.catalogAnswer("org", "Assalamu alaikum, ki ki product ache?");
+    assert.match(bl.text, /^Walaikum assalam! Ekhon amader stock e ache:\nAbaya:\n• AFIYA ABAYA: ৳1,250 theke\nHijab:\n• জিপার রেডি হিজাব: ৳450 theke\nKon ta pochondo/);
+    assert.deepEqual(bl.productIds, ["a", "h"]); // out of stock is not offered
+    assert.match((await agent.catalogAnswer("org", "What types sale")).text, /^This is what we have in stock now:\nAbaya:\n• AFIYA ABAYA: from ৳1,250/);
+    assert.match((await agent.catalogAnswer("org", "কি কি পণ্য আছে?")).text, /^এখন আমাদের স্টকে আছে:\nআবায়া:\n• AFIYA ABAYA: ৳1,250 থেকে/);
+    assert.equal(await agent.catalogAnswer("org", "ki ki color ache?"), null); // the colours of a product, not the catalogue
+    assert.equal(await agent.catalogAnswer("org", "delivery charge koto?"), null);
+  } finally { Product.find = real; }
+});
+
+test("support: the shop's Bangla product names don't make a Banglish reply Bangla for the language check", () => {
+  const { withoutNames } = require("../src/services/agent");
+  const V = require("../src/ai/validate");
+  const products = [{ name: "ইকরা আবায়া", variants: [{ name: "কালো / 54" }] }, { name: "জাফরান আবায়া", variants: [] }, { name: "Queen Abaya", variants: [] }];
+  const reply = "ইকরা আবায়া ar জাফরান আবায়া duto i bhalo, কালো / 54 stock e ache. Kon ta nite chan?";
+  assert.equal(V.languageOk(reply, "banglish"), false); // as written: mostly Bangla letters
+  assert.equal(V.languageOk(withoutNames(reply, products), "banglish"), true);
+  assert.equal(V.languageOk(withoutNames("আপনি কোনটা নিতে চান? ইকরা আবায়া ভালো হবে।", products), "banglish"), false); // a Bangla reply stays Bangla
+});
+
 test("text matching: Bangla য় written as one character or as য + nukta is the same word", () => {
   const { normalizeText } = require("../src/lib/places");
   assert.equal(normalizeText("জাফরান আবায়া"), normalizeText("জাফরান আবায়া"));

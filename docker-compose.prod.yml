@@ -16,9 +16,9 @@ name: marketingflow-ai-prod
 
 x-prod-env: &prod-env
   NODE_ENV: production
-  # qwen3:4b fits a 4 GB NVIDIA card completely: 2.5x faster answers than Ollama's own split (src/config.js). Without a
+  # the 4B models (instruct and thinking) fit a 4 GB NVIDIA card completely: 2.5x faster answers than Ollama's own split (src/config.js). Without a
   # GPU the setting does nothing. Leave a model out if the card is smaller or the model bigger.
-  AI_FULL_GPU_MODELS: ${AI_FULL_GPU_MODELS:-qwen3:4b}
+  AI_FULL_GPU_MODELS: ${AI_FULL_GPU_MODELS:-qwen3:4b-instruct-2507-q4_K_M,qwen3:4b}
 
 services:
   mongo:

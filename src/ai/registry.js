@@ -9,6 +9,9 @@ const { TASKS } = require("./tasks");
 // Licences were checked for exactly these versions (AI-MOD-01). A model without a commercial licence can't be enabled.
 const APACHE = (url) => ({ name: "Apache-2.0", commercial: true, checkedBy: "seed", checkedAt: new Date("2026-11-29"), url });
 const SEED_MODELS = [
+  // the instruct variant of the same 4B model (qwen3:4b is the Thinking-2507 variant): shorter, more direct answers. In a
+  // dry run of the benchmark's support cases on the same GPU: p95 2.9 s instead of 6.8 s, 0 invented amounts (docs/BENCHMARK.md)
+  { providerKey: "ollama", name: "qwen3:4b-instruct-2507-q4_K_M", version: "qwen3-4b-instruct-2507-q4_K_M", licence: APACHE("https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"), capabilities: ["chat", "generate", "classify"], languages: ["bn", "en", "banglish"], contextLength: 6144, tier: "small", priority: 5, enabled: true, maxConcurrency: 1, timeoutMs: 120000 },
   { providerKey: "ollama", name: "qwen3:4b", version: "qwen3-4b-q4_K_M", licence: APACHE("https://huggingface.co/Qwen/Qwen3-4B"), capabilities: ["chat", "generate", "classify"], languages: ["bn", "en", "banglish"], contextLength: 6144, tier: "small", priority: 10, enabled: true, maxConcurrency: 1, timeoutMs: 120000 },
   { providerKey: "ollama", name: "qwen3:1.7b", version: "qwen3-1.7b-q4_K_M", licence: APACHE("https://huggingface.co/Qwen/Qwen3-1.7B"), capabilities: ["chat", "generate", "classify"], languages: ["en", "banglish", "bn"], contextLength: 6144, tier: "small", priority: 20, enabled: true, maxConcurrency: 1, timeoutMs: 90000 },
   { providerKey: "ollama", name: "bge-m3", version: "bge-m3-567m", licence: { name: "MIT", commercial: true, checkedBy: "seed", checkedAt: new Date("2026-11-29"), url: "https://huggingface.co/BAAI/bge-m3" }, capabilities: ["embed"], languages: ["bn", "en", "banglish"], contextLength: 8192, tier: "embed", priority: 10, enabled: true, maxConcurrency: 2, timeoutMs: 60000 },

@@ -51,7 +51,10 @@ test("every write address and every read of one record, with every id of another
   assert.ok(writes.length > 180, `only ${writes.length} write addresses`);
   const first = Object.fromEntries(Object.entries(ids)), of = (re) => Object.entries(first).find(([c]) => re.test(c))?.[1] || all[0];
   const refs = { orderId: of(/^orders$/), productId: of(/^products$/), variantId: all[0], customerId: of(/^customers$/), leadId: of(/^leadsub/), campaignId: of(/^campaigns$/), adSetId: of(/^adsets$/), adAccountId: of(/^adaccounts$/), assetId: of(/^creativeassets$/), accountIds: [of(/^socialaccounts$/)], warehouseId: of(/^warehouses$/), branchId: of(/^branches$/), brandId: of(/^brands$/), conversationId: of(/^conversations$/), paymentId: of(/^payments$/), shipmentId: of(/^shipments$/), returnId: of(/^returnrequests$/), supplierId: of(/^suppliers$/), segmentId: of(/^segments$/), contentId: of(/^contentitems$/), briefId: of(/^contentbriefs$/), clientOrgId: A.org, organizationId: A.org, org: A.org, ids: all.slice(0, 60), items: [{ productId: of(/^products$/), qty: 1 }], lines: [{ productId: of(/^products$/), qty: 1 }], name: "hacked", title: "hacked", text: "hacked", status: "cancelled", approve: true, qty: 1, change: 1, reason: "restock", amount: 1, reference: "HACK", note: "hacked", decision: "approve" };
-  const before_ = picture();
+  // shop A's own work that was already queued (a comment the worker reads, …) must be finished first: the picture is
+  // taken when it stays the same for 5 s
+  let before_ = picture();
+  for (let n = 0; n < 24; n++) { await new Promise((r) => setTimeout(r, 5000)); const again = picture(); if (JSON.stringify(again) === JSON.stringify(before_)) break; before_ = again; }
   assert.ok(Object.keys(before_).length >= 30, "shop A has records to protect");
   const jobs = [];
   for (const [m, p] of writes) { const n = (p.match(/\{/g) || []).length; if (!n) { jobs.push([m, p, p]); continue; } for (const id of all) jobs.push([m, p, p.replace(/\{\w+\}/g, id)]); }
@@ -75,6 +78,8 @@ test("every write address and every read of one record, with every id of another
   assert.deepEqual(leaks, []);
   assert.deepEqual([...crashed], []);
   const after_ = picture(), changed = Object.keys(before_).filter((k) => after_[k] !== before_[k]);
-  assert.deepEqual(changed.map((k) => `${k}\n  before ${before_[k].slice(0, 300)}\n  after  ${String(after_[k]).slice(0, 300)}`), []);
+  // the fields that changed, with their old and new value
+  const fields = (k) => { const b = JSON.parse(before_[k]), a = after_[k] ? JSON.parse(after_[k]) : {}; return [...new Set([...Object.keys(b), ...Object.keys(a)])].filter((f) => JSON.stringify(a[f]) !== JSON.stringify(b[f])).map((f) => `${f}: ${String(JSON.stringify(b[f])).slice(0, 120)} -> ${String(JSON.stringify(a[f])).slice(0, 120)}`).join("; "); };
+  assert.deepEqual(changed.map((k) => `${k}: ${fields(k)}`), []);
   assert.deepEqual(Object.keys(after_).filter((k) => !before_[k]), [], "nothing new appears in shop A");
 });

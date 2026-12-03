@@ -158,6 +158,14 @@ async function index(org, item) {
   const e = await gateway.embed(org, texts);
   await KnowledgeChunk.insertMany(texts.map((text, i) => ({ organizationId: org, itemId: item._id, text: parts[i].trim(), vector: e?.vectors[i] || [], model: e?.model || "", terms: terms(`${item.topic} ${text}`), lsh: vix.bucketsOf(e?.vectors[i]) })));
 }
+// Builds the search index (embeddings + words) of every approved fact again, e.g. after a change of the embedding model.
+// Who approved what and when stays as it is.
+async function reindex(org) {
+  const items = await KnowledgeItem.find({ organizationId: org, status: "approved" });
+  for (const item of items) await index(org, item);
+  await gateway.invalidate(org, "knowledge", "support");
+  return items.length;
+}
 async function approve(org, id, user) {
   const item = await KnowledgeItem.findOne({ _id: id, organizationId: org });
   if (!item) throw fail(404, "Fact not found");
@@ -237,4 +245,4 @@ async function syncDue() {
   for (const i of old) await runTenant(i.organizationId, async () => { await KnowledgeItem.updateOne({ _id: i._id, organizationId: i.organizationId }, { status: "outdated" }); await notify(i.organizationId, "A fact is outdated", i.text.slice(0, 120), "knowledge"); });
 }
 
-module.exports = { TOPICS, sync, extract, findConflicts, numbersDisagree: (a, b) => disagree(factNumbers(a), factNumbers(b)), approve, reject, save, resolveConflict, search, syncDue, fileText, topicOf, orgName: (org) => Organization.findById(org).select("name").lean() };
+module.exports = { TOPICS, sync, extract, findConflicts, reindex, numbersDisagree: (a, b) => disagree(factNumbers(a), factNumbers(b)), approve, reject, save, resolveConflict, search, syncDue, fileText, topicOf, orgName: (org) => Organization.findById(org).select("name").lean() };

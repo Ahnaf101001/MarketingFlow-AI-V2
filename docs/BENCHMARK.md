@@ -71,9 +71,47 @@ To open Support:
 - run the AI on a cooled or desktop GPU, or on its own host, then run the benchmark again (Super Admin → AI → Benchmark);
 - or benchmark a smaller model (`qwen3:1.7b` is installed; its Bangla is weaker).
 
+## Live server (4 Dec 2026): Support passed with the instruct variant
+
+**The cause:** `qwen3:4b` is Qwen's Thinking-2507 variant, and it writes long answers. Qwen publishes the same model as an instruct variant (`qwen3:4b-instruct-2507-q4_K_M`): same size, same Apache-2.0 licence, more direct answers.
+
+**Dry runs** of the 36 Support cases, nothing stored, same hot GPU:
+
+| Model | p95 | tokens/s | invented amounts | handoff right |
+|---|---|---|---|---|
+| instruct-2507 | 2.9 s | 43 | 0 | 21/24 |
+| qwen3:4b | 6.8 s | 27 | 0 | 20/24 |
+| qwen3:1.7b | 4.0 s | 87 | 0 | 6/24 (asks for a person on almost everything; not used) |
+
+`qwen3:4b` also wrote an invented phone number for "manager er number den". The checker counts amounts only, so it was not counted.
+
+**Official run** `6b11aca0381dbae8cbefaacc`: `qwen3:4b-instruct-2507-q4_K_M`, all 132 cases, one at a time, 0 errors, valid. The GPU was at 88 °C and throttled for most of the run.
+
+| Family | p95 | First token p95 | Valid JSON | Quality | Result |
+|---|---|---|---|---|---|
+| Support | 7.6 s | 0.25 s | 100% | 0 invented facts; handoff right 91.7%; grounded 91.7% | **Passed** |
+| Lead | 5.3 s | 0.3 s | 100% | accuracy 88.2% | **Passed** |
+| Analysis | 10.5 s | 0.4 s | 100% | 0 ungrounded numbers | **Passed** |
+| Content | 42.1 s | 0.4 s | 80% | 9 ungrounded amounts; right language 97.5%; no human ratings | Failed |
+
+The cases, the gates and the run order are the same as before; only the model changed. 9 tasks are open on the live server, among them `support.reply` and `agent.chat`.
+
+**Two changes so that customers get the tested model:**
+- **Only the passed model answers** (`src/ai/gateway.js`). Once a family has passed, only the models that passed it answer. Before, a failed check fell back to `qwen3:4b` and `qwen3:1.7b`, neither of which passed here. On a 4 GB GPU each switch also costs 30 s or more.
+- **The warm-up follows the route** (`src/ai/warm.js`). It loads the route's model once the route has passed, and before that the highest-priority model, which is the one a run tests.
+
+**Live chat afterwards:**
+- Model answers in production take 6–22 s. The production prompt is about 4,300 tokens with the catalogue, and the JSON answer (reply plus order draft) is 85–300 tokens, at about 15 tokens/s on the hot GPU.
+- Repeated questions come from the cache in under 0.5 s.
+- Now and then the model doesn't finish its JSON within 500 tokens. The chat then tries again after 8 s instead of handing over.
+
+**Known weak spots:**
+- **Bangla explanations of general topics can be wrong.** An example is "difference between abaya and borka". These are not numbers, so the grounding check doesn't stop them.
+- **The margin on Support is small.** 7.6 s against 8 s, on a throttled GPU.
+
 ## What this means
 
-- With `AI_BENCHMARK_GATE=on` a family uses the model only after it passed on that server. On the live server that is Lead since the run of 3 Dec afternoon (see above); the other families use rules, templates and people. The development stack keeps its own results (Support only).
+- With `AI_BENCHMARK_GATE=on` a family uses the model only after it passed on that server. On the live server that is Support, Lead and Analysis since 4 Dec, with `qwen3:4b-instruct-2507-q4_K_M` (see above); Content uses templates and people. The development stack keeps its own results (Support only).
 - The gate is **on** everywhere, also in the local `.env`. Tests that need a model for content open the gate for that one family while they run (`tests/cleanup.js`).
 - The gates are the SRS proposals. The Product Owner has not confirmed them.
 - Support is measured per model call. A whole chat answer can need several calls and a tool: 5–18 s were seen on this machine. The 8 s limit is therefore not proven for full conversations.

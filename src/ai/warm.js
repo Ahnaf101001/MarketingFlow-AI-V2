@@ -13,7 +13,10 @@ async function warmOnce() {
   const done = [];
   try {
     const [chat, embed] = await Promise.all([registry.candidates("support.reply", "chat"), registry.candidates("embed", "embed")]);
-    for (const [m, isEmbed] of [[chat.models[0], false], [embed.models[0], true]]) {
+    // a route that passed the benchmark names its model; before that, the first model by priority (the one a benchmark
+    // run tests: loading another one would push it out of the GPU in the middle of the run)
+    const top = chat.route?.passed ? chat.models[0] : [...chat.models].sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99))[0];
+    for (const [m, isEmbed] of [[top, false], [embed.models[0], true]]) {
       if (!m?.adapter?.warm) continue; // only Ollama needs this; vLLM and llama.cpp keep their model loaded
       const loaded = await m.adapter.loaded().catch(() => null);
       if (!loaded || loaded.includes(m.name.replace(/:latest$/, ""))) continue;
