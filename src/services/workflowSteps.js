@@ -7,6 +7,7 @@ const { Order, Product, Conversation, Cart, Customer, Approval, Supplier, Purcha
 const { notify } = require("../lib/notify");
 const { taka, DAY } = require("../lib/utils");
 const { nextNumber } = require("../lib/tx");
+const { isIntro } = require("../lib/intro");
 const gateway = require("../ai/gateway");
 const V = require("../ai/validate");
 const { PUBLIC_BASE_URL } = require("../config");
@@ -177,7 +178,7 @@ const STEPS = {
     const k = await S("knowledge").search(org, last?.text || "");
     const agent = S("agent");
     const facts = await agent.liveFacts(org, last?.text || "");
-    return { question: last?.text || "", facts: k.facts.map((f) => f.text), aiUser: `SHOP FACTS (approved):\n${k.facts.map((f) => `- ${f.text}`).join("\n") || "(none)"}\n\nLIVE PRICES AND STOCK:\n${facts.text || "(none)"}\n\nCHAT:\n${conv.messages.filter((m) => m.from !== "system" && !(m.from === "ai" && /AI সহকারী/.test(m.text || ""))).slice(-8).map((m) => `${m.from === "customer" ? "CUSTOMER" : "YOU"}: ${m.text}`).join("\n")}\n\n${V.untrusted(last?.text || "", "customer message")}` };
+    return { question: last?.text || "", facts: k.facts.map((f) => f.text), aiUser: `SHOP FACTS (approved):\n${k.facts.map((f) => `- ${f.text}`).join("\n") || "(none)"}\n\nLIVE PRICES AND STOCK:\n${facts.text || "(none)"}\n\nCHAT:\n${conv.messages.filter((m) => m.from !== "system" && !isIntro(m)).slice(-8).map((m) => `${m.from === "customer" ? "CUSTOMER" : "YOU"}: ${m.text}`).join("\n")}\n\n${V.untrusted(last?.text || "", "customer message")}` };
   },
   "support.answer": async (org, s) => {
     const conv = await Conversation.findOne({ _id: s.conversationId, organizationId: org });

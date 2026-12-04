@@ -79,7 +79,7 @@ test("AI lanes: comment, lead, report and the support agent use the gateway", as
   // what the customer reads is an answer, not the model's thoughts or JSON
   const said = (await call("GET", `/api/inbox/${chat.conversationId}`)).messages.filter((m) => m.from === "ai").map((m) => m.text).at(-1);
   console.log(`    customer reads: ${said.replace(/\n/g, " ").slice(0, 140)}`);
-  assert.ok(!/AI সহকারী/.test(said), "not the greeting again");
+  assert.ok(!/AI সহকারী|AI assistant/.test(said), "not the greeting again");
   assert.ok(said.length < 700 && !/the user|the customer (is|has|said)|let's break|needsHuman|I (need|should) to/i.test(said), said);
   const b = await call("GET", "/api/billing");
   assert.ok(b.usage.some((u) => u._id === "self_hosted"));

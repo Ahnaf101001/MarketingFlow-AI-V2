@@ -8,6 +8,7 @@ const { SocialAccount, Organization } = require("../models");
 const { handle, fail } = require("../lib/errors");
 const { graph, graphAll, isDemo } = require("../lib/graph");
 const { encrypt, decrypt } = require("../lib/crypto");
+const { pictureOf } = require("../lib/pagePicture");
 const { currentUser } = require("../middleware/auth");
 const { META, TOKEN_ENC_KEY, PUBLIC_BASE_URL } = require("../config");
 const metaApp = require("../services/metaApp");
@@ -38,7 +39,7 @@ function readState(state) {
   return Date.now() - Number(at) < 15 * 60e3 ? { org, mode } : null; // valid for 15 minutes
 }
 
-const publicView = (a) => ({ health: a.health, capabilities: a.capabilities, connectedBy: a.connectedBy, category: a.category, lastError: a.lastError, _id: a._id, platform: a.platform, pageId: a.pageId, accountId: a.accountId, accountName: a.accountName, pictureUrl: a.pictureUrl, status: a.status, statusNote: a.statusNote, webhooksOn: a.webhooksOn, lastWebhookAt: a.lastWebhookAt });
+const publicView = (a) => ({ health: a.health, capabilities: a.capabilities, connectedBy: a.connectedBy, category: a.category, lastError: a.lastError, _id: a._id, platform: a.platform, pageId: a.pageId, accountId: a.accountId, accountName: a.accountName, pictureUrl: pictureOf(a), status: a.status, statusNote: a.statusNote, webhooksOn: a.webhooksOn, lastWebhookAt: a.lastWebhookAt });
 
 // Tells Meta to send this Page's messages and comments to our /webhooks/meta
 async function turnOnWebhooks(page, pageToken) {

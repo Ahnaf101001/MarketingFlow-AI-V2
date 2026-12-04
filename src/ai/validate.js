@@ -98,32 +98,53 @@ function inject(text, values) {
 }
 
 // FR-COM-AR-02: prices and stock in a model answer are written by code, not by the model.
-// In every sentence that names exactly one product, each amount of money becomes that product's live price (or price range)
-// and each stock figure becomes its live stock. products: [{ names: [..], prices: [n..], stock: n | "available" }]
-const NUM = "[0-9০-৯][0-9০-৯,]*(?:\\.[0-9০-৯]+)?";
-const MONEY_RE = new RegExp(`(৳|tk\\.?|bdt)(\\s*)(${NUM})|(${NUM})(\\s*)(taka|tk\\b|টাকা|৳|bdt)`, "gi");
-const STOCK_RE = new RegExp(`(${NUM})(\\s*)(pcs?\\b|pieces?\\b|units?\\b|left\\b|in stock|available|পিস|টি আছে|টা আছে)|(stock(?: is|:)?|স্টকে|only)(\\s*)(${NUM})`, "gi");
+// Each amount of money belongs to the product named just before it in the same sentence (in a sentence without any
+// product name: the one named in the sentence before). It becomes that product's live price (or price range). A range the
+// model wrote ("৳1,250–৳1,500") is one amount: kept when both ends are live prices, else replaced as a whole, so a live
+// range never collides with a number of the model. Two products named before one amount: nothing is guessed.
+// products: [{ names: [..], prices: [n..], stock: n | "available" }]
+const NUM = /[0-9০-৯](?:[0-9০-৯]|,(?=[0-9০-৯]))*(?:\.[0-9০-৯]+)?/.source; // "1,250," ends before the comma
+const SIGN = /৳|tk\.?|bdt/.source, UNIT = /taka|tk\b|টাকা|৳|bdt/.source, DASH = /\s*(?:–|—|-|to)\s*/.source, SP = /\s*/.source;
+const MONEY_RE = new RegExp(`(${SIGN})(${SP})(${NUM})(?:${DASH}(?:${SIGN})?${SP}(${NUM}))?|(${NUM})(?:${DASH}(${NUM}))?(${SP})(${UNIT})`, "gi");
+const STOCK_RE = new RegExp(`(${NUM})(${SP})(${/pcs?\b|pieces?\b|units?\b|left\b|in stock|available|পিস|টি আছে|টা আছে/.source})|(${/stock(?: is|:)?|স্টকে|only/.source})(${SP})(${NUM})`, "gi");
 const asNumber = (s) => Number(digits(s).replace(/,/g, ""));
 const plainName = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+const grouped = (n) => Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 });
+const escapeRe = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const NOT_LETTER = /[^\p{L}\p{M}\p{N}]+/.source;
+const nameRe = (k) => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${k.split(" ").map(escapeRe).join(NOT_LETTER)}`, "giu");
+const FEE_NEAR = /deliver|shipping|charge|fee|cod|ডেলিভারি|চার্জ|খরচ|discount|off\b|ছাড়/i;
 function liveNumbers(text, products = []) {
   let fixed = 0, last = null;
-  const named = products.map((p) => ({ ...p, keys: (p.names || []).map(plainName).filter((n) => n.length > 2) })).filter((p) => p.keys.length);
+  const named = products.map((p) => ({ ...p, res: (p.names || []).map(plainName).filter((n) => n.length > 2).map(nameRe), prices: [...new Set((p.prices || []).map(Number))].sort((a, b) => a - b) })).filter((p) => p.res.length);
   const out = String(text || "").split(/((?<=[.!?।\n])\s*)/).map((sentence) => {
-    const low = ` ${plainName(sentence)} `;
-    const hits = named.filter((p) => p.keys.some((k) => low.includes(` ${k} `) || low.includes(` ${k}`)));
-    // a sentence without a product name still talks about the one named just before ("Only 9 left.")
-    if (hits.length > 1) last = null; else if (hits.length === 1) last = hits[0];
-    if (hits.length > 1 || !last) return sentence;
-    const p = last, prices = [...new Set((p.prices || []).map(Number))].sort((a, b) => a - b);
-    const shown = prices.length > 1 ? `${prices[0]}–${prices[prices.length - 1]}` : String(prices[0] ?? "");
-    let s = sentence.replace(MONEY_RE, (m, sign, sp, n1, n2, sp2, unit, at) => {
-      const n = asNumber(n1 ?? n2);
-      if (!prices.length || prices.includes(n)) return m;
-      if (/deliver|shipping|charge|fee|cod|ডেলিভারি|চার্জ|খরচ|discount|off\b|ছাড়/i.test(sentence.slice(Math.max(0, at - 12), at).split(/[,;।]/).pop() + " " + sentence.slice(at + m.length).split(/[,;।]/)[0].slice(0, 12))) return m; // a fee or a discount, not the price
+    const marks = []; // where each product is named in this sentence
+    for (const p of named) for (const re of p.res) for (const m of sentence.matchAll(re)) marks.push({ at: m.index, p });
+    const inSentence = new Set(marks.map((m) => m.p));
+    const carried = inSentence.size ? null : last;
+    if (inSentence.size > 1) last = null; else if (inSentence.size === 1) last = marks[0].p;
+    // the product an amount at position `at` belongs to: the one named since the amount before it (one only), else the same as before
+    const walk = () => { let from = 0, owner = carried; return (at) => { const between = new Set(marks.filter((m) => m.at >= from && m.at < at).map((m) => m.p)); if (between.size > 1) owner = null; else if (between.size === 1) owner = [...between][0]; from = at; return owner; }; };
+    let ownerAt = walk();
+    let s = sentence.replace(MONEY_RE, (m, sign, sp, a1, b1, a2, b2, sp2, unit, at) => {
+      const p = ownerAt(at);
+      if (!p || !p.prices.length) return m;
+      const ends = [a1 ?? a2, b1 ?? b2].filter((x) => x !== undefined).map(asNumber);
+      if (ends.every((n) => p.prices.includes(n))) return m;
+      const around = sentence.slice(Math.max(0, at - 12), at).split(/[,;।]/).pop() + " " + sentence.slice(at + m.length).split(/[,;।]/)[0].slice(0, 12);
+      if (FEE_NEAR.test(around)) return m; // a fee or a discount, not the price
       fixed++;
-      return sign ? `${sign}${sp}${shown}` : `${shown}${sp2}${unit}`;
+      const lo = p.prices[0], hi = p.prices[p.prices.length - 1];
+      if (sign) return lo === hi ? `${sign}${sp}${grouped(lo)}` : `${sign}${sp}${grouped(lo)} – ${sign}${grouped(hi)}`;
+      return lo === hi ? `${grouped(lo)}${sp2}${unit}` : `${grouped(lo)}–${grouped(hi)}${sp2}${unit}`;
     });
-    if (p.stock !== undefined && p.stock !== null) s = s.replace(STOCK_RE, (m, n1, sp, unit, word, sp2, n2) => {
+    // stock figures: positions are looked up in the original sentence's names again (the text above may have moved)
+    marks.length = 0;
+    for (const p of named) for (const re of p.res) for (const m of s.matchAll(re)) marks.push({ at: m.index, p });
+    ownerAt = walk();
+    s = s.replace(STOCK_RE, (m, n1, sp, unit, word, sp2, n2, at) => {
+      const p = ownerAt(at);
+      if (!p || p.stock === undefined || p.stock === null) return m;
       const n = asNumber(n1 ?? n2), live = p.stock === "available" ? null : Number(p.stock);
       if (live === null || n === live) return m;
       fixed++;

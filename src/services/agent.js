@@ -28,7 +28,7 @@ const { emit } = require("../platform/events");
 const { findZone, canonicalDistrict, normalizeText, DEFAULT_ZONES } = require("../lib/places");
 const { normalizePhone, isValidPhone, taka } = require("../lib/utils");
 const { notify } = require("../lib/notify");
-const { introText, fillIntro } = require("../lib/intro");
+const { introText, fillIntro, isIntro } = require("../lib/intro");
 const { priceOf, fullPriceOf } = require("./stock");
 const { activeOffer, offerLabel } = require("../lib/offer");
 const { createOrder, findPromotion } = require("./orders");
@@ -88,7 +88,7 @@ function productLines(products, full = new Set(), tight = false, tz = undefined)
       const prices = [...new Set(p.variants.map((v) => priceOf(p, v)))].sort((a, b) => a - b);
       const short = opts.length ? optionLine(opts.map((v) => ({ name: v.name, price: priceOf(p, v) }))) || opts.slice(0, 8).map((v) => v.name).join(", ") + (opts.length > 8 ? "…" : "") : "";
       const about = [...(p.info || []).filter((i) => i.value).map((i) => (i.label ? `${i.label}: ${i.value}` : i.value)), p.description, p.storeText].filter(Boolean).join("; ").replace(/\s+/g, " ").slice(0, tight ? 0 : 70);
-      return `${p._id} | ${p.name}${p.nameBn ? " / " + p.nameBn : ""} | ${prices.length > 1 ? `${taka(prices[0])}–${taka(prices.at(-1))}` : taka(prices[0])}${offer ? " (OFFER)" : ""}${short ? ` | options (summary): ${short}` : ""} | ${inStock ? "in stock" : "OUT OF STOCK"}${about ? ` | about: ${about}` : ""} | photo: ${p.imageUrl ? "yes" : "no"}`;
+      return `${p._id} | ${p.name}${p.nameBn ? " / " + p.nameBn : ""} | ${prices.length > 1 ? `${taka(prices[0])} – ${taka(prices.at(-1))}` : taka(prices[0])}${offer ? " (OFFER)" : ""}${short ? ` | options (summary): ${short}` : ""} | ${inStock ? "in stock" : "OUT OF STOCK"}${about ? ` | about: ${about}` : ""} | photo: ${p.imageUrl ? "yes" : "no"}`;
     }
     const variants = p.variants.map((v) => `${v._id}=${v.name} ${priceText(v)} ${stockText(v)}`).join("; ");
     const offerText = offer ? ` | OFFER: ${offerLabel(offer)}${offer.until ? ` until ${new Date(offer.until).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: tz })}` : ""}` : "";
@@ -211,7 +211,6 @@ const tokensOf = (s) => Math.ceil(String(s).replace(/[^\x00-\x7F]/g, "").length 
 const PROMPT_TOKENS = Number(process.env.AI_PROMPT_TOKENS) || 4200; // the model's context, minus the answer
 
 async function askAgent(org, settings, conv, latestText, history = { orders: [], known: null }, introSent = false, tight = false) {
-  const isIntro = (m) => m.from === "ai" && /AI সহকারী/.test(m.text || ""); // the greeting is not part of the conversation
   const photoNote = (m) => m.from === "system" && /^📷 AI saw:/.test(m.text || "");
   const recent = conv.messages.filter((m) => m.from === "customer" || photoNote(m)).slice(-6).map((m) => m.text).join(" ");
   const k = await knowledgeFor(org, settings, `${recent} ${latestText}`, conv.draft, conv.lastProductIds, tight);
@@ -226,7 +225,9 @@ async function askAgent(org, settings, conv, latestText, history = { orders: [],
 Reply in the customer's language and script (Bangla, Banglish or English). Short and warm, max 3-4 lines. Tone: ${settings.ai.tone}.
 RULES
 - Answer the customer's latest message directly, with the facts below. Don't start with a greeting.
-- Use ONLY the business info and PRODUCTS below. Never invent prices, stock, discounts, delivery times or policies. If you don't know, say you'll check with the team and set needsHuman=true.
+- Use ONLY the business info and PRODUCTS below. Never invent prices, stock, discounts, delivery times or policies. If the facts really don't answer it, say you'll check with the team and set needsHuman=true.
+- Be helpful first: questions about fabric, fit, which size, comparisons or what suits an occasion are answered from the product details and facts, in your own friendly words. A person is the last resort, not the answer to a normal question.
+- Prices: write them exactly as PRODUCTS shows them (৳1,250 or ৳1,000 – ৳1,250), once per product. Never write "and so on", "etc." or "ইত্যাদি": name each product you mention with its price, or ask which one they want.
 - To take an order you need: product (exact productId), the variantId when the product has several sizes/colours, quantity, name, phone (01XXXXXXXXX), full address with area, and district (one of Bangladesh's 64 districts).
 - Ask only for what is missing, one or two things at a time.
 - If something is OUT OF STOCK, say so and suggest an in-stock alternative.
@@ -234,7 +235,7 @@ RULES
 - When SUGGESTIONS are given and the customer asks what to buy, offer only those, with their prices.
 - Never offer discounts, free delivery or gifts unless the business info says so. Products marked OFFER already show their sale price: tell the customer about the offer and quote that price. Never give any other discount. Never calculate totals: the system sends the exact total.
 - When everything is collected set readyToConfirm=true and reply with one short line in the customer's language saying the summary is below (e.g. "অর্ডারের সামারি নিচে দিলাম 👇"). Never say the order is placed.
-- needsHuman=true for complaints, refunds, damaged items, angry customers, wholesale bargaining, or when unsure.
+- needsHuman=true only for complaints, refunds, damaged items, angry customers, wholesale bargaining, a request for a person, or a question the facts can't answer.
 - "draft" must always contain the FULL draft (keep known values, add new ones).
 - confidence: 0-100, how sure you are that your reply is correct.
 - When asking which size/colour/option, just ask: the system shows the options as buttons.
@@ -261,7 +262,7 @@ Return JSON only: ${ANSWER_SHAPE}`;
   const line = (x) => `${x.name} ${taka(x.price)} (productId ${x._id})`;
   const suggestions = picks && (picks.matches.length || picks.crossSell.length || picks.upsell.length) ? `SUGGESTIONS (chosen by rules, in stock): ${[...new Set([...picks.crossSell, ...picks.matches, ...picks.upsell].map(line))].slice(0, 6).join("; ")}` : "";
   const facts = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org))].join("\n"); // what an answer may be based on
-  const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHANNEL: ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}${introSent ? ". A greeting that says you are the shop's AI assistant was just sent: do not greet or introduce yourself again, answer the message directly" : ""}`, `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`, replyLanguage(latestText)].filter(Boolean).join("\n\n");
+  const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHANNEL: ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}${introSent ? ". This is your first answer in this chat: do not introduce yourself, answer the question directly (a short salam back is fine if they gave one)" : ""}`, `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`, replyLanguage(latestText)].filter(Boolean).join("\n\n");
   // Too big for the AI plan's limit: the same question, shorter (fewer products, shorter chat)
   if (!tight && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, true);
   // 500 tokens: a 3-4 line reply plus the draft JSON. More only lets a confused answer ramble for 30 s before it is refused.
@@ -532,7 +533,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     gateway.ruleAnswer(org, "support.reply");
     const intro = !conv.messages.some((m) => m.from === "ai" || m.from === "agent") && settings.ai.introOn !== false;
     const example = intro ? await Product.findOne({ organizationId: org, archived: { $ne: true } }).select("name").sort({ updatedAt: -1 }).lean() : null;
-    const m = await messenger.reply(org, conv, "ai", intro ? fillIntro(introText(settings.ai), settings.name, example?.name) : greetingReply(ownWords));
+    const m = await messenger.reply(org, conv, "ai", intro ? fillIntro(introText(settings.ai, greetingLanguage(ownWords), SALAM.test(ownWords)), settings.name, example?.name) : greetingReply(ownWords));
     m.meta = { via: "greeting", intent: "greeting", confidence: 100 };
     conv.slaDueAt = null;
     return;
@@ -547,8 +548,18 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (d.status !== "awaiting_confirm") {
     const canned = await support.cannedAnswer(org, ownWords);
     if (canned) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", canned.answer); m.meta = { via: "quick answer", id: canned._id }; return; }
-    const direct = (await directAnswer(org, settings, ownWords, d)) || (!(d.items || []).length && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
-    if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; return; }
+    const empty = !(d.items || []).length;
+    const direct = (empty && (await priceListAnswer(org, conv, ownWords))) || (await directAnswer(org, settings, ownWords, d)) || (empty && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
+    // "Queen Abaya er size ki ki ache ar Dhaka er baire delivery charge koto?": the product part from the database, the
+    // delivery / payment / returns part from the shop's approved fact. No fact for that part: the model answers it all.
+    if (direct?.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(ownWords))) {
+      const rest = direct.named.reduce((s, n) => s.split(new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join(" "), ownWords);
+      const faq = await faqAnswer(org, rest.replace(/\b(size|saiz|colou?r|stock)\b|সাইজ|কালার|স্টক/gi, " "), { only: ["delivery", "payment", "returns"] });
+      if (faq) direct.text = `${direct.text}\n\n${faq.text}`;
+      else direct.partial = true;
+    }
+    if (direct?.partial) { /* half an answer is no answer: the model answers the whole question */ }
+    else if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; return; }
     // A usual question (delivery, payment, exchange, size) that an approved fact answers fully: the shop's own words
     const faq = !adFresh && !(d.items || []).length ? await faqAnswer(org, ownWords) : null;
     if (faq) {
@@ -577,7 +588,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   }
   if (settings.ai.viaN8n && d.status !== "awaiting_confirm" && !(d.items || []).length) { // the n8n AI Agent answers (it uses our gateway)
     support.watchUnanswered(org, conv).catch(() => {});
-    setImmediate(() => runTenant(org, () => emit(org, "message.needs_reply", { conversationId: conv._id })));
+    setImmediate(() => Promise.resolve(runTenant(org, () => emit(org, "message.needs_reply", { conversationId: conv._id }))).catch((e) => console.warn("n8n reply event:", e.message)));
     return;
   }
   if (!aiReady()) {
@@ -586,17 +597,13 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     return notAnsweredYet(org, conv, text, attempt, "No AI model is running", settings);
   }
 
-  // New chat: once, the AI says it is the shop's AI assistant (and how to reach a person), then answers
+  // A first message with a real question gets its answer only. The introduction ("I'm the shop's AI assistant…") is the
+  // answer to a first message that is only a greeting (above), never a second message in front of an answer.
   const firstAnswer = !conv.messages.some((m) => m.from === "ai" || m.from === "agent");
-  if (firstAnswer && settings.ai.introOn !== false) {
-    // a real product of this shop for the examples (one in stock, newest first)
-    const example = await Product.findOne({ organizationId: org, archived: { $ne: true } }).select("name").sort({ updatedAt: -1 }).lean();
-    await messenger.reply(org, conv, "ai", fillIntro(introText(settings.ai), settings.name, example?.name));
-  }
   messenger.showTyping(org, conv);
   let result;
   const history = await customerHistory(org, conv);
-  try { result = await askAgent(org, settings, conv, text, history, firstAnswer && settings.ai.introOn !== false); }
+  try { result = await askAgent(org, settings, conv, text, history, firstAnswer); }
   catch (e) {
     if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords).catch(() => false))) return;
     // A slow database or model (timeout, busy, unreachable) is no reason to give the chat to a person: try again
@@ -667,8 +674,10 @@ function isGreeting(words) {
   const parts = t.split(" ");
   return parts.every((w) => GREETING_WORDS.has(w)) && parts.some((w) => !/^(apu|apa|bhai|vai|bhaiya|vaiya|sir|madam|maam|mam|dear|there|আপু|আপা|ভাই|ভাইয়া|স্যার|ম্যাডাম)$/.test(w));
 }
+// "হাই" -> Bangla, "Assalamu alaikum" / "hi apu" -> Banglish, "hi" / "hello" -> English
+const greetingLanguage = (words) => (V.detectLanguage(words) === "bn" ? "bn" : SALAM.test(words) || /\b(apu|apa|bhai|vai|bhaiya|vaiya)\b/i.test(words) ? "banglish" : "en");
 function greetingReply(words) {
-  const salam = SALAM.test(words), lang = /\b(apu|apa|bhai|vai|bhaiya|vaiya)\b/i.test(words) ? "banglish" : V.detectLanguage(words);
+  const salam = SALAM.test(words), lang = greetingLanguage(words);
   if (lang === "bn") return `${salam ? "ওয়ালাইকুম আসসালাম" : "হ্যালো"}! 😊 কীভাবে সাহায্য করতে পারি? দাম, সাইজ, ডেলিভারি বা অর্ডার, যা জানতে চান লিখুন।`;
   if (lang === "banglish" || salam) return `${salam ? "Walaikum assalam" : "Hello"}! 😊 Ki jante chan? Dam, size, delivery ba order, je kono kichu jiggesh korun.`;
   return "Hello! 😊 How can I help you? Ask me about prices, sizes, delivery or ordering.";
@@ -702,10 +711,10 @@ const FAQ_FILLER = new Set(("a an the is are am be do does did can could would s
   "inside outside within city dhaka dhakar baire bahire moddhe vitore koto kotodin din diner dine kobe pabo pab pabe kemon ki kii kivabe " +
   "ache achhe ase ache? jabe jay jai korte kora kori korbo korben parbo parben dite dibo diben dewa deya chai chaile hobe hoy amar amake " +
   "apnar apnader apnara ekta ar r o na ki? policy? taka tk abaya abayas borka burka hijab product products item order lage lagbe lagey lagay pathan pathaben").split(/\s+/));
-async function faqAnswer(org, words) {
+async function faqAnswer(org, words, { only } = {}) {
   const t = String(words || "").trim();
   if (t.length < 4 || t.length > 140 || FAQ_SKIP.test(t) || V.INJECTION_SIGNS.test(t)) return null;
-  const asked = FAQ_TOPICS.filter((x) => x.ask.test(x.topic === "delivery" ? t.replace(/cash on delivery|ক্যাশ অন ডেলিভারি/gi, " ") : t)).slice(0, 2);
+  const asked = FAQ_TOPICS.filter((x) => (!only || only.includes(x.topic)) && x.ask.test(x.topic === "delivery" ? t.replace(/cash on delivery|ক্যাশ অন ডেলিভারি/gi, " ") : t)).slice(0, 2);
   if (!asked.length) return null;
   const found = await knowledge.search(org, t, { limit: 10, minScore: 0.3 }).catch(() => null);
   if (!found?.facts.length || found.conflict) return null;
@@ -752,7 +761,6 @@ async function notAnsweredYet(org, conv, text, attempt, reason, settings) {
   await messenger.reply(org, conv, "ai", WAIT_TEXT[conv.language] || WAIT_TEXT[V.detectLanguage(text)] || WAIT_TEXT.bn).catch((e) => console.warn("wait text:", e.message));
   await notify(org, `${conv.customerName} is waiting for an answer`, `The AI could not answer: ${why}`, `inbox?open=${conv._id}`).catch(() => {});
 }
-const isIntroMessage = (m) => m.from === "ai" && /AI সহকারী/.test(m.text || "");
 function retryLater(org, conv, text, attempt, ms) {
   const { _id: id, psid } = conv;
   const asked = [...(conv.messages || [])].reverse().find((m) => m.from === "customer");
@@ -761,7 +769,7 @@ function retryLater(org, conv, text, attempt, ms) {
     const fresh = await Conversation.findOne({ _id: id, organizationId: org });
     if (!fresh || fresh.aiPaused || fresh.status === "needs_human") return;
     // answered meanwhile (a person, the AI), or the customer wrote again (that message is answered on its own)
-    const later = fresh.messages.filter((m) => new Date(m.at).getTime() > askedAt && m.from !== "system" && !isIntroMessage(m));
+    const later = fresh.messages.filter((m) => new Date(m.at).getTime() > askedAt && m.from !== "system" && !isIntro(m));
     if (later.length) return;
     await handleInShop(org, fresh, text, { attempt });
     await fresh.save();
@@ -785,7 +793,7 @@ async function saveCart(org, conv, draft) {
 }
 
 // "X er dam koto?" / "X ache?" with one clear product: answered from the database, without any model
-const ASK_PRICE = /(দাম|কত টাকা|প্রাইস|\bdam\b|\bprice\b|koto taka|how much)/i;
+const ASK_PRICE = /(দাম|কত টাকা|প্রাইস|\bdam\b|\bprices?\b|koto taka|how much)/i;
 const ASK_STOCK = /(স্টক|আছে কি|পাওয়া যাবে|\bstock\b|available|\bache\b|\bachhe\b|\bdo you have\b|\bhave you got\b|\bgot any\b|\bis there\b|\bare there\b|\bpawa jabe\b|\bpaowa jabe\b)/i;
 async function directAnswer(org, settings, words, draft) {
   const t = String(words || "").trim();
@@ -806,17 +814,42 @@ async function directAnswer(org, settings, words, draft) {
   if ((colour || size) && hits.length) { const fit = variantAnswer(hits, colour, size, t); if (fit) return fit; }
   if (!named && hits.length > 1) return categoryAnswer(hits, t, price);
   if (hits.length !== 1) return null;
-  const p = hits[0];
+  return { ...productAnswer(hits[0], t, price), named: hits.map((p) => [p.name, p.nameBn]).flat().filter(Boolean) };
+}
+// One product: its price (range, offer) and the variants in stock, in the customer's language
+function productAnswer(p, t, price) {
   const prices = [...new Set(p.variants.map((v) => priceOf(p, v)))].sort((a, b) => a - b);
   const offer = activeOffer(p);
   const open = p.variants.filter((v) => p.alwaysAvailable || v.available > 0);
-  const names = open.filter((v) => v.name !== "Default").map((v) => v.name).slice(0, 8).join(", ");
-  const en = V.detectLanguage(t) === "en";
+  // "size ki ki ache?": the sizes in stock ("50, 52, 54"), not every variant name ("কালো / 50 + ম্যাচিং হিজাব সহ")
+  const sizes = /\bsizes?\b|\bsaiz\b|সাইজ|মাপ/i.test(t) ? [...new Set(open.flatMap((v) => (` ${normalizeText(v.name)} `.match(new RegExp(` (\\d{2}|${LETTER_SIZE}) `, "g")) || []).map((s) => s.trim().toUpperCase())))] : [];
+  const names = sizes.length ? sizes.join(", ") : open.filter((v) => v.name !== "Default").map((v) => v.name).slice(0, 8).join(", ");
   const money = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices.at(-1))}` : taka(prices[0]);
-  const bits = en
-    ? [price && `${p.name}: ${money}${offer ? ` (${offerLabel(offer)})` : ""}.`, open.length ? `In stock${names ? `: ${names}` : ""}. Would you like to order?` : "Sorry, it is out of stock right now."]
-    : [price && `${p.name} এর দাম ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}।`, open.length ? `স্টকে আছে ✅${names ? ` (${names})` : ""} অর্ডার করতে চাইলে জানাবেন 😊` : "দুঃখিত, এটি এখন স্টকে নেই 🙏"];
+  const who = price ? "" : `${p.name}: `; // without the price line, the answer still says which product it is about
+  const bits = {
+    en: [price && `${p.name}: ${money}${offer ? ` (${offerLabel(offer)})` : ""}.`, open.length ? `${who}${sizes.length ? `sizes in stock: ${names}` : `In stock${names ? `: ${names}` : ""}`}. Would you like to order?` : `${who}Sorry, it is out of stock right now.`],
+    banglish: [price && `${p.name} er dam ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}.`, open.length ? `${who}${sizes.length ? `size ${names} stock e ache ✅` : `Stock e ache ✅${names ? ` (${names})` : ""}`} Order korte chaile janaben 😊` : `${who}Dukkhito, eta ekhon stock e nei 🙏`],
+    bn: [price && `${p.name} এর দাম ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}।`, open.length ? `${who}${sizes.length ? `সাইজ ${names} স্টকে আছে ✅` : `স্টকে আছে ✅${names ? ` (${names})` : ""}`} অর্ডার করতে চাইলে জানাবেন 😊` : `${who}দুঃখিত, এটি এখন স্টকে নেই 🙏`],
+  }[writtenIn(t)];
   return { text: bits.filter(Boolean).join("\n"), intent: price ? "price" : "availability", productId: p._id };
+}
+
+// "Price koto?", "dam koto?", "price list?": a price question that names nothing. The product the chat is about when there
+// is exactly one, else the price list of everything in stock (never a model guess, never "and so on").
+const PRICE_ONLY_WORDS = new Set(("price prices pricing priced dam daam damm koto kot taka tk how much what whats is are the your all list rate rates " +
+  "ki kii er r bolen bolun bolben janan janaben please plz pls bhai vai bhaiya apu apa dear sir maam madam hi hello assalamu alaikum salam " +
+  "gulo gula gulor product products item items er? দাম কত টাকা প্রাইস লিস্ট রেট গুলো গুলোর গুলির সব বলুন বলবেন জানান জানাবেন ভাই আপু কি কী প্লিজ " +
+  "পণ্য প্রোডাক্ট প্রোডাক্টের পণ্যের আসসালামু আলাইকুম সালাম").split(/\s+/));
+const priceOnly = (t) => ASK_PRICE.test(t) && normalizeText(t).trim().split(" ").every((w) => PRICE_ONLY_WORDS.has(w));
+async function priceListAnswer(org, conv, words) {
+  const t = String(words || "").trim();
+  if (!t || t.length > 60 || !priceOnly(t)) return null;
+  const ids = conv?.lastProductIds || [];
+  if (ids.length === 1) {
+    const p = await Product.findOne({ _id: ids[0], organizationId: org, archived: { $ne: true } }).lean();
+    if (p?.variants?.length) return productAnswer(p, t, true);
+  }
+  return catalogAnswer(org, t, true);
 }
 
 // The names customers use for a category, in English, Banglish and Bangla (the shop's own category name always counts)
@@ -833,15 +866,19 @@ function categoryWords(said) {
 }
 // Several products of the asked kind: each with its lowest price today (offers included) and if it is in stock
 function categoryAnswer(list, t, price) {
-  const en = V.detectLanguage(t) === "en";
+  const lang = writtenIn(t);
+  const W = {
+    en: { from: (x) => `from ${x}`, out: " (out of stock)", head: price ? "Our prices:" : "We have:", more: (n) => `…and ${n} more.`, ask: "Which one would you like to see?" },
+    banglish: { from: (x) => `${x} theke`, out: " (stock e nei)", head: price ? "Amader dam:" : "Amader ache:", more: (n) => `…aro ${n} ta ache.`, ask: "Kon ta dekhte chan? 😊" },
+    bn: { from: (x) => `${x} থেকে`, out: " (স্টকে নেই)", head: price ? "আমাদের দাম:" : "আমাদের আছে:", more: (n) => `…আরও ${n}টি আছে।`, ask: "কোনটা দেখতে চান? 😊" },
+  }[lang];
   const rows = list.slice(0, 8).map((p) => {
     const low = Math.min(...p.variants.map((v) => priceOf(p, v)));
     const open = p.alwaysAvailable || p.variants.some((v) => v.available > 0);
-    return `• ${p.name}: ${en ? "from " : ""}${taka(low)}${en ? "" : " থেকে"}${open ? "" : en ? " (out of stock)" : " (স্টকে নেই)"}`;
+    return `• ${p.name}: ${W.from(taka(low))}${open ? "" : W.out}`;
   });
-  const head = en ? (price ? "Our prices:" : "We have:") : price ? "আমাদের দাম:" : "আমাদের আছে:";
-  const more = list.length > 8 ? (en ? `\n…and ${list.length - 8} more.` : `\n…আরও ${list.length - 8}টি আছে।`) : "";
-  return { text: `${head}\n${rows.join("\n")}${more}\n${en ? "Which one would you like to see?" : "কোনটা দেখতে চান? 😊"}`, intent: price ? "price" : "availability", productIds: list.slice(0, 8).map((p) => p._id) };
+  const more = list.length > 8 ? `\n${W.more(list.length - 8)}` : "";
+  return { text: `${W.head}\n${rows.join("\n")}${more}\n${W.ask}`, intent: price ? "price" : "availability", productIds: list.slice(0, 8).map((p) => p._id) };
 }
 
 /* ---------- colours and sizes of the variants ---------- */
@@ -912,16 +949,20 @@ const categoryLabel = (c, lang) => {
   if (lang === "bn" && names) return names.find((n) => /[ঀ-৿]/.test(n)) || c;
   return String(c).replace(/_/g, " ").replace(/^\p{L}/u, (x) => x.toUpperCase());
 };
-async function catalogAnswer(org, words) {
+async function catalogAnswer(org, words, prices = false) {
   const t = String(words || "").trim();
-  if (!t || t.length > 120 || !CATALOG_ASK.test(t) || CATALOG_NOT.test(t)) return null;
+  if (!t || t.length > 120 || (!prices && (!CATALOG_ASK.test(t) || CATALOG_NOT.test(t)))) return null;
   const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).sort({ updatedAt: -1 }).lean();
   const open = all.filter((p) => p.alwaysAvailable || (p.variants || []).some((v) => v.available > 0));
   if (!open.length) return null; // nothing to show: the model or a person answers
   const lang = writtenIn(t), salam = SALAM.test(t);
   const groups = new Map();
   for (const p of open) { const c = p.category || ""; if (!groups.has(c)) groups.set(c, []); groups.get(c).push(p); }
-  const from = (p) => { const low = taka(Math.min(...p.variants.filter((v) => p.alwaysAvailable || v.available > 0).map((v) => priceOf(p, v)))); return { en: `from ${low}`, banglish: `${low} theke`, bn: `${low} থেকে` }[lang]; };
+  const from = (p) => {
+    const ps = p.variants.filter((v) => p.alwaysAvailable || v.available > 0).map((v) => priceOf(p, v)), lo = Math.min(...ps), hi = Math.max(...ps);
+    if (prices) return lo === hi ? taka(lo) : `${taka(lo)} – ${taka(hi)}`; // the price list: exact prices of what is in stock
+    return { en: `from ${taka(lo)}`, banglish: `${taka(lo)} theke`, bn: `${taka(lo)} থেকে` }[lang];
+  };
   const shown = [], lines = [];
   for (const [c, ps] of groups) {
     if (shown.length >= 10) break;
@@ -929,12 +970,16 @@ async function catalogAnswer(org, words) {
     for (const p of ps.slice(0, 10 - shown.length)) { lines.push(`• ${p.name}: ${from(p)}`); shown.push(p); }
   }
   const rest = open.length - shown.length;
-  const text = {
-    en: `${salam ? "Wa alaikumus salam! " : ""}This is what we have in stock now:\n${lines.join("\n")}${rest > 0 ? `\n…and ${rest} more.` : ""}\nWhich one do you like? Write its name and I'll tell you the sizes, colours and price.`,
-    banglish: `${salam ? "Walaikum assalam! " : ""}Ekhon amader stock e ache:\n${lines.join("\n")}${rest > 0 ? `\n…aro ${rest} ta ache.` : ""}\nKon ta pochondo? Nam likhlei size, color ar dam janiye dibo 😊`,
-    bn: `${salam ? "ওয়ালাইকুমুস সালাম! " : ""}এখন আমাদের স্টকে আছে:\n${lines.join("\n")}${rest > 0 ? `\n…আরও ${rest}টি আছে।` : ""}\nকোনটা পছন্দ? নাম লিখলেই সাইজ, কালার আর দাম জানিয়ে দেব 😊`,
-  }[lang];
-  return { text, intent: "catalogue", productIds: shown.map((p) => p._id) };
+  const head = prices
+    ? { en: "Our prices (products in stock now):", banglish: "Amader product er dam (ekhon stock e ache):", bn: "আমাদের প্রোডাক্টের দাম (এখন স্টকে আছে):" }
+    : { en: "This is what we have in stock now:", banglish: "Ekhon amader stock e ache:", bn: "এখন আমাদের স্টকে আছে:" };
+  const ask = prices
+    ? { en: "Which one would you like? Write its name and I'll send the sizes, colours and photos.", banglish: "Kon ta nite chan? Nam likhlei size, color ar chobi pathiye dibo 😊", bn: "কোনটা নিতে চান? নাম লিখলেই সাইজ, কালার আর ছবি পাঠিয়ে দেব 😊" }
+    : { en: "Which one do you like? Write its name and I'll tell you the sizes, colours and price.", banglish: "Kon ta pochondo? Nam likhlei size, color ar dam janiye dibo 😊", bn: "কোনটা পছন্দ? নাম লিখলেই সাইজ, কালার আর দাম জানিয়ে দেব 😊" };
+  const hello = salam ? { en: "Wa alaikumus salam! ", banglish: "Walaikum assalam! ", bn: "ওয়ালাইকুমুস সালাম! " }[lang] : "";
+  const more = rest > 0 ? `\n${{ en: `…and ${rest} more.`, banglish: `…aro ${rest} ta ache.`, bn: `…আরও ${rest}টি আছে।` }[lang]}` : "";
+  const text = `${hello}${head[lang]}\n${lines.join("\n")}${more}\n${ask[lang]}`;
+  return { text, intent: prices ? "price" : "catalogue", productIds: shown.map((p) => p._id) };
 }
 
 // "৩০০০ টাকার মধ্যে কী আছে?": the rule-based recommendations, word for word from the catalogue (FR-COM-SA-01)
@@ -1133,4 +1178,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, categoryAnswer };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer };

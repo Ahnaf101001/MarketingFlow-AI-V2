@@ -321,7 +321,7 @@ test("chat: the model answers from facts and never invents a price", async () =>
   const c = await A.get(`/api/inbox/${r.conversationId}`);
   const last = c.messages.filter((m) => m.from === "ai").at(-1);
   console.log(`    AI: ${String(last?.text).slice(0, 140).replace(/\n/g, " ")} [${c.status}]`);
-  assert.ok(last && (c.status === "needs_human" || !/AI সহকারী/.test(last.text)), "an answer or a handover");
+  assert.ok(last && (c.status === "needs_human" || !/AI সহকারী|AI assistant/.test(last.text)), "an answer or a handover");
   for (const n of String(last.text).match(/৳\s?[\d,]+/g) || []) assert.ok([80, 100, 130, 1250, 2000, 9000].includes(Number(n.replace(/[^\d]/g, ""))), `invented ${n}`);
 });
 

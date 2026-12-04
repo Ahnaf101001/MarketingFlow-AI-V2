@@ -228,7 +228,12 @@ What changed:
   - product, price, size, stock and category questions;
   - colour and size questions ("Do you have black abaya in size 54?"), answered from the variants that are in stock;
   - "what do you sell?" ("ki ki product ache?", "What types sale", "কি কি পণ্য আছে?"): the products in stock by category, with prices;
-  - delivery, payment, return and product questions that one approved fact answers in the customer's language.
+  - a price question that names no product ("Price koto?", "দাম কত?", "What are your prices?"): the product the chat is about, else the price list of everything in stock with exact prices;
+  - delivery, payment, return and product questions that one approved fact answers in the customer's language;
+  - a product question with a delivery, payment or return part ("Queen Abaya er size ki ki ache ar Dhaka er baire delivery charge koto?"): the product from the database plus the shop's fact. No fact for that part: the model answers the whole question.
+- **Replies match the customer's language.** Answers from the database come in Bangla, Banglish or English, matching the customer's message.
+- **The introduction only answers a greeting.** "I'm the shop's AI assistant…" is sent only when the first message is just a greeting, in the customer's language. A first message with a real question gets its answer and nothing in front of it.
+- **Prices in model answers.** Code rewrites every price the model writes to the live price. A range the model wrote ("৳1,250–৳1,500") is treated as one amount. Before 4 Dec only the second number was replaced, which gave "৳1,250–৳1000-1250".
 - **Knowledge.** `scripts/seed-knowledge.js` adds approved facts in English, Bangla and Banglish, then rebuilds the search index of all approved facts (`--clear` removes them again).
   - For the real workspace it only adds facts taken from its own approved facts and catalogue.
   - The address, opening hours, fabrics and care instructions of a real shop must come from its owner (Setup → AI Training).

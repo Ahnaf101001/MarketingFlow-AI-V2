@@ -501,8 +501,11 @@ test("branch rights: a person with branches needs a location of them", async () 
 
 test("live numbers: a price or stock the model wrote is replaced by code; fees and discounts stay", () => {
   const P = [{ names: ["Jamdani Saree"], prices: [4500], stock: 3 }, { names: ["Cotton Panjabi"], prices: [1200, 1500], stock: "available" }];
-  assert.deepEqual(V.liveNumbers("Jamdani Saree costs 4200 taka. Only 9 pcs left.", P), { text: "Jamdani Saree costs 4500 taka. Only 3 pcs left.", fixed: 2 });
-  assert.equal(V.liveNumbers("Cotton Panjabi is ৳999.", P).text, "Cotton Panjabi is ৳1200–1500.");
+  assert.deepEqual(V.liveNumbers("Jamdani Saree costs 4200 taka. Only 9 pcs left.", P), { text: "Jamdani Saree costs 4,500 taka. Only 3 pcs left.", fixed: 2 });
+  assert.equal(V.liveNumbers("Cotton Panjabi is ৳999.", P).text, "Cotton Panjabi is ৳1,200 – ৳1,500.");
+  // a range of the model is one amount: never "৳1,250–৳1200–1500" (the screenshot of 4 Dec)
+  assert.equal(V.liveNumbers("Jamdani Saree is ৳4,500, Cotton Panjabi is ৳1,250–৳1,500 and so on.", P).text, "Jamdani Saree is ৳4,500, Cotton Panjabi is ৳1,200 – ৳1,500 and so on.");
+  assert.equal(V.liveNumbers("Cotton Panjabi: ৳1,200–৳1,500.", P).fixed, 0, "a range of two live prices stays");
   assert.equal(V.liveNumbers("Jamdani Saree 4500 taka, delivery charge 120 taka.", P).fixed, 0);
   assert.equal(V.liveNumbers("Jamdani Saree or Cotton Panjabi from 999 taka.", P).fixed, 0, "two products in one sentence: nothing is guessed");
 });
@@ -665,7 +668,33 @@ test("support: colour and size questions are answered from the variants, a catal
     assert.match((await agent.catalogAnswer("org", "কি কি পণ্য আছে?")).text, /^এখন আমাদের স্টকে আছে:\nআবায়া:\n• AFIYA ABAYA: ৳1,250 থেকে/);
     assert.equal(await agent.catalogAnswer("org", "ki ki color ache?"), null); // the colours of a product, not the catalogue
     assert.equal(await agent.catalogAnswer("org", "delivery charge koto?"), null);
+    // "Price koto?" names nothing: the price list in Banglish, exact prices, no "and so on" (the screenshot of 4 Dec)
+    const pl = await agent.priceListAnswer("org", { lastProductIds: [] }, "Price koto?");
+    assert.match(pl.text, /^Amader product er dam \(ekhon stock e ache\):\nAbaya:\n• AFIYA ABAYA: ৳1,250\nHijab:\n• জিপার রেডি হিজাব: ৳450\nKon ta nite chan/);
+    assert.equal(pl.intent, "price");
+    assert.match((await agent.priceListAnswer("org", {}, "What are your prices?")).text, /^Our prices/);
+    assert.match((await agent.priceListAnswer("org", {}, "দাম কত?")).text, /^আমাদের প্রোডাক্টের দাম/);
+    assert.equal(await agent.priceListAnswer("org", {}, "Queen Abaya er dam koto?"), null, "a product is named: the product's own answer");
+    assert.equal(await agent.priceListAnswer("org", {}, "delivery charge koto?"), null);
   } finally { Product.find = real; }
+});
+
+test("first message: the introduction only for a greeting, in the customer's language; a product answer in Banglish", () => {
+  const agent = require("../src/services/agent");
+  const { introText, fillIntro, isIntro } = require("../src/lib/intro");
+  assert.equal(agent.greetingLanguage("hi"), "en");
+  assert.equal(agent.greetingLanguage("Assalamu alaikum"), "banglish");
+  assert.equal(agent.greetingLanguage("হাই"), "bn");
+  assert.match(fillIntro(introText({}, "en"), "Shop", "Queen Abaya"), /^Hello! I'm Shop's AI assistant[\s\S]*"How much is Queen Abaya\?"[\s\S]*"human"/);
+  assert.match(fillIntro(introText({}, "banglish", true), "Shop"), /^Walaikum assalam! Ami Shop-er AI assistant/);
+  assert.match(introText({}, "bn"), /^আসসালামু আলাইকুম! আমি \{shop\}-এর AI সহকারী/);
+  assert.equal(introText({ introText: "Own text" }, "en"), "Own text", "the shop's own text wins");
+  assert.ok(isIntro({ from: "ai", text: fillIntro(introText({}, "en"), "S") }) && !isIntro({ from: "customer", text: "AI assistant?" }));
+  assert.ok(agent.priceOnly("Price koto?") && agent.priceOnly("dam koto bhai?") && !agent.priceOnly("Queen Abaya price?") && !agent.priceOnly("delivery koto?"));
+  const v = (name, available, price) => ({ _id: name, name, sku: name, price, available });
+  const p = { _id: "q", name: "Queen Abaya", price: 1000, variants: [v("Black / 52", 3, 1000), v("Black / 54", 0, 1250)] };
+  assert.equal(agent.productAnswer(p, "Queen Abaya er dam koto?", true).text, "Queen Abaya er dam ৳1,000 – ৳1,250.\nStock e ache ✅ (Black / 52) Order korte chaile janaben 😊");
+  assert.match(agent.productAnswer(p, "How much is Queen Abaya?", true).text, /^Queen Abaya: ৳1,000 – ৳1,250\.\nIn stock: Black \/ 52/);
 });
 
 test("support: the shop's Bangla product names don't make a Banglish reply Bangla for the language check", () => {

@@ -17,6 +17,7 @@ const router = require("express").Router();
 const models = require("../models");
 const { User, Organization, SocialAccount, Order, Conversation, Session, MediaAsset, Counter } = models;
 const { handle, fail } = require("../lib/errors");
+const { pictureOf } = require("../lib/pagePicture");
 const { DAY } = require("../lib/utils");
 const { audit } = require("../platform/audit");
 const S = require("../services/subscriptions");
@@ -150,7 +151,7 @@ router.get("/pages", handle(async (req, res) => {
     // "silent" = connected, but Facebook sent nothing for 7 days (webhooks may be broken)
     const silent = !p.accountId.startsWith("demo-") && p.status === "active" && (!p.lastWebhookAt || new Date(p.lastWebhookAt) < new Date(Date.now() - 7 * DAY));
     return {
-      _id: p._id, platform: p.platform, pageId: p.pageId, accountId: p.accountId, accountName: p.accountName, pictureUrl: p.pictureUrl, organizationId: p.organizationId,
+      _id: p._id, platform: p.platform, pageId: p.pageId, accountId: p.accountId, accountName: p.accountName, pictureUrl: pictureOf(p), organizationId: p.organizationId,
       business: org?.name || "(deleted)", shopState: blockedReason(org) || "active", aiOn: org?.ai?.enabled !== false,
       status: p.status, statusNote: p.statusNote, health: p.health, lastError: p.lastError, lastSyncAt: p.lastSyncAt, missing: Object.entries(p.capabilities || {}).filter(([, c]) => c && c.supported && !c.ok).map(([k]) => k), webhooksOn: p.webhooksOn, lastWebhookAt: p.lastWebhookAt, connectedAt: p.createdAt,
       chats30: p.platform === "Instagram" ? chatsOf[`Instagram:${p.pageId}`] || 0 : chatsOf[`Messenger:${p.accountId}`] || 0, silent,

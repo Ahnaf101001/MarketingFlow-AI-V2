@@ -76,7 +76,7 @@ async function draw(root, justConnected) {
     <div class="card">
       <h3>Connected Page</h3>
       ${table([
-        ["Page", (a) => `<div class="row">${a.pictureUrl ? `<img src="${esc(a.pictureUrl)}" style="width:28px;height:28px;border-radius:50%">` : ""}<div><b>${esc(a.accountName)}</b><div class="small muted">${esc(a.accountId)}</div></div></div>`],
+        ["Page", (a) => `<div class="row">${a.pictureUrl ? `<img src="${esc(a.pictureUrl)}" alt="" data-onerr="remove" referrerpolicy="no-referrer" style="width:28px;height:28px;border-radius:50%">` : ""}<div><b>${esc(a.accountName)}</b><div class="small muted">${esc(a.accountId)}</div></div></div>`],
         ["Status", (a) => (a.status === "active" ? pill("Working", "green") : pill("Reconnect needed", "red")) + (a.statusNote ? `<div class="small muted">${esc(a.statusNote)}</div>` : "")],
         ["Messages & comments", (a) => (a.webhooksOn ? pill("On", "green") : pill("Off", "red"))],
         ["Last message from Facebook", (a) => (a.lastWebhookAt ? dateTime(a.lastWebhookAt) : `<span class="small muted">none yet</span>`)],
@@ -112,7 +112,7 @@ async function draw(root, justConnected) {
 // Instagram works through the Facebook Page, so this card shows only after a Page is connected
 function instagramCard(list) {
   const rows = list.map((a) => `<div class="row between ig-row">
-      <div class="row">${a.pictureUrl ? `<img src="${esc(a.pictureUrl)}" style="width:28px;height:28px;border-radius:50%">` : ""}
+      <div class="row">${a.pictureUrl ? `<img src="${esc(a.pictureUrl)}" alt="" data-onerr="remove" referrerpolicy="no-referrer" style="width:28px;height:28px;border-radius:50%">` : ""}
         <div><b>${esc(a.accountName)}</b><div class="small muted">${a.lastWebhookAt ? `Last message ${dateTime(a.lastWebhookAt)}` : "No message yet"}</div></div></div>
       <div class="row">${a.status === "active" ? pill("Working", "green") : pill("Reconnect needed", "red")}
         <button class="btn sm danger" data-action="remove" data-platform="Instagram" data-id="${a._id}">Disconnect</button></div></div>`).join("");

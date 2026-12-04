@@ -73,7 +73,7 @@ async function draw(root) {
         ["Page / Instagram", (p) => {
           const ig = p.platform === "Instagram";
           const link = ig ? `https://instagram.com/${esc(p.accountName.replace(/^@/, ""))}` : `https://facebook.com/${esc(p.accountId)}`;
-          return `<div class="row" style="flex-wrap:nowrap">${p.pictureUrl ? `<img src="${esc(p.pictureUrl)}" style="width:28px;height:28px;border-radius:50%">` : ""}<div><b>${esc(p.accountName)}</b> ${pill(ig ? "Instagram" : "Facebook", ig ? "pink" : "blue")}<div class="small muted"><a href="${link}" target="_blank" rel="noopener">${ig ? "open profile" : esc(p.accountId)}</a></div></div></div>`;
+          return `<div class="row" style="flex-wrap:nowrap">${p.pictureUrl ? `<img src="${esc(p.pictureUrl)}" alt="" data-onerr="remove" referrerpolicy="no-referrer" style="width:28px;height:28px;border-radius:50%">` : ""}<div><b>${esc(p.accountName)}</b> ${pill(ig ? "Instagram" : "Facebook", ig ? "pink" : "blue")}<div class="small muted"><a href="${link}" target="_blank" rel="noopener">${ig ? "open profile" : esc(p.accountId)}</a></div></div></div>`;
         }],
         ["Customer", (p) => `<a class="link" href="#admin-customer?id=${esc(p.organizationId)}"><b>${esc(p.business)}</b></a>${p.shopState !== "active" ? ` ${pill(p.shopState === "expired" ? "Plan ended" : "Suspended", "yellow")}` : ""}<div class="small muted">connected ${dateOnly(p.connectedAt)}</div>`],
         ["Status", statusOf],
