@@ -122,12 +122,14 @@ if [ "${DC[*]}" = "${DC[*]/no-gpu/}" ]; then
 fi
 # The development stack (mf2-*) on the same computer: both stacks together need more than Docker's 8 GB, Docker swaps,
 # and MongoDB stops answering for minutes (chats then failed with "Socket 'connect' timed out"). It is stopped, and kept
-# stopped when Docker starts again (restart policy unless-stopped). KEEP_DEV=1 leaves it alone.
+# stopped when Docker starts again: restart policy "no". "unless-stopped" was not enough: Docker Desktop on Windows
+# started the stopped mf2-* containers again after a reboot, two Ollamas fought over the 4 GB GPU and every chat answer
+# took 5-50 s. "docker compose up" in development still starts it as usual. KEEP_DEV=1 leaves it alone.
 if [ "${KEEP_DEV:-0}" != 1 ]; then
   dev=$(docker ps -a --format '{{.Names}}' | grep '^mf2-' | grep -v -e ollama-models -e n8n-init || true)
   if [ -n "$dev" ]; then
     if docker ps --format '{{.Names}}' | grep -q '^mf2-'; then echo "  … the development stack (mf2-*) is running: stopping it (it needs the same memory)"; docker stop $dev >/dev/null 2>&1; fi
-    docker update --restart unless-stopped $dev >/dev/null 2>&1
+    docker update --restart no $dev >/dev/null 2>&1
     ok "development stack stopped, and stays stopped after a restart of Docker"
   fi
 fi

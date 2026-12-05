@@ -215,7 +215,7 @@ git pull && bash scripts/deploy-live.sh            # update
 - The agent treated the database timeout like any other error and handed the chat to a person.
 
 What changed:
-- **Restart policy.** `docker-compose.yml` uses `restart: ${RESTART_POLICY:-always}`. The development `.env` sets `RESTART_POLICY=unless-stopped`, so a stopped development stack stays stopped after a restart of Docker. `deploy-live.sh` stops a running development stack before it starts the live one (`KEEP_DEV=1` keeps it running).
+- **Restart policy.** `docker-compose.yml` uses `restart: ${RESTART_POLICY:-always}`. The development `.env` sets `RESTART_POLICY=unless-stopped`, so a stopped development stack stays stopped after a restart of Docker. `deploy-live.sh` stops a running development stack before it starts the live one and sets its containers to `restart: no` (`KEEP_DEV=1` keeps it running). `unless-stopped` alone was not enough: Docker Desktop on Windows started the stopped development containers again after a reboot, two Ollamas fought over the 4 GB GPU and chat answers took 5–50 s.
 - **MongoDB pool** (`src/db.js`): 4–30 connections (`MONGO_POOL_MIN`, `MONGO_POOL_MAX`), heartbeat every 5 s, retried reads and writes, connect timeout 10 s.
 - **No handoff on passing errors** (`src/services/agent.js`, `isTransient`):
   - A database timeout, a busy model or a network error is not a reason for a person.

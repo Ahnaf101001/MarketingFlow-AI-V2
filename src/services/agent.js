@@ -466,18 +466,23 @@ async function confirmOrder(org, conv, settings) {
 // Main entry: the customer's message is already added to conv.messages. Caller saves conv.
 // options = { images: [photo links / data URLs] } when the customer sent photos
 async function handleCustomerMessage(org, conv, text, options = {}) {
-  return runTenant(org, () => handleInShop(org, conv, text, options));
+  return runTenant(org, async () => {
+    // A new person becomes a customer/lead (about five database writes) while the answer is made, not before it: the
+    // first message of a chat answered 0.3-0.7 s later only because of this. It is done before the caller saves the chat.
+    const lead = options.attempt ? null : leads.fromConversation(org, conv).catch((e) => console.warn("lead:", e.message));
+    try { return await handleInShop(org, conv, text, { ...options, lead }); } finally { await lead; }
+  });
 }
-async function handleInShop(org, conv, text, { images = [], captions = [], audios = [], shared = [], attempt = 0 } = {}) {
+async function handleInShop(org, conv, text, { images = [], captions = [], audios = [], shared = [], attempt = 0, lead = null } = {}) {
   const settings = await aiSettings(org);
   if (!attempt) { // a retry (see retryLater) answers the same message again: it was counted the first time
     conv.language = V.detectLanguage(text) === "en" && /[\u0980-\u09FF]/.test(conv.lastMessage || "") ? conv.language || "bn" : V.detectLanguage(text);
-    await leads.fromConversation(org, conv).catch((e) => console.warn("lead:", e.message));
     conv.lastCustomerAt = new Date();
     conv.unread = (conv.unread || 0) + 1;
   }
   if (conv.status === "closed") conv.status = "open";
   if (require("./crm").OPT_OUT.test(String(text || "").trim())) {
+    await lead; // the consent belongs to the customer record
     const address = conv.channel === "WhatsApp" ? conv.psid.replace(/^wa_/, "+") : conv.draft?.phone || conv.psid;
     await require("./crm").setConsent(org, { customerId: conv.customerId, address, channel: "all", granted: false, source: conv.channel, basis: "customer wrote stop" });
     return messenger.reply(org, conv, "ai", "ঠিক আছে, আপনাকে আর প্রচারণামূলক মেসেজ পাঠানো হবে না। অর্ডার বা প্রশ্ন থাকলে লিখতে পারেন 🙏");
