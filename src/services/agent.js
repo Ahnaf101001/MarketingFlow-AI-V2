@@ -219,8 +219,17 @@ function replyLanguage(latestText) {
   if (/^\[/.test(String(latestText || "").trim())) return "";
   const lang = V.detectLanguage(latestText);
   const name = { bn: "Bangla, in Bangla script (বাংলা)", banglish: "Banglish: Bangla words written in English letters, like the customer (no Bangla script)", en: "English (no Bangla script)" }[lang];
-  return name ? `WRITE "reply" IN: ${name}` : "";
+  if (!name) return "";
+  return lang === "banglish" ? `WRITE "reply" IN: ${name}
+${BANGLISH_STYLE}` : `WRITE "reply" IN: ${name}`;
 }
+// How a polite Bangladeshi shop writes Roman Bangla: whole Bangla sentences (no switch to English grammar halfway),
+// "apni" form, English only for words people say in English (size, color, order, delivery, bKash). A shop fact that is
+// already written in Banglish is used as it is.
+const BANGLISH_STYLE = `BANGLISH STYLE: write the way a polite Bangladeshi shop writes on Messenger: whole Bangla sentences in English letters, "apni/apnar" (never "tumi"), English only for words people say in English (size, color, order, delivery, payment, bKash). If a shop fact is written in Banglish, use its words. Examples of the tone:
+"Ji apu, unused ar tag shoho thakle size change kora jabe."
+"Apnar jonno kon color ta dekhabo?"
+"Order confirm korte apnar nam ar phone number ta diben please."`;
 
 // About how many tokens a text is (Bangla takes more tokens per letter than English)
 const tokensOf = (s) => Math.ceil(String(s).replace(/[^\x00-\x7F]/g, "").length / 4 + String(s).replace(/[\x00-\x7F]/g, "").length / 1.6);
@@ -260,7 +269,7 @@ RULES
 - If the customer asks about an order they already placed (status, when it arrives), answer from CUSTOMER'S ORDERS ("To call" means the shop will call to confirm it). Never invent dates or tracking. To cancel or change a placed order set needsHuman=true.
 - If RETURNING CUSTOMER details are given and the draft already has them, don't ask for name, phone or address again: say you'll send it to the same address and they can change it in the summary.
 - Product "details" are written by the shop, often copied from a Facebook post. Read them fully and answer the customer's exact question from them in your own short, friendly words (don't paste the whole text back). Package/option prices there count. For delivery charges always use DELIVERY FEES above, even if the details say something else.
-- PHOTOS: products marked "photo: yes" have a photo the system can send. When the customer asks to see a product (ছবি, pic, photo, দেখান) or asks about one specific product for the first time, put its productId in "photos" (max 3) and say the photo is below (e.g. "ছবি নিচে দিলাম 👇"). Never send the same photo twice in a row. Never write that a photo is below unless you put its productId in "photos". If they ask for photos in general (a kind of product like "বোরকার পিক", "সব ছবি", "কালেকশন"), put up to 3 matching products with "photo: yes" in "photos" (read their details to know what each product is) and name them with their prices. Never say there are no photos while products with "photo: yes" exist. If they want a photo of a product with "photo: no", say a team member will send it and set needsHuman=true with handoffReason "wants a photo of <product>".
+- PHOTOS: products marked "photo: yes" have a photo the system can send. When the customer asks to see a product (ছবি, pic, photo, দেখান) or asks about one specific product for the first time, put its productId in "photos" (max 3) and say the photo is below (e.g. "ছবি নিচে দিলাম 👇"). Leave "photos" empty when the customer asks about the shop and not a product (address, pickup, opening hours, delivery, payment, return/refund/exchange), says hello, or wants a person. Never send the same photo twice in a row. Never write that a photo is below unless you put its productId in "photos". If they ask for photos in general (a kind of product like "বোরকার পিক", "সব ছবি", "কালেকশন"), put up to 3 matching products with "photo: yes" in "photos" (read their details to know what each product is) and name them with their prices. Never say there are no photos while products with "photo: yes" exist. If they want a photo of a product with "photo: no", say a team member will send it and set needsHuman=true with handoffReason "wants a photo of <product>".
 Return JSON only: ${ANSWER_SHAPE}`;
   const known = history.known ? `RETURNING CUSTOMER (from their last order): ${history.known.name}, ${history.known.phone}, ${history.known.address}, ${history.known.district || ""}` : "";
   // Approved knowledge that fits the question (9.2). Facts that contradict each other are left out; then a person answers.
@@ -748,12 +757,15 @@ function greetingReply(words) {
 const FAQ_TOPICS = [
   { topic: "delivery", ask: /deliver|shipping|courier|kobe pab|koto din|koy din|kotodin|ডেলিভারি|কুরিয়ার|কত দিন|কয় দিন|কবে পাব|চার্জ/i, fact: /deliver|ডেলিভারি/i },
   { topic: "payment", ask: /\bpay|bkash|bikash|cash on|\bcod\b|payment|পেমেন্ট|বিকাশ|ক্যাশ অন|টাকা (?:দেব|দিব|দেওয়া|দেয়া)/i, fact: /cash on|ক্যাশ অন|bkash|বিকাশ/i },
-  { topic: "returns", ask: /exchange|return|change kor|bodla|bodol|এক্সচেঞ্জ|রিটার্ন|বদল|পাল্টা/i, fact: /exchange|এক্সচেঞ্জ|বদলা|change kora/i },
+  { topic: "returns", also: ["refund"], ask: /exchange|return|refund|ferot|change kor|bodla|bodol|এক্সচেঞ্জ|রিটার্ন|রিফান্ড|ফেরত|বদল|পাল্টা/i, fact: /exchange|refund|এক্সচেঞ্জ|রিফান্ড|বদলা|change kora/i },
+  // the shop's approved hours and address facts, word for word (the model wrote them clumsily in Banglish)
+  { topic: "hours", ask: /\bopen\b|opening|\bclos(?:e|ed|ing)\b|\bhours\b|khola|khole|bondho|খোলা|খোলে|বন্ধ থাকে/i, fact: /\bopen|খোলা/i },
+  { topic: "location", ask: /address|thikana|pick ?up|showroom|outlet|\blocated\b|\b(?:shop|dokan|store|office)\w*\s*(?:ta\s*|er\s*)?(?:kothay|kothai)|\bwhere (?:is|are) (?:your|the) (?:shop|store)|ঠিকানা|পিকআপ|শোরুম|(?:দোকান|শপ)\S*\s*(?:টা\s*)?কোথায়/i, fact: /address|ঠিকানা/i },
   { topic: "products", ask: /\bsize|chart|height|lomba|সাইজ|মাপ|উচ্চতা|লম্বা/i, fact: /\bsize|সাইজ/i },
 ];
 // Bangla script, or English vs Banglish by their small everyday words (the shop has a fact in each; send the matching one)
 const EN_SMALL = new Set("the is are was a an and or of to in on at for with can do does you your we our how what which when after before if within inside outside days take takes it be by please there".split(" "));
-const BANGLISH_SMALL = new Set("ki koto ache achhe ase jabe jay korte kora kori parbo er e te din diner moddhe baire shoho holo hole hoy amader apnar apnader chaile dite dibo por sob ar kobe pabo kivabe kemon na hobe dewa deya theke jonno".split(" "));
+const BANGLISH_SMALL = new Set("ki koto ache achhe ase jabe jay korte kora kori parbo er e te din diner moddhe baire shoho holo hole hoy amader apnar apnader chaile dite dibo por sob ar kobe pabo kivabe kemon na hobe dewa deya theke jonno koytay koita khole khola bondho thake kothay kothai niyom".split(" "));
 function writtenIn(text) {
   if (V.detectLanguage(text) === "bn") return "bn";
   const words = String(text).toLowerCase().split(/[^a-z']+/);
@@ -770,7 +782,10 @@ const FAQ_FILLER = new Set(("a an the is are am be do does did can could would s
   "ache achhe ase ache? jabe jay jai korte kora kori korbo korben parbo parben dite dibo diben dewa deya chai chaile hobe hoy amar amake " +
   "apnar apnader apnara ekta ar r o na ki? policy? taka tk abaya abayas borka burka hijab product products item order lage lagbe lagey lagay pathan pathaben " +
   // "size na mille exchange kora jabe?": the question's own small words, not a topic the fact must name
-  "mille milbe mile jodi fit thik hole kintu tahole ki? ta te er je kono").split(/\s+/));
+  "mille milbe mile jodi fit thik hole kintu tahole ki? ta te er je kono " +
+  // refund, hours and address questions: their topic words
+  "refund refunds ferot niyom rule rules open opening close closing closed hours khola khole bondho kokhon koytay koita porjonto theke " +
+  "shop store dokan address located location where kothay kothai thikana pickup pick up showroom outlet physical taka ferot").split(/\s+/));
 async function faqAnswer(org, words, { only } = {}) {
   const t = String(words || "").trim();
   if (t.length < 4 || t.length > 140 || FAQ_SKIP.test(t) || V.INJECTION_SIGNS.test(t)) return null;
@@ -782,13 +797,17 @@ async function faqAnswer(org, words, { only } = {}) {
   const fits = (f) => writtenIn(f.text) === lang;
   const picks = [];
   for (const x of asked) {
-    const about = found.facts.filter((f) => f.topic === x.topic && x.fact.test(f.text) && f.score >= 0.4);
+    const about = found.facts.filter((f) => (f.topic === x.topic || (x.also || []).includes(f.topic)) && x.fact.test(f.text) && f.score >= 0.4);
     const pick = about.find(fits) || (lang === "banglish" ? about.find((f) => writtenIn(f.text) === "en") : null);
     if (!pick) return null; // one part has no fact: the model answers the whole question
     if (!picks.includes(pick)) picks.push(pick);
     // a second fact of the same topic in the same language (charge + days)
-    const more = about.find((f) => f !== pick && fits(f) && f.score >= pick.score - 0.1);
+    // "return ar refund er niyom?": the exchange fact and the refund fact, whatever their scores
+    const both = x.topic === "returns" && REFUND_WORDS.test(t) && EXCHANGE_WORDS.test(t);
+    const more = both ? about.find((f) => f !== pick && fits(f) && REFUND_WORDS.test(f.text) !== REFUND_WORDS.test(pick.text))
+      : about.find((f) => f !== pick && fits(f) && f.score >= pick.score - 0.1);
     if (more && asked.length === 1 && !picks.includes(more)) picks.push(more);
+    if (both) picks.sort((a, b) => REFUND_WORDS.test(a.text) - REFUND_WORDS.test(b.text)); // exchange first, then the refund
   }
   const given = normalizeText(picks.map((f) => f.text).join(" "));
   const specific = normalizeText(t).split(" ").filter((w) => w.length > 2 && !/^\d+$/.test(w) && !FAQ_FILLER.has(w) && !/^[ঀ-৿]/.test(w));
@@ -801,6 +820,7 @@ async function faqAnswer(org, words, { only } = {}) {
   if (asked.length === 1 && asked[0].topic === "payment" && missing.every((w) => PAY_METHOD.test(w))) return { ...out, text: `${PAY_LEAD[lang]}\n${text}` };
   return null;
 }
+const REFUND_WORDS = /refund|রিফান্ড/i, EXCHANGE_WORDS = /exchange|return|change|bodl|এক্সচেঞ্জ|রিটার্ন|বদল/i;
 const PAY_METHOD = /^(?:nagad|nogod|rocket|roket|upay|paypal|payoneer|visa|master(?:card)?|card|নগদ|রকেট|উপায়|পেপাল|কার্ড)$/i;
 const PAY_LEAD = { en: "These are the ways to pay at our shop:", banglish: "Amader shop e payment er upay gulo:", bn: "আমাদের দোকানে পেমেন্টের উপায়গুলো:" };
 
@@ -1182,13 +1202,28 @@ async function answerNow(org, conv, question) {
 // or the reply says one is below, the products this chat is about (order draft, shared post, customer's photo).
 // Max 3, and not a photo sent in the last hour unless the customer asks again.
 // No photo to send? The customer is told honestly and the shop gets an alert to add the photo.
-const PHOTO_WORDS = /ছবি|ফটো|দেখান|দেখাও|chobi|chobe|\bpic|picture|photo|dekhan|dekhao/i;
+// "\bpic" alone also matched "pick up" (a pickup question got three product photos)
+const PHOTO_WORDS = /ছবি|ফটো|দেখান|দেখাও|chobi|chobe|\bpics?\b|\bpik\b|picture|photo|dekhan|dekhao/i;
 const PHOTO_PROMISE = /ছবি নিচে|নিচে দিলাম|নিচে দিচ্ছি|👇/;
+// A turn about the shop, not a product: "where is your shop? pickup?" got three unrelated product photos the model chose
+const INFO_WORDS = /deliver|shipping|courier|charge|\bpay|payment|bkash|nagad|cash on|\bcod\b|return|exchange|refund|ferot|bodla|change kor|policy|policies|niyom|\bopen|opening|hours|\bclose|closing|khola|bondho|address|located|location|kothay|kothai|pick ?up|showroom|outlet|ডেলিভারি|চার্জ|পেমেন্ট|বিকাশ|নগদ|রিটার্ন|এক্সচেঞ্জ|ফেরত|রিফান্ড|বদল|নিয়ম|খোলা|বন্ধ|ঠিকানা|কোথায়|পিকআপ|শোরুম/i;
+const namesIn = (text, p) => { const t = String(text || "").toLowerCase(); return [p.name, p.nameBn].filter((n) => n && n.trim().length >= 3).some((n) => t.includes(n.toLowerCase())); };
+const infoTurn = (words, products = []) => INFO_WORDS.test(String(words || "")) && !products.some((p) => namesIn(words, p));
+const THIS_ONE = /\b(?:eta|eita|eitar|etar|ota|oita|this|it|that)\b|এটা|এটি|এইটা|ওটা/i;
+// The photos the model chose are sent only for a product this turn is about: named by the customer, "eta / this" for the
+// product of the chat, or named in the reply when the customer asked what there is or what to buy
+function photosForTurn(words, answer, chosen, contextIds = []) {
+  const t = String(words || "");
+  const browse = CATALOG_ASK.test(t) || recommend.asksForSuggestion(t);
+  const kindAsked = (p) => p.category && p.category.trim().length >= 3 && t.toLowerCase().includes(p.category.toLowerCase().trim()); // "black abaya ache?"
+  return chosen.filter((p) => namesIn(t, p) || (THIS_ONE.test(t) && contextIds.includes(p._id)) || ((browse || kindAsked(p)) && namesIn(answer.reply, p)));
+}
 async function sendProductPhotos(org, conv, products, answer, ownWords, draft) {
   const asked = PHOTO_WORDS.test(ownWords || "");
+  if (!asked && infoTurn(ownWords, products)) return; // address, hours, delivery, payment, returns: no product photos
   const promised = PHOTO_PROMISE.test(answer.reply || "");
   const find = (x) => products.find((p) => p._id === String(x)) || products.find((p) => p.name.toLowerCase() === String(x).toLowerCase().trim());
-  let wanted = (Array.isArray(answer.photos) ? answer.photos : []).map(find).filter(Boolean);
+  let wanted = photosForTurn(ownWords, answer, (Array.isArray(answer.photos) ? answer.photos : []).map(find).filter(Boolean), [...(draft.items || []).map((i) => i.productId), ...(conv.lastProductIds || [])]);
   if (!wanted.length && (asked || promised)) wanted = [...(draft.items || []).map((i) => i.productId), ...(conv.lastProductIds || [])].map(find).filter(Boolean);
   // "বোরকার পিক দেন" without a product name: up to 3 products with a photo that best match their words
   if (!wanted.length && (asked || promised)) {
@@ -1280,4 +1315,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn };

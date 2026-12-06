@@ -794,3 +794,33 @@ test("chat: a question about the refund policy is answered; a refund request or 
   for (const q of ["What is your return and refund policy?", "refund er niyom ki?", "রিফান্ডের নিয়ম কী?", "How do refunds work?"]) assert.equal(handsOff(q), false, q);
   for (const q of ["I want a refund", "Amar order ta torn asche, refund chai", "product নষ্ট, refund চাই", "টাকা রিফান্ড দিন", "I want to talk to a human", "What is your refund policy? the abaya came damaged"]) assert.equal(handsOff(q), true, q);
 });
+
+test("chat: shop questions get no product photos; product turns keep the photos of the products they name", () => {
+  const { photosForTurn, infoTurn, PHOTO_WORDS } = require("../src/services/agent");
+  for (const q of ["Can I pick up the order from your shop?", "pickup kora jabe?"]) assert.doesNotMatch(q, PHOTO_WORDS, q);
+  for (const q of ["AFIYA er pic den", "pics please", "chobi dekhan", "ছবি দিন"]) assert.match(q, PHOTO_WORDS, q);
+  const afiya = { _id: "a", name: "AFIYA", category: "abaya" }, queen = { _id: "q", name: "Queen Abaya", category: "abaya" }, hijab = { _id: "h", name: "Zipper Hijab", category: "hijab" };
+  const all = [afiya, queen, hijab];
+  for (const q of ["Where is your shop? Can I pick up?", "apnader shop kothay? pickup kora jabe?", "return refund er niyom ki?", "delivery charge koto?", "bKash e payment kora jay?", "shop koyta theke khola thake?"]) assert.equal(infoTurn(q, all), true, q);
+  for (const q of ["AFIYA abaya er photo ar price dekhan", "AFIYA delivery charge koto?", "ki ki product ache?", "assalamu alaikum"]) assert.equal(infoTurn(q, all), false, q);
+  const reply = (r) => ({ reply: r });
+  assert.deepEqual(photosForTurn("hello", reply("Hello! How can I help?"), all), [], "a greeting: the model's photos are dropped");
+  assert.deepEqual(photosForTurn("AFIYA er dam koto?", reply("AFIYA 1250 taka"), all).map((p) => p._id), ["a"], "only the named product");
+  assert.deepEqual(photosForTurn("eta koto?", reply("1250 taka"), all, ["q"]).map((p) => p._id), ["q"], "'eta' is the product of the chat");
+  assert.deepEqual(photosForTurn("black abaya ache?", reply("Ji, AFIYA ar Queen Abaya ache"), all).map((p) => p._id), ["a", "q"], "a kind of product: those named in the reply");
+});
+
+test("chat: refund, hours and address questions find the shop's approved fact; Banglish replies get the style guide", () => {
+  const { FAQ_TOPICS, FAQ_FILLER, replyLanguage } = require("../src/services/agent");
+  const topics = (q) => FAQ_TOPICS.filter((x) => x.ask.test(q)).map((x) => x.topic);
+  assert.deepEqual(topics("return refund er niyom ki?"), ["returns"]);
+  assert.ok(FAQ_TOPICS.find((x) => x.topic === "returns").also.includes("refund"));
+  assert.deepEqual(topics("apnader shop kothay? pickup kora jabe?"), ["location"]);
+  assert.deepEqual(topics("What are your opening hours?"), ["hours"]);
+  assert.deepEqual(topics("kobe pabo?"), ["delivery"], "'when will I get it' is not the opening hours");
+  for (const w of ["niyom", "refund", "kothay", "pickup", "khola"]) assert.ok(FAQ_FILLER.has(w), w);
+  assert.match(replyLanguage("return er niyom ki apnader?"), /BANGLISH STYLE[\s\S]*apni/);
+  const { writtenIn } = require("../src/services/agent");
+  for (const q of ["shop koytay khole?", "shop kothay?"]) assert.equal(writtenIn(q), "banglish", q);
+  assert.doesNotMatch(replyLanguage("What is your return policy?"), /BANGLISH STYLE/);
+});
