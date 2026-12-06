@@ -46,9 +46,33 @@ async function sendText(org, conv, text, quickReplies = [], { human = false } = 
     return r;
   }
   const page = await pageOf(org, conv.pageId);
-  const message = { text: String(text).slice(0, conv.channel === "Instagram" ? 1000 : 2000) };
-  if (quickReplies.length) message.quick_replies = quickReplies.map((t) => ({ content_type: "text", title: t.slice(0, 20), payload: t }));
-  return graph(`/${page.accountId}/messages`, { token: decrypt(page.accessToken), method: "POST", body: envelope(conv, message) });
+  // Meta refuses longer texts (Instagram 1000, Messenger 2000 characters): a long answer goes in parts instead of losing
+  // its end (often the question to the customer). The buttons come with the last part.
+  const parts = splitText(text, conv.channel === "Instagram" ? 1000 : 2000);
+  let res;
+  for (const [i, part] of parts.entries()) {
+    const message = { text: part };
+    if (i === parts.length - 1 && quickReplies.length) message.quick_replies = quickReplies.map((t) => ({ content_type: "text", title: t.slice(0, 20), payload: t }));
+    res = await graph(`/${page.accountId}/messages`, { token: decrypt(page.accessToken), method: "POST", body: envelope(conv, message) });
+  }
+  return res;
+}
+
+// Parts of at most `limit` characters, cut at a paragraph, then a line, then a space (a word is never cut unless it is longer)
+function splitText(text, limit) {
+  const parts = [];
+  let rest = String(text ?? "").trim();
+  while (rest.length > limit) {
+    const head = rest.slice(0, limit);
+    let at = Math.max(head.lastIndexOf("\n\n"), 0);
+    if (at < limit * 0.5) at = Math.max(head.lastIndexOf("\n"), at);
+    if (at < limit * 0.5) at = Math.max(head.lastIndexOf(" "), at);
+    if (at < limit * 0.3) at = limit;
+    parts.push(rest.slice(0, at).trim());
+    rest = rest.slice(at).trim();
+  }
+  if (rest || !parts.length) parts.push(rest);
+  return parts;
 }
 
 // Sends a photo. url must be a public https address (Facebook / Instagram download it from there).
@@ -107,4 +131,4 @@ function oneAtATime(key, task) {
   return run;
 }
 
-module.exports = { isWhatsApp, isSimulator, isWebsite, offFacebook, replyWindow, canReply, addMessage, pageOf, sendText, sendImage, reply, replyPhoto, showTyping, oneAtATime };
+module.exports = { isWhatsApp, isSimulator, isWebsite, offFacebook, replyWindow, canReply, addMessage, pageOf, sendText, sendImage, reply, replyPhoto, showTyping, oneAtATime, splitText };

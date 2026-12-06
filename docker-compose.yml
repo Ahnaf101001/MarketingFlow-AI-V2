@@ -9,9 +9,10 @@
 # only; production needs n8n's written confirmation first (docs/N8N_LICENSING_AND_COMPLIANCE.md). .env passes the engine on
 # as COMPOSE_PROFILES, so the one setting also decides if the n8n containers start.
 # More n8n capacity: --scale n8n-worker=3   (remove its container_name first)
-# Restarts: "always" (production). On a computer that also runs the live stack, put RESTART_POLICY=unless-stopped in .env:
-# a stopped development stack then stays stopped when Docker starts again. With "always" Docker started both stacks after
-# a restart, the 8 GB of Docker ran out of memory, and MongoDB stopped answering for minutes ("Socket 'connect' timed out").
+# Restarts: "always" (production). On a computer that also runs the live stack, put RESTART_POLICY=no in .env: the
+# development stack then only runs when you start it. With "always" Docker started both stacks after a restart, the 8 GB of
+# Docker ran out of memory, and MongoDB stopped answering for minutes ("Socket 'connect' timed out"). "unless-stopped" was
+# not enough: Docker Desktop on Windows started the stopped development containers again after a reboot.
 name: marketingflow-ai-v2
 
 x-app-env: &app-env
@@ -93,7 +94,13 @@ services:
       resources:
         reservations:
           devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
-    healthcheck: { test: ["CMD", "ollama", "list"], interval: 10s, timeout: 10s, retries: 12 }
+    # Ollama looks for the GPU once, when it starts. After a reboot Docker Desktop started it before the GPU was passed
+    # through: the models ran on the CPU (several times slower) until Ollama was restarted by hand. It now waits up to
+    # 90 s for the card. Without NVIDIA tools (no GPU) it starts at once.
+    entrypoint: ["/bin/sh", "-c", "if command -v nvidia-smi >/dev/null 2>&1; then i=0; until nvidia-smi -L 2>/dev/null | grep -q GPU || [ $$i -ge 45 ]; do i=$$((i+1)); sleep 2; done; fi; exec /bin/ollama serve"]
+    # start_period: the wait for the GPU (and a slow first start) doesn't use up the retries, so "docker compose up"
+    # doesn't give up on its dependants ("dependency failed to start")
+    healthcheck: { test: ["CMD", "ollama", "list"], interval: 10s, timeout: 10s, retries: 12, start_period: 120s }
 
   # Downloads the models once, then exits
   ollama-models:

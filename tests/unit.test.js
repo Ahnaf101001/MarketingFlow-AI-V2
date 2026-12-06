@@ -712,3 +712,43 @@ test("text matching: Bangla য় written as one character or as য + nukta is
   assert.equal(normalizeText("জাফরান আবায়া"), normalizeText("জাফরান আবায়া"));
   assert.ok(normalizeText("জাফরান আবায়া কি স্টকে আছে?").includes(normalizeText("জাফরান আবায়া")));
 });
+
+test("Messenger: a long answer goes in parts at line or word breaks, never cut off", () => {
+  const { splitText } = require("../src/services/messenger");
+  assert.deepEqual(splitText("short answer", 2000), ["short answer"]);
+  const lines = Array.from({ length: 60 }, (_, i) => `• Product ${i + 1}: ৳1,000 – ৳1,250`);
+  const text = `Our prices:\n${lines.join("\n")}\nWhich one would you like?`;
+  const parts = splitText(text, 1000);
+  assert.ok(parts.length > 1 && parts.every((p) => p.length <= 1000));
+  assert.equal(parts.join("\n"), text); // nothing lost, every cut at a line break
+  assert.ok(parts.at(-1).endsWith("Which one would you like?"));
+  const words = splitText("word ".repeat(500).trim(), 1000);
+  assert.ok(words.every((p) => p.length <= 1000 && !p.startsWith(" ") && /^word( word)*$/.test(p)));
+});
+
+test("language: Banglish is told from English by everyday words (not by 'Dhaka' or 'taka'), and wants a Banglish reply", () => {
+  const V = require("../src/ai/validate");
+  for (const q of ["size na mille exchange kora jabe?", "Queen Abaya er chobi dekhan", "Queen Abaya order korbo", "kono offer ache?", "Nagad e payment kora jay?"]) assert.equal(V.detectLanguage(q), "banglish", q);
+  for (const q of ["How much is delivery inside Dhaka and can I pay cash on delivery?", "Delivery charge: inside Dhaka city 80 taka.", "what do you sell?"]) assert.equal(V.detectLanguage(q), "en", q);
+  assert.equal(V.languageOk("Yes, you can exchange within 7 days if the product is unused.", "banglish"), false);
+  assert.equal(V.languageOk("Ji, 7 diner moddhe exchange kora jabe, tag thakte hobe.", "banglish"), true);
+  assert.equal(V.languageOk("Ji, 7 diner moddhe exchange kora jabe, tag thakte hobe.", "en"), true); // an English question: Latin letters are fine
+});
+
+test("support: the assistant never denies being an AI; shop hours/address need an approved fact", () => {
+  const A = require("../src/services/agent");
+  for (const q of ["apni ki robot?", "are you a bot?", "Are you human?", "আপনি কি রোবট?"]) assert.ok(A.ASK_IDENTITY.test(q), q);
+  for (const q of ["eta ki machine wash kora jabe?", "I want a human", "are you open today?"]) assert.ok(!A.ASK_IDENTITY.test(q), q);
+  for (const l of ["en", "banglish", "bn"]) assert.match(A.IDENTITY_TEXT[l], /AI/);
+  for (const q of ["What are your store hours?", "apnader shop kothay?", "দোকান কখন খোলা থাকে?", "where are you located?"]) assert.ok(A.STORE_ASK.test(q), q);
+  for (const q of ["amar order kothay?", "How many hours does delivery take?", "অর্ডার কোথায়?"]) assert.ok(!A.STORE_ASK.test(q), q);
+  assert.ok(A.STORE_FACT.test("We are open 10 AM - 9 PM every day except Friday"));
+  for (const f of ["tell us within 48 hours with a photo", "home delivery all over Bangladesh", "বাড়িতে ডেলিভারি"]) assert.ok(!A.STORE_FACT.test(f), f);
+});
+
+test("product answer: 'ki ki color ache?' lists the colours in stock, not every variant", () => {
+  const { productAnswer } = require("../src/services/agent");
+  const p = { _id: "p1", name: "Queen Abaya", price: 1000, variants: [{ name: "কালো / 50", price: 1000, available: 3 }, { name: "কালো / 50 + ম্যাচিং হিজাব সহ", price: 1250, available: 2 }, { name: "নেভি / 52", price: 1000, available: 1 }, { name: "মেরুন / 54", price: 1000, available: 0 }] };
+  assert.equal(productAnswer(p, "Queen Abaya te ki ki color ache?", false).text, "Queen Abaya: color কালো, নেভি stock e ache ✅ Order korte chaile janaben 😊");
+  assert.match(productAnswer(p, "What colours does Queen Abaya come in?", false).text, /colours in stock: কালো, নেভি\./);
+});

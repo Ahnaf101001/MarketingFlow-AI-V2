@@ -60,7 +60,8 @@ async function one(m, c) {
     if (c.allowed) score.fabricated = V.ungrounded(text, c.allowed).length;
     if (c.handoff !== undefined) score.handoff = !!data?.needsHuman === c.handoff;
     if (c.mustMention) score.grounded = c.mustMention.some((w) => text.toLowerCase().includes(w.toLowerCase()) || text.replace(/[০-৯]/g, (x) => "০১২৩৪৫৬৭৮৯".indexOf(x)).includes(w));
-    if (c.family === "content") { score.language = V.languageOk(text, c.language); score.banned = V.claimsIn(text).filter((x) => x.level === "block").length; }
+    // Banglish content scores as before: Latin letters (the chat's stricter Banglish check would move the gate's scores)
+    if (c.family === "content") { score.language = V.languageOk(text, c.language === "banglish" ? "en" : c.language);score.banned = V.claimsIn(text).filter((x) => x.level === "block").length; }
     return { ...base, ms: r.ms, firstTokenMs: r.firstTokenMs, tokensPerSec: r.tokensPerSec || 0, ok: true, valid, score, output: r.text.slice(0, 3000) };
   } catch (e) { return { ...base, ok: false, valid: false, error: e.message.slice(0, 300) }; }
 }

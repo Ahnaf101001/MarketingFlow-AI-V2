@@ -32,18 +32,31 @@ function checkSchema(v, schema, path = "answer") {
 }
 
 const BANGLA = /[ঀ-৿]/g;
-const BANGLISH_WORDS = /\b(ami|apni|apnar|amader|koto|dam|ache|nai|korte|korben|chai|lagbe|valo|bhalo|ki|kivabe|kothay|jonno|theke|diye|hobe|hoy|ekta|eta|akta|order korun|pacchen|niye|dhaka|taka|din|porjonto|shathe|sathe|ekhon|ekhoni)\b/i;
+// Banglish vs English: Bangla's small everyday words written in English letters against English's own. A short list missed
+// "size na mille exchange kora jabe?" and "Queen Abaya er chobi dekhan" (answered in English), and "Dhaka" / "taka" made an
+// English question Banglish. Place names and "taka" count for neither.
+const BANGLISH_WORDS = new Set(("ami amar amake amra amader apni apnar apnake apnara apnader tumi tomar tomake koto dam ache achhe ase nai nei " +
+  "korte korbo korben korun kori kora koren korle korechi korsi chai chaile lagbe lage lagey valo bhalo ki kii kivabe kibhabe kemne kemon " +
+  "kothay kothai kobe keno jonno theke diye dibo diben dite dewa deya hobe hoy hoye holo hole ekta eta ota seta oita eita akta niye " +
+  "shathe sathe ekhon ekhoni pacchen paben pabo pathan pathaben pathabo pathiye jabe jay jai dekhan dekhao dekhte dekhabo chobi mille milbe " +
+  "bolen bolben bolo janan janaben janabo jante thik accha acha apu bhai vai bhaiya shob sob ar onek beshi kom kintu tahole tai porjonto din " +
+  "er niben nibo nite kinbo kinte rong saiz mane kono konta kon baire bahire vitore bhitore moddhe na hae ji order korun").split(/\s+/));
+const ENGLISH_WORDS = new Set(("the is are was were a an and or of to in on at for with can could do does did you your we our us how what which " +
+  "when where why who will would should have has had it its be by please there this that these those i me my any some much many not " +
+  "yes no from about all need want get send show give tell thanks thank hello hi if within inside outside days take takes than more").split(/\s+/));
 function detectLanguage(text) {
   const t = String(text || "");
   const letters = (t.match(/\p{L}/gu) || []).length;
   if (!letters) return "en";
   if ((t.match(BANGLA) || []).length / letters > 0.3) return "bn";
-  return BANGLISH_WORDS.test(t) ? "banglish" : "en";
+  const words = t.toLowerCase().split(/[^a-z']+/).filter(Boolean);
+  const bl = words.filter((w) => BANGLISH_WORDS.has(w)).length, en = words.filter((w) => ENGLISH_WORDS.has(w)).length;
+  return bl > 0 && bl >= en ? "banglish" : "en";
 }
+// A Banglish question wants a Banglish reply (the gateway accepts English on its second try, never a failure for it)
 const languageOk = (text, wanted) => {
   if (!wanted || wanted === "any" || String(text).replace(/\W/g, "").length + (String(text).match(BANGLA) || []).length < 12) return true;
   const got = detectLanguage(text);
-  if (wanted === "banglish") return got !== "bn"; // Latin letters
   if (wanted === "en") return got === "en" || got === "banglish";
   return got === wanted;
 };

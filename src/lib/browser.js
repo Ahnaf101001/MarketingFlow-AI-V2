@@ -8,7 +8,9 @@ const executable = () => PATHS.find((p) => fs.existsSync(p)) || null;
 let browser = null, idle = null, queue = Promise.resolve();
 async function open() {
   clearTimeout(idle);
-  if (!browser?.connected) browser = await require("puppeteer-core").launch({ executablePath: executable(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--font-render-hinting=none"] });
+  // timeout: on a busy computer Chromium needed more than puppeteer's 30 s to start, and designs / PDF reports failed with
+  // "Timed out … waiting for the WS endpoint". It may take 90 s; a started browser is kept for the next minute anyway.
+  if (!browser?.connected) browser = await require("puppeteer-core").launch({ executablePath: executable(), headless: true, timeout: 90000, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--font-render-hinting=none"] });
   idle = setTimeout(() => { browser?.close().catch(() => {}); browser = null; }, 60000); // memory goes back when nobody draws
   idle.unref?.();
   return browser;

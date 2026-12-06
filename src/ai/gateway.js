@@ -192,7 +192,10 @@ async function tryModel(org, opts, task, model, params, schema, language) {
     else {
       if (schema) problems.push(...V.checkSchema(data, schema).slice(0, 4));
       const texts = V.textsOf(opts.checkText ? opts.checkText(data) : data).join("\n");
-      if (language !== "any" && !V.languageOk(texts, language)) problems.push(`write in ${{ bn: "Bangla script", en: "English", banglish: "Banglish (Latin letters)" }[language] || language}`);
+      // The wrong language: asked once more in the right one. On the second try the answer is taken in any of the shop's
+      // languages (Bangla, Banglish, English: every customer here reads them): a language never makes the answer fail, which
+      // meant a retry later and a "please wait" (a Banglish order question failed twice on Bangla variant names)
+      if (language !== "any" && !V.languageOk(texts, language) && round === 1) problems.push(`write in ${{ bn: "Bangla script", en: "English", banglish: "Banglish (Latin letters)" }[language] || language}`);
       if (opts.grounding) { const bad = V.ungrounded(texts, opts.grounding); if (bad.length) problems.push(`these amounts are not in the facts: ${bad.slice(0, 5).join(", ")}`); }
       const claims = opts.brand || opts.checkClaims ? V.claimsIn(texts, { allowed: opts.factsText || "", forbidden: opts.brand?.voice?.forbidden, prohibited: opts.brand?.prohibitedClaims }) : [];
       const blocked = claims.filter((c) => c.level === "block");
