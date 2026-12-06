@@ -164,13 +164,16 @@ async function plan(org, { brandId, briefId, campaignId, from, days = 7, perWeek
   const funnel = ["awareness", "consideration", "conversion", "retention"];
   const fallback = (count = n, first = 0) => ({ ideas: Array.from({ length: count }, (_, k) => { const i = first + k; const pl = pillars[i % Math.max(1, pillars.length)]; const p = f.products[i % Math.max(1, f.products.length)]; return { day: Math.floor((i * days) / n) + 1, topic: `${pl?.name || "product"}: ${p?.name || f.brand.name}`, hook: p?.name || f.brand.name, message: p ? `${p.name} ৳${priceOf(p, p.variants[0])}` : "", cta: "ইনবক্স করুন", funnel: funnel[i % 4], format: formats[i % formats.length], pillar: pl?.name || "product", direction: "Use the product photo with the brand template" }; }) });
   // A model writes a few ideas at a time; each part knows the topics of the parts before it
-  const PART = 8, all = [];
+  // The seller waits for the answer: the model has 3 minutes for the whole plan, then the remaining parts come from the
+  // template (a 30-day plan on a 4 GB card, with a rejected part asked again, took more than 5 minutes and the request failed)
+  const PART = 8, all = [], deadline = Date.now() + 180e3;
   let degraded = false;
   for (let first = 0; first < n; first += PART) {
+    degraded ||= deadline - Date.now() < 15e3;
     const count = Math.min(PART, n - first), dayFrom = Math.floor((first * days) / n) + 1, dayTo = Math.max(dayFrom, Math.floor(((first + count) * days) / n));
     const before = [...all.map((i) => i.topic), ...recent.slice(0, 12).map((x) => x.title)].slice(0, 24);
     const r = degraded ? { data: fallback(count, first) } : await gateway.run({
-    org, task: "content.plan", maxTokens: 600 + count * 300, timeoutMs: 240e3, brand: f.brand, factsText: f.text, grounding: f.amounts, cacheTags: f.tags, fresh: true,
+    org, task: "content.plan", maxTokens: 600 + count * 300, timeoutMs: 240e3, deadline, brand: f.brand, factsText: f.text, grounding: f.amounts, cacheTags: f.tags, fresh: true,
     user: `${f.text}\nGOAL: ${goal}. DAYS: ${days === 1 ? 1 : `${dayFrom} to ${dayTo}`} (the field "day" is a number in this range). IDEAS: ${count}. LANGUAGE of hook, message and CTA: ${language}.\nALLOWED FORMATS: ${formats.join(", ")}\nPILLARS: ${pillars.map((p) => `${p.name} ${p.share}%`).join(", ")}\nAUDIENCES: ${personas.map((p) => `${p.name}: ${String(p.needs || "").replace(/(under|below|within)?\s*(৳|tk\.?|bdt)?\s*[\d০-৯][\d০-৯,.]*\s*(taka|tk|টাকা)?/gi, " ").trim()}`).join("; ") || "general"}\nRECENT TOPICS (don't repeat): ${before.join("; ")}`,
     validate: (d) => (Array.isArray(d.ideas) && d.ideas.length ? [] : ["ideas is empty"]), degraded: () => fallback(count, first),
     });

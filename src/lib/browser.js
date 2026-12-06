@@ -10,7 +10,10 @@ async function open() {
   clearTimeout(idle);
   // timeout: on a busy computer Chromium needed more than puppeteer's 30 s to start, and designs / PDF reports failed with
   // "Timed out … waiting for the WS endpoint". It may take 90 s; a started browser is kept for the next minute anyway.
-  if (!browser?.connected) browser = await require("puppeteer-core").launch({ executablePath: executable(), headless: true, timeout: 90000, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--font-render-hinting=none"] });
+  // Tried once more when the start times out: on a computer short of memory the first start pages Chromium in from the
+  // disk (a report export failed after 90 s); the second finds it in the cache.
+  const launch = () => require("puppeteer-core").launch({ executablePath: executable(), headless: true, timeout: 90000, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--font-render-hinting=none"] });
+  if (!browser?.connected) browser = await launch().catch((e) => { if (!/Timed out/i.test(e.message)) throw e; console.warn("browser: start timed out, trying once more"); return launch(); });
   idle = setTimeout(() => { browser?.close().catch(() => {}); browser = null; }, 60000); // memory goes back when nobody draws
   idle.unref?.();
   return browser;

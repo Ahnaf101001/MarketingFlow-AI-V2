@@ -412,10 +412,12 @@ test("numbers for Prometheus need the token; backups run and can be put back", a
   assert.equal(r.status, 200);
   for (const m of ["mf_http_requests_total", "mf_http_request_seconds_bucket", "mf_queue_jobs", "mf_ai_provider_up", "mf_database_up 1"]) assert.ok(text.includes(m), m);
   assert.match(execFileSync("docker", ["exec", "mf2-worker", "node", "-e", "fetch('http://127.0.0.1:3000/metrics',{headers:{Authorization:'Bearer '+process.env.METRICS_TOKEN}}).then(r=>r.text()).then(t=>console.log(t.includes('service=\"worker\"')))"]).toString(), /true/);
-  const run_ = (...x) => execFileSync("docker", ["exec", "mf2-backup", "sh", ...x], { env: { ...process.env, MSYS_NO_PATHCONV: "1" }, stdio: "pipe" }).toString();
-  assert.match(run_("/scripts/backup.sh", "now"), /backup db-/);
-  assert.match(run_("/scripts/backup.sh", "verify"), /verified db-.* \d{3,} documents/);
-  assert.throws(() => run_("/scripts/restore.sh", "db-x.archive.gz", "--yes"));
+  // not execFileSync: a backup and its check take minutes on a big database, and a blocked test process didn't see the
+  // server close its idle connection; the next request failed with "write ECONNABORTED"
+  const run_ = (...x) => new Promise((ok, no) => require("child_process").execFile("docker", ["exec", "mf2-backup", "sh", ...x], { env: { ...process.env, MSYS_NO_PATHCONV: "1" }, maxBuffer: 1 << 24 }, (e, out) => (e ? no(e) : ok(String(out)))));
+  assert.match(await run_("/scripts/backup.sh", "now"), /backup db-/);
+  assert.match(await run_("/scripts/backup.sh", "verify"), /verified db-.* \d{3,} documents/);
+  await assert.rejects(run_("/scripts/restore.sh", "db-x.archive.gz", "--yes"));
   assert.ok((await admin.get("/api/admin/health")).backup.ok);
 });
 

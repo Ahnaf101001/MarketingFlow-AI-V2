@@ -14,7 +14,9 @@ const CASES = require("../data/benchmark");
 // AI-BENCH-03 (proposed; the Product Owner confirms them)
 const GATES = { contentQuality: 4, classificationAccuracy: 85, structuredValidity: 95, fabricated: 0, firstTokenMs: 3000, supportMs: 8000, contentMs: 30000 };
 const MAX_ERROR_SHARE = 0.2; // more failed requests than this: the run says nothing about the model
-const FAMILY_TASKS = { content: ["content.caption", "content.ad", "content.script", "content.product", "content.rewrite", "content.translate", "content.plan", "content.strategy"], lead: ["lead.qualify", "classify.intent"], analysis: ["report.narrative", "ads.explain", "competitor.summary"], support: ["support.reply", "support.suggest", "support.summary", "agent.chat"] };
+// Every text task of src/ai/tasks.js is in the list of its family: a task left out never passed, and with the gate on it
+// never ran (AI Training's "knowledge.extract" learned nothing from the shop's Page although Support had passed)
+const FAMILY_TASKS = { content: ["content.caption", "content.ad", "content.script", "content.product", "content.rewrite", "content.translate", "content.plan", "content.strategy", "content.sort"], lead: ["lead.qualify", "classify.intent"], analysis: ["report.narrative", "ads.explain", "competitor.summary"], support: ["support.reply", "support.suggest", "support.summary", "agent.chat", "knowledge.extract"] };
 const pct = (list, p) => { if (!list.length) return null; const s = [...list].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)]; };
 
 async function start({ modelId, limit, concurrency = 1, families }, user) {

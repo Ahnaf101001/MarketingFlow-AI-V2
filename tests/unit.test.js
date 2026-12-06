@@ -752,3 +752,38 @@ test("product answer: 'ki ki color ache?' lists the colours in stock, not every 
   assert.equal(productAnswer(p, "Queen Abaya te ki ki color ache?", false).text, "Queen Abaya: color কালো, নেভি stock e ache ✅ Order korte chaile janaben 😊");
   assert.match(productAnswer(p, "What colours does Queen Abaya come in?", false).text, /colours in stock: কালো, নেভি\./);
 });
+
+test("AI time limits: one request ends within AI.REQUEST_MS; Ollama starts again when it took the CPU beside a GPU", () => {
+  const { AI } = require("../src/config");
+  assert.equal(AI.REQUEST_MS, 240000);
+  assert.ok(AI.REQUEST_MS < 300000, "shorter than the 5 minutes after which browsers and fetch give up");
+  const fs = require("fs"), sh = fs.readFileSync(require("path").join(__dirname, "../docker/ollama-start.sh"), "utf8");
+  assert.ok(!sh.includes("\r"), "LF line endings: the container's sh reads it");
+  assert.match(sh, /command -v nvidia-smi >\/dev\/null 2>&1 \|\| \{ touch "\$READY"; exec \/bin\/ollama serve; \}/); // no GPU: as before
+  assert.match(sh, /library=cpu/);
+  assert.match(sh, /for try in 1 2 3/);
+  // healthy only once the kept server runs: a service that waits for Ollama doesn't meet the restart
+  assert.match(sh, /rm -f "\$READY"/);
+  assert.match(fs.readFileSync(require("path").join(__dirname, "../docker-compose.yml"), "utf8"), /test -f \/tmp\/ollama-ready && ollama list/);
+});
+
+test("benchmark gate: every text task is in its family's list, so it passes when its family passes", () => {
+  const { TASKS } = require("../src/ai/tasks"), { FAMILY_TASKS } = require("../src/ai/benchmark");
+  for (const [task, t] of Object.entries(TASKS)) if (["chat", "generate", "classify"].includes(t.cap)) assert.ok(FAMILY_TASKS[t.family]?.includes(task), `${task} (${t.family}) is in FAMILY_TASKS`);
+});
+
+test("chat: a price written after a product's name must be that product's, and lists are not cut at 10", () => {
+  const { productPriceProblems, categoryAnswer, LIST_MAX } = require("../src/services/agent");
+  const v = (price) => ({ name: "Default", price, available: 3 });
+  const queen = { _id: "q", name: "Queen Abaya", price: 1000, variants: [v(1000), v(1250)] };
+  const afiya = { _id: "a", name: "AFIYA", price: 1250, variants: [v(1250)] };
+  const iqra = { _id: "i", name: "ইকরা আবায়া", price: 999, variants: [v(999)] }, iqra2 = { _id: "i2", name: "ইকরা আবায়া-2", price: 1100, variants: [v(1100)] };
+  const all = [queen, afiya, iqra, iqra2];
+  assert.deepEqual(productPriceProblems("Queen Abaya ৳1,000–৳1,250 or AFIYA ৳1,000 – ৳1,250. Which one?", all), ["AFIYA costs ৳1,250, not ৳1,000"]);
+  assert.deepEqual(productPriceProblems("Queen Abaya ৳1,000–৳1,250 or AFIYA ৳1,250. Which one?", all), []);
+  assert.deepEqual(productPriceProblems("ইকরা আবায়া-2 ৳1,100 আর ইকরা আবায়া ৳999", all), [], "the longer name owns its price");
+  assert.deepEqual(productPriceProblems("AFIYA ৳1,250, delivery 80 taka", all), [], "a fee is not another product's price");
+  const many = Array.from({ length: 13 }, (_, i) => ({ _id: `p${i}`, name: `Abaya ${i}`, price: 1000 + i, variants: [v(1000 + i)] }));
+  const a = categoryAnswer(many, "abaya price koto?", true);
+  assert.ok(LIST_MAX >= 13 && a.productIds.length === 13 && !/aro \d+ ta ache/.test(a.text), "all 13 are listed");
+});

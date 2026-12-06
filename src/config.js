@@ -65,6 +65,9 @@ module.exports = {
     // How long a request waits for its turn at a busy model: somebody in a chat, and everything else
     CHAT_WAIT_MS: (Number(env.AI_CHAT_WAIT_SECONDS) || 40) * 1000,
     WAIT_MS: (Number(env.AI_WAIT_SECONDS) || 150) * 1000,
+    // The longest one AI request may take in all: waits and both rounds, over every model it tries. Then the caller's
+    // template answers (or "busy"). Without it, a request tried 3 models one after the other and stayed open for minutes.
+    REQUEST_MS: (Number(env.AI_REQUEST_SECONDS) || 240) * 1000,
     VOICE_LANGUAGE: env.AI_VOICE_LANGUAGE ?? "bn",
     // Ollama models that run with all their layers on the GPU (num_gpu 99). Ollama's own estimate is careful and put
     // 17% of qwen3:4b on the CPU of a 4 GB card although 1.7 GB were free: all on the GPU answered 2.5x faster

@@ -43,7 +43,7 @@ const picture = () => JSON.parse(mongo(`
   for (const c of db.getCollectionNames().sort()) { if (/^(sessions|auditlogs|notifications|workflowruns|platformalerts|organizations|aiusagerecords|system\\.)/.test(c)) continue; for (const d of db[c].find({ organizationId: "${A.org}" }).sort({ _id: 1 }).toArray()) out[c + "/" + d._id] = EJSON.stringify(d); }
   print(JSON.stringify(out));`));
 
-test("every write address and every read of one record, with every id of another shop: nothing changes, nothing is shown", { timeout: 900000 }, async () => {
+test("every write address and every read of one record, with every id of another shop: nothing changes, nothing is shown", { timeout: 1800000 }, async () => {
   const spec = await (await fetch(`${BASE}/api/openapi.json`)).json();
   const skip = /^\/api\/(v1\/)?(auth|widget|docs|health|ready|admin)(\/|$)|^\/(internal|webhooks)|simulate|\/learn|\/settings\/(ai|security)|\/billing\//; // own login, Super Admin (tests/admin.test.js), signed doors, the model
   const writes = [];
@@ -53,8 +53,10 @@ test("every write address and every read of one record, with every id of another
   const refs = { orderId: of(/^orders$/), productId: of(/^products$/), variantId: all[0], customerId: of(/^customers$/), leadId: of(/^leadsub/), campaignId: of(/^campaigns$/), adSetId: of(/^adsets$/), adAccountId: of(/^adaccounts$/), assetId: of(/^creativeassets$/), accountIds: [of(/^socialaccounts$/)], warehouseId: of(/^warehouses$/), branchId: of(/^branches$/), brandId: of(/^brands$/), conversationId: of(/^conversations$/), paymentId: of(/^payments$/), shipmentId: of(/^shipments$/), returnId: of(/^returnrequests$/), supplierId: of(/^suppliers$/), segmentId: of(/^segments$/), contentId: of(/^contentitems$/), briefId: of(/^contentbriefs$/), clientOrgId: A.org, organizationId: A.org, org: A.org, ids: all.slice(0, 60), items: [{ productId: of(/^products$/), qty: 1 }], lines: [{ productId: of(/^products$/), qty: 1 }], name: "hacked", title: "hacked", text: "hacked", status: "cancelled", approve: true, qty: 1, change: 1, reason: "restock", amount: 1, reference: "HACK", note: "hacked", decision: "approve" };
   // shop A's own work that was already queued (a comment the worker reads, …) must be finished first: the picture is
   // taken when it stays the same for 5 s
+  // and no AI request of A still waits for the model: its held credits were taken during the test (up to 240 s, AI.REQUEST_MS)
+  const held = () => Number(mongo(`print(db.creditreservations.countDocuments({ organizationId: "${A.org}", status: "held" }))`));
   let before_ = picture();
-  for (let n = 0; n < 24; n++) { await new Promise((r) => setTimeout(r, 5000)); const again = picture(); if (JSON.stringify(again) === JSON.stringify(before_)) break; before_ = again; }
+  for (let n = 0; n < 60; n++) { await new Promise((r) => setTimeout(r, 5000)); const again = picture(); if (JSON.stringify(again) === JSON.stringify(before_) && !held()) break; before_ = again; }
   assert.ok(Object.keys(before_).length >= 30, "shop A has records to protect");
   const jobs = [];
   for (const [m, p] of writes) { const n = (p.match(/\{/g) || []).length; if (!n) { jobs.push([m, p, p]); continue; } for (const id of all) jobs.push([m, p, p.replace(/\{\w+\}/g, id)]); }
@@ -63,7 +65,9 @@ test("every write address and every read of one record, with every id of another
   await Promise.all(Array.from({ length: 24 }, async () => {
     while (i < jobs.length) {
       const [m, p, url] = jobs[i++];
-      const go = () => fetch(BASE + url, { method: m, headers: { "Content-Type": "application/json", Cookie: B.cookie }, redirect: "manual", body: m === "DELETE" || m === "GET" ? undefined : JSON.stringify(refs), signal: AbortSignal.timeout(90000) });
+      const go = () => fetch(BASE + url, { method: m, headers: { "Content-Type": "application/json", Cookie: B.cookie }, redirect: "manual", body: m === "DELETE" || m === "GET" ? undefined : JSON.stringify(refs), signal: AbortSignal.timeout(420000) });
+      // 420 s: the addresses that make B's own AI text wait their turn for the one model (up to 150 s) and answer within two
+      // rounds; 24 at once on one GPU took longer than the earlier 90 s. A real hang still ends as status 0.
       // a kept connection that the server closed meanwhile: asked once more
       const r = await go().catch(go).catch((e) => ({ status: 0, text: async () => `${e.message} ${e.cause?.code || ""}` }));
       const t = await r.text();

@@ -21,6 +21,9 @@ x-app-env: &app-env
   DNS_SERVERS: system
   REDIS_URL: redis://redis:6379
   OLLAMA_URL: http://ollama:11434
+  # as in production (docker-compose.prod.yml): the 4B models completely on a 4 GB card. Ollama's own split put 27 of 37
+  # layers there, a content plan took more than 5 minutes and the tests timed out. Without a GPU the setting does nothing.
+  AI_FULL_GPU_MODELS: ${AI_FULL_GPU_MODELS:-qwen3:4b-instruct-2507-q4_K_M,qwen3:4b}
   S3_ENDPOINT: http://minio:9000
   S3_BUCKET: marketingflow-v2
   ORCHESTRATION_ENGINE: ${ORCHESTRATION_ENGINE:-bullmq}
@@ -88,19 +91,20 @@ services:
       OLLAMA_NUM_PARALLEL: "1"
       OLLAMA_FLASH_ATTENTION: "1"
       OLLAMA_KV_CACHE_TYPE: q8_0 # the model and its context fit into a 4 GB GPU
-    volumes: [ollama_data:/root/.ollama]
+    volumes: [ollama_data:/root/.ollama, ./docker/ollama-start.sh:/ollama-start.sh:ro]
     networks: [ai]
     deploy:
       resources:
         reservations:
           devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
-    # Ollama looks for the GPU once, when it starts. After a reboot Docker Desktop started it before the GPU was passed
-    # through: the models ran on the CPU (several times slower) until Ollama was restarted by hand. It now waits up to
-    # 90 s for the card. Without NVIDIA tools (no GPU) it starts at once.
-    entrypoint: ["/bin/sh", "-c", "if command -v nvidia-smi >/dev/null 2>&1; then i=0; until nvidia-smi -L 2>/dev/null | grep -q GPU || [ $$i -ge 45 ]; do i=$$((i+1)); sleep 2; done; fi; exec /bin/ollama serve"]
+    # Ollama looks for the GPU once, when it starts, and stays on the CPU (several times slower) if it misses it: after a
+    # reboot (card not passed through yet) and when the whole stack started at once (its GPU search timed out). The
+    # script waits for the card and starts Ollama again if it took the CPU. Without NVIDIA tools it starts at once.
+    entrypoint: ["/bin/sh", "/ollama-start.sh"]
     # start_period: the wait for the GPU (and a slow first start) doesn't use up the retries, so "docker compose up"
     # doesn't give up on its dependants ("dependency failed to start")
-    healthcheck: { test: ["CMD", "ollama", "list"], interval: 10s, timeout: 10s, retries: 12, start_period: 120s }
+    # healthy only after docker/ollama-start.sh has chosen the server it keeps (the GPU one)
+    healthcheck: { test: ["CMD-SHELL", "test -f /tmp/ollama-ready && ollama list >/dev/null"], interval: 10s, timeout: 10s, retries: 12, start_period: 120s }
 
   # Downloads the models once, then exits
   ollama-models:

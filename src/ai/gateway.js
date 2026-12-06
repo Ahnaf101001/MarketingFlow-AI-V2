@@ -93,6 +93,7 @@ async function record(org, row) {
 //   degraded()  -> what to use when no model worked
 // Returns { data, text, model, cache, degraded, flags }
 async function run(opts) {
+  opts = { ...opts, deadline: opts.deadline || Date.now() + AI.REQUEST_MS }; // one limit for the whole request (src/config.js)
   const { task, language = "any", images = [], fresh = false, cacheTags = [] } = opts;
   const org = opts.org || context()?.org;
   const t = TASKS[task];
@@ -176,10 +177,14 @@ async function run(opts) {
 // Ask one model; when the answer fails validation, ask once more with the reason
 async function tryModel(org, opts, task, model, params, schema, language) {
   let messages = params.messages;
+  // opts.deadline (a time in ms): the wait for the model and both rounds end then, and the caller's degraded() answers.
+  // A 30-day content plan (3 parts, each allowed 240 s and a second round) kept a seller's request open for over 5 minutes.
+  const left = () => (opts.deadline ? opts.deadline - Date.now() : Infinity);
   for (let round = 1; round <= 2; round++) {
     let r;
+    if (left() < 3000) throw Object.assign(fail(503, "The AI is very busy right now. Please try again in a minute. Nothing was charged."), { overload: true });
     try {
-      r = await withModel(model, () => model.adapter.chat({ ...params, messages, model: model.name, contextLength: model.contextLength, timeoutMs: opts.timeoutMs || model.timeoutMs }), opts.maxWaitMs || (TASKS[task].cap === "chat" ? AI.CHAT_WAIT_MS : AI.WAIT_MS));
+      r = await withModel(model, () => model.adapter.chat({ ...params, messages, model: model.name, contextLength: model.contextLength, timeoutMs: Math.min(opts.timeoutMs || model.timeoutMs, left()) }), Math.min(opts.maxWaitMs || (TASKS[task].cap === "chat" ? AI.CHAT_WAIT_MS : AI.WAIT_MS), left()));
     } catch (e) {
       await record(org, { task, providerKey: model.providerKey, model: model.name, success: false, error: e.message.slice(0, 200) });
       if (e.aiDown) registry.refresh();

@@ -277,7 +277,7 @@ Return JSON only: ${ANSWER_SHAPE}`;
   // Too big for the AI plan's limit: the same question, shorter (fewer products, shorter chat)
   if (!tight && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, true);
   // 500 tokens: a 3-4 line reply plus the draft JSON. More only lets a confused answer ramble for 30 s before it is refused.
-  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 500, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => withoutNames(d.reply, k.products), cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
+  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 500, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => withoutNames(d.reply, k.products), cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...productPriceProblems(d?.reply, k.products), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
     if (!tight && /too large|reduce your message|context length|maximum context/i.test(e.message)) return null;
     throw e;
   });
@@ -296,6 +296,27 @@ function withoutNames(reply, products = []) {
   if (typeof reply !== "string") return reply;
   const names = [...new Set(products.flatMap((p) => [p.name, p.nameBn, ...(p.variants || []).map((v) => v.name)]).filter((n) => n && /[ঀ-৿]/.test(n)))].sort((a, b) => b.length - a.length);
   return names.reduce((s, n) => s.split(n).join(" "), reply);
+}
+
+// An amount written right after a product's name must not be the price of another product. A reply said "AFIYA ৳1,000 –
+// ৳1,250" (AFIYA costs ৳1,250): ৳1,000 is Queen Abaya's price, so the check of all amounts below let it pass.
+function productPriceProblems(reply, products = []) {
+  if (typeof reply !== "string" || products.length < 2) return [];
+  const pricesOf = (p) => new Set((p.variants || []).flatMap((v) => [priceOf(p, v), fullPriceOf(p, v)]));
+  const low = reply.toLowerCase(), hits = [];
+  for (const p of products) for (const n of new Set([p.name, p.nameBn].filter((x) => x && x.trim().length >= 3).map((x) => x.toLowerCase()))) {
+    for (let i = low.indexOf(n); i >= 0; i = low.indexOf(n, i + n.length)) hits.push({ p, at: i, end: i + n.length });
+  }
+  // a name inside a longer one ("ইকরা আবায়া" in "ইকরা আবায়া-2") belongs to the longer one
+  const kept = hits.filter((h) => !hits.some((o) => o !== h && o.at <= h.at && o.end >= h.end && o.end - o.at > h.end - h.at)).sort((a, b) => a.at - b.at);
+  const out = [];
+  kept.forEach((h, k) => {
+    // up to the next product name, the end of the sentence, or 40 characters
+    const after = reply.slice(h.end, Math.min(kept[k + 1]?.at ?? reply.length, h.end + 40)).split(/[.!?।\n]|,\s+(?=\D)/)[0];
+    const own = pricesOf(h.p), others = new Set(products.filter((x) => x !== h.p).flatMap((x) => [...pricesOf(x)]));
+    for (const a of V.amountsIn(after)) if (!own.has(a) && others.has(a)) out.push(`${h.p.name} costs ${[...own].sort((x, y) => x - y).map(taka).join(" / ")}, not ${taka(a)}`);
+  });
+  return [...new Set(out)];
 }
 
 // The answer may only name amounts that were in what we gave the model (FR-COM-KB-04, AC 13). Total maths is done by code.
@@ -930,6 +951,9 @@ function categoryWords(said) {
   for (const [key, names] of Object.entries(CATEGORY_NAMES)) if (names.some((n) => said.includes(` ${normalizeText(n).trim()}`))) found.add(key);
   return found;
 }
+// How many products a list shows. Long answers are sent in parts (messenger.splitText), so a whole small shop fits:
+// a cut list ("…and 3 more") left customers asking again.
+const LIST_MAX = 40;
 // Several products of the asked kind: each with its lowest price today (offers included) and if it is in stock
 function categoryAnswer(list, t, price) {
   const lang = writtenIn(t);
@@ -938,13 +962,13 @@ function categoryAnswer(list, t, price) {
     banglish: { from: (x) => `${x} theke`, out: " (stock e nei)", head: price ? "Amader dam:" : "Amader ache:", more: (n) => `…aro ${n} ta ache.`, ask: "Kon ta dekhte chan? 😊" },
     bn: { from: (x) => `${x} থেকে`, out: " (স্টকে নেই)", head: price ? "আমাদের দাম:" : "আমাদের আছে:", more: (n) => `…আরও ${n}টি আছে।`, ask: "কোনটা দেখতে চান? 😊" },
   }[lang];
-  const rows = list.slice(0, 8).map((p) => {
+  const rows = list.slice(0, LIST_MAX).map((p) => {
     const low = Math.min(...p.variants.map((v) => priceOf(p, v)));
     const open = p.alwaysAvailable || p.variants.some((v) => v.available > 0);
     return `• ${p.name}: ${W.from(taka(low))}${open ? "" : W.out}`;
   });
-  const more = list.length > 8 ? `\n${W.more(list.length - 8)}` : "";
-  return { text: `${W.head}\n${rows.join("\n")}${more}\n${W.ask}`, intent: price ? "price" : "availability", productIds: list.slice(0, 8).map((p) => p._id) };
+  const more = list.length > LIST_MAX ? `\n${W.more(list.length - LIST_MAX)}` : "";
+  return { text: `${W.head}\n${rows.join("\n")}${more}\n${W.ask}`, intent: price ? "price" : "availability", productIds: list.slice(0, LIST_MAX).map((p) => p._id) };
 }
 
 /* ---------- colours and sizes of the variants ---------- */
@@ -1032,9 +1056,9 @@ async function catalogAnswer(org, words, prices = false) {
   };
   const shown = [], lines = [];
   for (const [c, ps] of groups) {
-    if (shown.length >= 10) break;
+    if (shown.length >= LIST_MAX) break;
     if (groups.size > 1 && c) lines.push(`${categoryLabel(c, lang)}:`);
-    for (const p of ps.slice(0, 10 - shown.length)) { lines.push(`• ${p.name}: ${from(p)}`); shown.push(p); }
+    for (const p of ps.slice(0, LIST_MAX - shown.length)) { lines.push(`• ${p.name}: ${from(p)}`); shown.push(p); }
   }
   const rest = open.length - shown.length;
   const head = prices
@@ -1251,4 +1275,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX };
