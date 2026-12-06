@@ -787,3 +787,10 @@ test("chat: a price written after a product's name must be that product's, and l
   const a = categoryAnswer(many, "abaya price koto?", true);
   assert.ok(LIST_MAX >= 13 && a.productIds.length === 13 && !/aro \d+ ta ache/.test(a.text), "all 13 are listed");
 });
+
+test("chat: a question about the refund policy is answered; a refund request or a complaint goes to a person", () => {
+  const { HUMAN_WORDS, POLICY_QUESTION } = require("../src/services/agent");
+  const handsOff = (t) => HUMAN_WORDS.test(t) && !POLICY_QUESTION(t);
+  for (const q of ["What is your return and refund policy?", "refund er niyom ki?", "রিফান্ডের নিয়ম কী?", "How do refunds work?"]) assert.equal(handsOff(q), false, q);
+  for (const q of ["I want a refund", "Amar order ta torn asche, refund chai", "product নষ্ট, refund চাই", "টাকা রিফান্ড দিন", "I want to talk to a human", "What is your refund policy? the abaya came damaged"]) assert.equal(handsOff(q), true, q);
+});

@@ -45,6 +45,11 @@ const { sha256 } = require("../lib/crypto");
 const CONFIRM_WORDS = /^(confirm(ed)?|yes|yeah|yep|ok(ay)?|done|sure|হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|কনফার্ম|ওকে|ji|hae|ha)$/i;
 const CHANGE_WORDS = /^(change|edit|বদল|পরিবর্তন)/i;
 const HUMAN_WORDS = /(human|real person|agent|manush|মানুষ|complain|অভিযোগ|refund|রিফান্ড|ফেরত দিতে|damaged|broken|নষ্ট|ভাঙা|fraud|প্রতারণা|scam)/i;
+// "What is your return and refund policy?" asks about a rule the shop has approved: answered, not handed off (a person only
+// as a last resort). A request ("I want a refund", "amar refund chai", "টাকা ফেরত চাই") or a complaint still goes to a person.
+const POLICY_ASK = /\b(?:policy|policies|rules?|how (?:do|does|can|long)|what(?:'s| is| are)|niyom|kivabe|kibhabe)\b|নিয়ম|নীতি|কিভাবে|কীভাবে/i;
+const WANTS_SOMETHING = /\b(?:i want|i need|i'd like|give (?:me|back)|my order|amar|chai|chay|den|diben|korben)\b|চাই|দিন|দেবেন|আমার/i;
+const POLICY_QUESTION = (t) => POLICY_ASK.test(t) && !WANTS_SOMETHING.test(t) && !/(human|real person|agent|manush|মানুষ|complain|অভিযোগ|damaged|broken|নষ্ট|ভাঙা|fraud|প্রতারণা|scam)/i.test(t);
 // "apni ki robot?", "are you a bot?", "is this AI?", "আপনি কি মানুষ?": a question about the assistant itself
 const ASK_IDENTITY = /\b(?:are you|r u|is this|apni ki|tumi ki)\b[^?]{0,20}\b(?:robot|bot|chat ?bot|ai|a\.i\.?|human|real person|real human|manush)\b|(?:আপনি|তুমি|এটা)\s*(?:কি|কী)\s*(?:রোবট|বট|এআই|মানুষ|আসল মানুষ)/i;
 const IDENTITY_TEXT = {
@@ -570,7 +575,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     conv.slaDueAt = null;
     return;
   }
-  if (HUMAN_WORDS.test(text)) return handToHuman(org, conv, `Customer said: "${text.slice(0, 80)}"`, settings.ai.handoffMessage);
+  if (HUMAN_WORDS.test(text) && !POLICY_QUESTION(text)) return handToHuman(org, conv, `Customer said: "${text.slice(0, 80)}"`, settings.ai.handoffMessage);
   // The customer came from an ad (in the last day): find the product it shows, so "Price?" gets a real answer
   const ad = conv.adContext;
   const adFresh = ad && !ad.used && Date.now() - new Date(ad.at).getTime() < 24 * 3600e3;
@@ -1275,4 +1280,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION };
