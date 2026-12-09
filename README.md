@@ -115,6 +115,18 @@ public/js/kit.js          lists, forms, tabs for the pages in public/js/pages/
 **A new API path** must be in `POLICY` (`src/platform/permissions.js`), otherwise only the owner may use it.
 **A new workflow**: add it to `src/data/workflows.js`, its steps to `src/services/workflowSteps.js`. n8n needs no change: its one loop asks the backend what comes next (`/internal/n8n/plan`, `next` in every `/internal/n8n/step` answer). Only a new AI task (`ai:`) adds a lane: then `npm run n8n:build` and import.
 
+## Bulk product import (any file)
+
+Products → **📥 Bulk Import Products (Any File)** (also on Catalogue → Catalogue sync). Three steps: choose files → check every row → save in batches.
+
+- **Files**: .xlsx, .csv / .tsv, .pdf (text PDFs; the table's columns are found from the header), .docx (tables and pictures), .txt, .json, .zip (files + photos), loose .jpg / .png / .webp. Old binary .xls / .doc: save as .xlsx / .docx first.
+- **Price lists** like the TECHNOKIT list (`tests/fixtures/import/`): category rows ("101 BLOOD GLUCOSE…"), section headers in the middle ("Discount TP Price", "Current TP / New TP"), `COO:` / `Mfg.` lines (→ details), "3,13,600.00" numbers, broken characters (`4â€•` → `4"`). Code → SKU, Product Name → name, Brand, Pack Size, TP → cost price, MRP / New TP → price, Discount TP, Remarks.
+- **No MRP**: the row is flagged "Missing Price" (never guessed). Options: use the TP as the price, or save it as a **draft** (hidden from the AI, the shop and Meta until it has a price).
+- **Photos**: pictures inside the Excel / Word row, then file names by SKU, then by product name, then by row number; a photo per row in the preview. Unused imported photos are removed after a day (job "import photos"). Category picture cards are optional and off by default, because the AI sends product pictures to customers.
+- **Free text** (no table): simple "name – price" lines, then the self-hosted AI (`knowledge.extract`, benchmark-gated; its prices must appear in the text). No paid AI.
+- **Duplicates**: same SKU (or same name without SKU) in the workspace → skip, update, or create new. Saving writes products, variants, starting stock (stock movements "initial"), photos, one audit entry per batch, and refreshes the AI's product answers.
+- **API**: `POST /api/commerce/products/import/parse` (multipart `files`; `priceFrom=tp`, `ai=0`) → preview rows, nothing saved · `POST …/import/image` `{ image }` → `{ url }` · `POST …/import/commit` `{ rows (≤200), mode: skip|update|create, missingPrice: draft|skip, defaultStock }`. Permission: `catalogue.edit`; stock needs `inventory.edit`. Code: `src/services/bulkProductImport.js`, `src/routes/productImport.js`, `public/js/pages/bulkImport.js`; tests: `tests/import.test.js`.
+
 ## Main rules in the code
 
 - **Stock**: pending = reserved for a limited time; confirmed (or paid / shipped, Setup → Policies) = deducted; a return waits in quarantine until it is inspected. Reserve, deduct and release are transactions (`services/stock.js`).

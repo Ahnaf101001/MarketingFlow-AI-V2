@@ -70,7 +70,7 @@ async function catalogueSync(box) {
   const [m, sources, open] = await Promise.all([get("/api/catalogue/meta"), get("/api/catalogue/sync"), get("/api/catalogue/conflicts")]);
   const c = m.config, truth = { ...m.defaults, ...(c.fieldTruth || {}) }, edit = can("catalogue.edit");
   const LABEL = { here: t("here"), meta: t("at Meta"), ask: t("ask me"), website: t("website"), erp: "ERP" };
-  box.innerHTML = head("Catalogue sync", "For every field: whose value counts. What doesn't fit waits for you.", edit ? btn("set", "Meta catalogue") + (c.catalogId ? btn("run", "Sync now", "light") : "") : "") +
+  box.innerHTML = head("Catalogue sync", "For every field: whose value counts. What doesn't fit waits for you.", edit ? btn("bulkImport", "📥 Bulk Import Products (Any File)", "light") + btn("set", "Meta catalogue") + (c.catalogId ? btn("run", "Sync now", "light") : "") : "") +
     tiles([["Differences", open.length], ["Meta catalogue", c.catalogId ? esc(c.catalogId) : "–", c.on ? t("every 2 hours") : t("off")], ["Last sync", c.lastRunAt ? when(c.lastRunAt) : "–", c.result ? `${c.result.sent} ${t("sent")} · ${c.result.taken} ${t("taken over")}` : ""]]) +
     (c.lastError ? card("", `<p class="note">${esc(c.lastError)}</p>`) : "") +
     card("Source of truth", table([["Field", (f) => esc(t(f))], ["Meta", (f) => pill(LABEL[truth[f]], truth[f] === "ask" ? "yellow" : "blue")], ...sources.filter((s) => s.source !== "meta").map((s) => [esc(s.source), (f) => pill(LABEL[s.fieldTruth?.[f] || "here"] || "–", "grey")])], m.fields)) +
@@ -78,6 +78,7 @@ async function catalogueSync(box) {
   const go = (use) => async (el) => { await post(`/api/catalogue/conflicts/${el.dataset.id}/resolve`, { use }); toast(t("Saved")); await catalogueSync(box); };
   onAction(box, {
     ours: go("ours"), theirs: go("theirs"), ignore: go("ignore"),
+    bulkImport: async () => (await import("./bulkImport.js")).openBulkImport(() => catalogueSync(box)),
     run: async () => { const r = await post("/api/catalogue/meta/sync"); toast(`${r.sent} ${t("sent")} · ${r.taken} ${t("taken over")} · ${r.conflicts} ${t("differences")}`); await catalogueSync(box); },
     set: async () => {
       const list = await get("/api/catalogue/meta/catalogues").catch((e) => { toast(e.message, true); return []; });

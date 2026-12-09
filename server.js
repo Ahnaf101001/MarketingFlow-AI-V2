@@ -105,6 +105,7 @@ app.use("/api/approvals", W.approvalRoutes);
 app.use("/api/automation", W.automation);
 app.use("/api/audit", W.auditRoutes);
 app.use("/api/governance", W.governanceRoutes);
+app.use(["/api/commerce/products/import", "/api/products/import"], require("./src/routes/productImport")); // bulk import from any file
 app.use("/api/products", require("./src/routes/products"));
 app.use("/api/catalogue", C.catalogue);
 app.use("/api/regulated", C.regulated);

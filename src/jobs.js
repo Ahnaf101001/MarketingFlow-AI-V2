@@ -35,6 +35,7 @@ const TIMERS = {
   "meta catalogue": ["sync", 2 * 3600e3, () => require("./services/metaCatalogue").syncAll()],
   "website sync": ["sync", 2 * 3600e3, () => require("./services/storeSync").syncAll()],
   "chat photos": ["sync", 6 * 3600e3, () => require("./services/photos").sweepChatPhotos()],
+  "import photos": ["sync", 6 * 3600e3, () => require("./services/bulkProductImport").sweepImportPhotos()],
   "knowledge": ["sync", 3600e3, () => require("./services/knowledge").syncDue()],
   "experiments": ["reports", 6 * 3600e3, () => require("./services/experiments").checkDue()],
   "reports": ["reports", 3600e3, () => require("./services/reports").sendDue()],

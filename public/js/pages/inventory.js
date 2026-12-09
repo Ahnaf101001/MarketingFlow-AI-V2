@@ -9,6 +9,7 @@ import { esc, taka, table, onAction, openModal, toast, options, dateTime, pill, 
 import { pickPhoto, shrinkPhoto } from "../photo.js";
 import { thumb } from "../mobile/kit.js";
 import { optionSummary, sameStock } from "../options.js";
+import { openBulkImport } from "./bulkImport.js";
 
 // show: "" all · "low" low stock · "offer" on offer · "archived"
 let filters = { q: "", show: "" };
@@ -19,6 +20,7 @@ export async function render(root, params) {
   onAction(root, {
     add: () => productForm(null, () => draw(root)),
     offerAll: () => offerForAll(() => draw(root)),
+    bulkImport: () => openBulkImport(() => draw(root)),
     edit: (el) => productForm(find(el), () => draw(root)),
     adjust: (el) => adjustForm(find(el), () => draw(root)),
     history: (el) => showHistory(find(el)),
@@ -43,11 +45,11 @@ async function draw(root) {
   const nothingYet = !all.length && !filters.q && !archived;
   root.innerHTML = `
     <div class="page-head"><div><h1>Products</h1><p>Add what you sell, in your own words. The AI answers customers from here.</p></div>
-      <div class="row"><button class="btn light" data-action="offerAll">🏷️ Offer for all</button><button class="btn" data-action="add">+ Add product</button></div></div>
+      <div class="row"><button class="btn light" data-action="offerAll">🏷️ Offer for all</button><button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button><button class="btn" data-action="add">+ Add product</button></div></div>
     <div class="card">
       <div class="filters"><input data-filter="q" placeholder="Search products…" value="${esc(filters.q)}">
         ${chips([["", "All", archived ? null : all.length || null], ["low", "Low stock", count("low")], ["offer", "On offer", count("offer")], ["archived", "Archived"]], filters.show, "filter")}</div>
-      ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button>`) : table([
+      ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button> <button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button>`) : table([
         ["Product", (p) => `<div class="prod-cell">${thumb(p.imageUrl, p.name)}<div><b>${esc(p.name)}</b>${detailsLine(p) ? `<div class="small muted">${esc(detailsLine(p))}</div>` : ""}</div></div>`],
         ["Price", (p) => (p.offerOn
           ? `<b>${taka(p.salePrice)}</b> <s class="small muted">${taka(p.price)}</s><div>${pill(offerText(p.offer), "pink")}</div>${p.offer.until ? `<div class="small muted">until ${untilText(p.offer.until)}</div>` : ""}`

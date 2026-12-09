@@ -52,7 +52,7 @@ function allows(granted, wanted) {
 const POLICY = [
   ["/notifications", "any", "any"], ["/push", "any", "any"], ["/workspaces", "any", "any"], ["/approvals", "any", "any"], ["/me", "any", "any"],
   ["/overview", "overview.view", "overview.view"],
-  ["/products", "catalogue.view", "catalogue.edit"], ["/catalogue", "catalogue.view", "catalogue.edit"], ["/media", "media.view", "media.edit"],
+  ["/products", "catalogue.view", "catalogue.edit"], ["/commerce/products", "catalogue.view", "catalogue.edit"], ["/catalogue", "catalogue.view", "catalogue.edit"], ["/media", "media.view", "media.edit"],
   ["/regulated", "orders.view", "regulated.approve"],
   ["/inventory", "inventory.view", "inventory.edit"],
   ["/orders", "orders.view", "orders.edit"], ["/customers", "customers.view", "customers.edit"], ["/crm", "customers.view", "customers.edit"], ["/leads", "leads.view", "leads.edit"],
