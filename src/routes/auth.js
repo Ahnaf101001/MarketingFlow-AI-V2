@@ -8,6 +8,7 @@ const { startSession, endSession, currentUser, requireLogin, forgetSessions } = 
 const { DEFAULT_TENANT, ALLOW_SIGNUP, SUPPORT_CONTACT } = require("../config");
 const { sha256 } = require("../lib/crypto");
 const mfa = require("../platform/mfa");
+const { runSystem } = require("../lib/tenant");
 const { audit } = require("../platform/audit");
 
 const validEmail = (e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
@@ -89,11 +90,30 @@ router.post("/mfa/confirm", requireLogin, handle(async (req, res) => {
   await audit(req.org, "mfa.enabled", { actor: req.user, ip: req.ip });
   res.json({ ok: true, recovery });
 }));
-router.post("/mfa/off", requireLogin, handle(async (req, res) => {
-  if (req.user.isAdmin) throw fail(400, "Super Admins need two-step login");
+// Whether this person may turn two-step login off, and why not (the Security page shows the reason)
+async function offRule(req) {
+  if (req.user.isAdmin && require("../services/platformSettings").current().requireAdminMfa) return "Every Super Admin must use two-step login (Super Admin → System settings → Security and AI).";
+  const org = await runSystem(() => Organization.findById(req.org).select("security").lean());
+  if (require("../middleware/auth").mfaRule(org?.security?.requireMfa, req.perms)) return "This workspace requires two-step login for your role (Setup → Policies → Two-step login).";
+  return "";
+}
+router.get("/mfa/status", requireLogin, handle(async (req, res) => {
+  const blocked = req.user.mfaOn ? await offRule(req) : "";
+  res.json({ on: !!req.user.mfaOn, canTurnOff: !!req.user.mfaOn && !blocked, offBlockedBy: blocked, recoveryLeft: req.user.mfaOn ? await mfa.recoveryLeft(req.user.id) : 0 });
+}));
+const turnOff = handle(async (req, res) => {
+  const blocked = await offRule(req);
+  if (blocked) throw fail(400, blocked, "MFA_REQUIRED_BY_POLICY");
   await mfa.turnOff(req.user, req.body.code);
-  await audit(req.org, "mfa.disabled", { actor: req.user, ip: req.ip });
+  await audit(req.org, "mfa.disabled", { actor: req.user, ip: req.ip, summary: "Two-step login turned off" });
   res.json({ ok: true });
+});
+router.post("/mfa/off", requireLogin, turnOff);
+router.post("/2fa/disable", requireLogin, turnOff);
+router.post("/mfa/recovery", requireLogin, handle(async (req, res) => {
+  const recovery = await mfa.regenerateRecovery(req.user, req.body.code);
+  await audit(req.org, "mfa.recovery_regenerated", { actor: req.user, ip: req.ip, summary: "New recovery codes" });
+  res.json({ ok: true, recovery });
 }));
 
 router.post("/logout", handle(async (req, res) => {

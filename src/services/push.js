@@ -41,13 +41,29 @@ async function send(sub, payload) {
   }
 }
 
+// Only the devices of people who want "Phone / computer" alerts and are not in their quiet hours
+async function wanted(org, subs) {
+  const { NotificationPreference } = require("../models");
+  const { inQuiet } = require("../platform/notifications");
+  const prefs = new Map((await NotificationPreference.find({ organizationId: org, userId: { $in: [...new Set(subs.map((s) => s.userId))] } }).lean()).map((p) => [String(p.userId), p]));
+  const tz = await require("../lib/time").tzOf(org);
+  return subs.filter((s) => { const p = prefs.get(String(s.userId)); return !p || (p.channels?.push !== false && !inQuiet(p, new Date(), tz)); });
+}
 async function pushToShop(org, payload) {
   if (!webpush) return 0;
-  const subs = await PushSubscription.find({ organizationId: org }).lean();
+  const subs = await wanted(org, await PushSubscription.find({ organizationId: org }).lean());
   if (!subs.length) return 0;
   await keys();
   const results = await Promise.all(subs.map((s) => send(s, payload)));
   return results.filter(Boolean).length;
 }
+// One person's devices in this workspace (test button): { devices, sent }
+async function pushToUser(org, userId, payload) {
+  if (!webpush) return { devices: 0, sent: 0 };
+  const subs = await PushSubscription.find({ organizationId: org, userId: String(userId) }).lean();
+  if (!subs.length) return { devices: 0, sent: 0 };
+  await keys();
+  return { devices: subs.length, sent: (await Promise.all(subs.map((s) => send(s, payload)))).filter(Boolean).length };
+}
 
-module.exports = { pushReady, keys, send, pushToShop };
+module.exports = { pushReady, keys, send, pushToShop, pushToUser, _wanted: wanted };

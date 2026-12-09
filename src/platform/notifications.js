@@ -11,10 +11,38 @@ const outbound = require("../lib/outbound");
 const time = require("../lib/time");
 
 let mailer = null;
+// Real email needs SMTP_HOST (… SMTP_FROM) in .env. Without it, a development / test server keeps emails as previews
+// (written to the log, nothing leaves the computer); production says "not set up" instead of pretending.
+const PREVIEW = !SMTP.HOST && process.env.NODE_ENV !== "production";
 function mail() {
-  if (!SMTP.HOST) return null;
-  mailer ||= require("nodemailer").createTransport({ host: SMTP.HOST, port: SMTP.PORT, secure: SMTP.PORT === 465, auth: SMTP.USER ? { user: SMTP.USER, pass: SMTP.PASS } : undefined });
+  if (!SMTP.HOST && !PREVIEW) return null;
+  mailer ||= SMTP.HOST
+    ? require("nodemailer").createTransport({ host: SMTP.HOST, port: SMTP.PORT, secure: SMTP.PORT === 465, auth: SMTP.USER ? { user: SMTP.USER, pass: SMTP.PASS } : undefined, connectionTimeout: 15000, greetingTimeout: 15000 })
+    : require("nodemailer").createTransport({ jsonTransport: true });
   return mailer;
+}
+const emailStatus = () => ({ mode: SMTP.HOST ? "smtp" : PREVIEW ? "preview" : "off", host: SMTP.HOST || "", from: SMTP.FROM || SMTP.USER || "",
+  note: SMTP.HOST ? "" : PREVIEW ? "Development: emails are only previewed in the log" : "Email is not set up: add SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS and SMTP_FROM to .env.prod and restart" });
+const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// The same message as simple HTML (with a button to open the dashboard) and as plain text
+function emailHtml(subject, body, url = "") {
+  const link = url ? `<p style="margin:24px 0 0"><a href="${escHtml(url)}" style="background:#4f46e5;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;display:inline-block;font-weight:600">Open MarketingFlow</a></p>` : "";
+  return `<!doctype html><html><body style="margin:0;background:#f4f5f7;font-family:Arial,Helvetica,sans-serif;color:#111827"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:24px 12px">
+<table role="presentation" width="100%" style="max-width:560px;background:#fff;border-radius:14px;border:1px solid #e7e9ee"><tr><td style="padding:22px 26px;border-bottom:1px solid #e7e9ee;font-weight:700;font-size:16px">MarketingFlow AI</td></tr>
+<tr><td style="padding:22px 26px"><h1 style="font-size:18px;margin:0 0 12px">${escHtml(subject)}</h1><div style="font-size:14px;line-height:1.6;white-space:pre-line">${escHtml(body)}</div>${link}</td></tr>
+<tr><td style="padding:14px 26px;border-top:1px solid #e7e9ee;font-size:12px;color:#667085">You get this because email notifications are on (Workspace → Security → My notifications).</td></tr></table></td></tr></table></body></html>`;
+}
+// Sends one email now (test buttons): { ok, mode, error }
+async function sendEmailNow(to, subject, body, url = "") {
+  const t = mail();
+  if (!t) return { ok: false, mode: "off", error: emailStatus().note };
+  try {
+    const info = await t.sendMail({ from: SMTP.FROM || SMTP.USER || "MarketingFlow <no-reply@localhost>", to, subject, text: body, html: emailHtml(subject, body, url) });
+    if (!SMTP.HOST) console.log("📧 email preview:", JSON.stringify({ to, subject }));
+    return { ok: true, mode: emailStatus().mode, id: info.messageId || "" };
+  } catch (e) {
+    return { ok: false, mode: "smtp", error: `The mail server refused it: ${String(e.response || e.message).slice(0, 200)}. Check SMTP_* in .env.prod.` };
+  }
 }
 const fill = (text, data) => String(text || "").replace(/\{\{?(\w+)\}?\}/g, (m, k) => (data[k] === undefined ? "" : String(data[k])));
 
@@ -54,7 +82,10 @@ async function deliver({ org, id, params = [] }) {
       const t = mail();
       if (!t) { m.status = "not_set_up"; m.error = "Email is not set up (SMTP_HOST in .env)"; await m.save(); return; }
       const shop = await Organization.findById(org).select("name").lean();
-      await t.sendMail({ from: SMTP.FROM || SMTP.USER, to: m.to, subject: m.subject || shop?.name, text: m.body });
+      const subject = m.subject || shop?.name || "MarketingFlow";
+      const url = m.audience === "staff" ? require("../config").PUBLIC_BASE_URL || "" : "";
+      await t.sendMail({ from: SMTP.FROM || SMTP.USER || "MarketingFlow <no-reply@localhost>", to: m.to, subject, text: m.body, html: emailHtml(subject, m.body, url) });
+      if (!SMTP.HOST) m.error = "preview only (no SMTP_HOST)";
     } else if (m.channel === "whatsapp") {
       m.providerId = (await whatsapp(org, { to: m.to, body: m.body, template: m.template, params })).message_id || "";
       m.cost = WA.template; // Meta's charge: a channel cost, not an AI cost (FR-COM-CH-04)
@@ -79,14 +110,16 @@ const inQuiet = (p, now = new Date(), tz = time.DEFAULT) => {
 };
 // After a bell notification: emails for the people who want them, outside their quiet hours and not in the digest
 async function staffEmail(org, title, message, view) {
-  if (!SMTP.HOST) return;
+  if (!mail()) return 0;
+  let queued = 0;
   const tz = await time.tzOf(org);
   const prefs = await NotificationPreference.find({ organizationId: org, "channels.email": true, digest: false }).lean();
   for (const p of prefs) {
     if (p.muted?.includes(view) || inQuiet(p, new Date(), tz)) continue;
     const u = await runSystem(() => User.findById(p.userId).select("email").lean());
-    if (u) await send(org, { channel: "email", to: u.email, subject: title, body: message || title });
+    if (u) { await send(org, { channel: "email", to: u.email, subject: title, body: message || title }); queued++; }
   }
+  return queued;
 }
 async function digests() {
   const prefs = await runSystem(() => NotificationPreference.find({ digest: true }).lean());
@@ -103,4 +136,4 @@ async function fromTemplate(org, event, channel, data, language = "en") {
 }
 const team = (org) => Membership.find({ organizationId: org, status: "active" }).lean();
 
-module.exports = { send, deliver, whatsapp, recordChatCost, fill, inQuiet, staffEmail, digests, fromTemplate, team, emailReady: () => !!SMTP.HOST };
+module.exports = { send, deliver, whatsapp, recordChatCost, fill, inQuiet, staffEmail, digests, fromTemplate, team, emailReady: () => !!SMTP.HOST, emailStatus, sendEmailNow, emailHtml };

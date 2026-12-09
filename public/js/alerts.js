@@ -27,7 +27,7 @@ export async function alertsState() {
   return Notification.permission === "granted" && (await subscription()) ? "on" : "off";
 }
 
-async function turnOn() {
+export async function turnOn() {
   const info = await get("/api/push");
   if (!info.ready) throw new Error("Alerts are not ready on the server yet (run npm install, then restart)");
   if ((await Notification.requestPermission()) !== "granted") throw new Error("Alerts were not allowed. Allow notifications for this site in the browser settings.");
@@ -38,7 +38,7 @@ async function turnOn() {
   await post("/api/push/subscribe", { subscription: sub.toJSON(), device: deviceName() });
 }
 
-async function turnOff() {
+export async function turnOff() {
   const sub = await subscription();
   if (!sub) return;
   await post("/api/push/unsubscribe", { endpoint: sub.endpoint });

@@ -214,15 +214,57 @@ export async function policies(root) {
   onAction(root, { save: async (el) => { const k = el.dataset.id; await put(`/api/settings/${k}`, readFields(readForm(root.querySelector(`[data-k="${k}"]`)), { commerce: C, approvals: A, support: S, crm: D, analytics: E, security: M }[k])); toast(t("Saved")); } });
 }
 export async function security(root) {
-  const me = await get("/api/me");
+  const [me, mf, ns] = await Promise.all([get("/api/me"), get("/api/auth/mfa/status"), get("/api/me/notification-status").catch(() => null)]);
   const p = me.preferences || {};
   const N = [{ name: "channels.in_app", label: "In the app", type: "check", value: true }, { name: "channels.push", label: "Phone / computer", type: "check", value: true }, { name: "channels.email", label: "Email", type: "check" }, { name: "quietFrom", label: "Quiet from", type: "time", half: true }, { name: "quietTo", label: "Quiet to", type: "time", half: true }, { name: "digest", label: "One summary a day instead of single emails", type: "check" }];
-  root.innerHTML = head("Security") + card("Two-step login", me.user.mfaOn ? `<p>${pill("on", "green")}</p>${me.user.isAdmin ? "" : btn("off", "Turn off", "light")}` : `<p>${t("A code from an authenticator app. Needed for big refunds and for Super Admins.")}</p>${btn("on", "Turn on")}`) + card("Language", `<select id="l" aria-label="${esc(t("Language"))}">${options([["en", "English"], ["bn", "বাংলা"]], language())}</select>`) + card("My notifications", `<form>${form(N, p)}${btn("save", "Save")}</form>`) + card("My role", kv({ Role: me.role, Permissions: me.perms }));
+  const two = mf.on
+    ? `<div class="row">${pill("on", "green")}${mf.canTurnOff ? btn("off", "Turn off", "light") : ""}${btn("recovery", "Regenerate recovery codes", "light")}</div>
+       <p class="small muted mt">${esc(t("Recovery codes left"))}: ${mf.recoveryLeft}</p>${mf.offBlockedBy ? `<p class="small muted">${esc(t("Turn off is not possible"))}: ${esc(t(mf.offBlockedBy))}</p>` : ""}`
+    : `<p>${t("A code from an authenticator app. Needed for big refunds and for Super Admins.")}</p>${btn("on", "Turn on")}`;
+  const mailLine = !ns ? "" : ns.email.mode === "smtp" ? `${pill(t("Email ready"), "green")} <span class="small muted">${esc(ns.email.from)}</span>` : ns.email.mode === "preview" ? `${pill(t("Email preview only"), "yellow")} <span class="small muted">${esc(t(ns.email.note))}</span>` : `${pill(t("Email not set up"), "red")} <span class="small muted">${esc(t("The server has no mail account yet (SMTP). Ask the platform admin."))}</span>`;
+  root.innerHTML = head("Security") + card("Two-step login", two) + card("Language", `<select id="l" aria-label="${esc(t("Language"))}">${options([["en", "English"], ["bn", "বাংলা"]], language())}</select>`) +
+    card("My notifications", `<form>${form(N, p)}<div class="row">${btn("save", "Save")}${btn("test", "Send test notification", "light")}</div></form><p class="mt">${mailLine}</p><div class="alerts-box mt" id="secAlerts"></div>`) + card("My role", kv({ Role: me.role, Permissions: me.perms }));
   root.querySelector("#l").onchange = async (e) => { setLanguage(e.target.value); await put("/api/me/language", { language: e.target.value }); location.reload(); };
+  const alertsBox = root.querySelector("#secAlerts");
+  const { drawAlertsBox, turnOn: alertsOn, turnOff: alertsOff, alertsState } = await import("../alerts.js");
+  drawAlertsBox(alertsBox);
+  const codes = (list) => {
+    const text = list.join("\n");
+    const body = ask("Recovery codes", [], { label: "I saved them", extra: `<p>${t("Each works once, if you lose your phone. Keep them somewhere safe.")}</p><pre class="kit-pre" style="font-size:15px;letter-spacing:1px">${esc(text)}</pre><div class="row">${btn("copyCodes", "Copy", "sm light")}${btn("downloadCodes", "Download", "sm light")}</div>`, save: () => security(root) });
+    onAction(body, {
+      copyCodes: async () => { try { await navigator.clipboard.writeText(text); toast(t("Copied")); } catch { toast(t("Select the codes and copy them"), true); } },
+      downloadCodes: () => { const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([`MarketingFlow recovery codes for ${me.user.email}\n${new Date().toISOString().slice(0, 10)}\n\n${text}\n`], { type: "text/plain" })), download: "marketingflow-recovery-codes.txt" }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); },
+    });
+  };
   onAction(root, {
-    on: async () => { const s = await post("/api/auth/mfa/setup"); ask("Two-step login", [{ name: "code", label: "Code from the app", required: true }], { label: "Turn on", extra: `<p class="mt">${t("Add this key in your authenticator app")}:</p><p class="kit-pre">${esc(s.secret)}</p><p class="small muted">${esc(s.uri)}</p>`, save: async (x) => { const r = await post("/api/auth/mfa/confirm", x); ask("Recovery codes", [], { label: "I saved them", extra: `<p>${t("Each works once, if you lose your phone")}:</p><p class="kit-pre">${r.recovery.join("\n")}</p>`, save: () => security(root) }); return true; } }); },
-    off: () => ask("Turn off", [{ name: "code", label: "Code", required: true }], { save: async (x) => { await post("/api/auth/mfa/off", x); await security(root); } }),
-    save: async () => { await put("/api/me/preferences", readFields(readForm(root.querySelector("form")), N)); toast(t("Saved")); },
+    on: async () => {
+      const s = await post("/api/auth/mfa/setup");
+      ask("Two-step login", [{ name: "code", label: "Code from the app", required: true }], { label: "Turn on",
+        extra: `<p class="mt">${t("Scan this QR code with Google Authenticator, Microsoft Authenticator, Authy or Bitwarden, then type the 6-digit code it shows.")}</p>
+          ${s.qr ? `<div style="text-align:center;margin:12px 0"><img src="${esc(s.qr)}" alt="${esc(t("QR code for your authenticator app"))}" width="220" height="220" style="image-rendering:pixelated;background:#fff;padding:6px;border-radius:10px;border:1px solid var(--line)"></div>` : ""}
+          <details class="mt"><summary class="small">${t("Can't scan? Show setup key")}</summary><p class="kit-pre mt" style="word-break:break-all">${esc(s.secret)}</p><p class="small muted">${t("Choose “Enter a setup key”, type the key, and pick “Time based”.")}</p></details>`,
+        save: async (x) => { const r = await post("/api/auth/mfa/confirm", x); codes(r.recovery); return true; } });
+    },
+    off: () => ask("Turn off two-step login", [{ name: "code", label: "Code from the app, or a recovery code", required: true }], { label: "Turn off", extra: `<p class="small muted">${t("Your account will only need the password again.")}</p>`, save: async (x) => { await post("/api/auth/mfa/off", x); toast(t("Two-step login is off")); await security(root); } }),
+    recovery: () => ask("Regenerate recovery codes", [{ name: "code", label: "Code from the app", required: true }], { label: "Make new codes", extra: `<p class="small muted">${t("The old recovery codes stop working.")}</p>`, save: async (x) => { const r = await post("/api/auth/mfa/recovery", x); codes(r.recovery); return true; } }),
+    save: async () => {
+      const d = readFields(readForm(root.querySelector("form")), N);
+      await put("/api/me/preferences", d);
+      // "Phone / computer": this device asks the browser for permission and registers for alerts (or stops)
+      const state = await alertsState();
+      try {
+        if (d.channels?.push && state === "off") { await alertsOn(); toast(t("Saved · alerts are on for this device")); }
+        else if (!d.channels?.push && state === "on") { await alertsOff(); toast(t("Saved · alerts are off for this device")); }
+        else toast(t("Saved"));
+      } catch (e) { toast(`${t("Saved")}, ${e.message}`, true); }
+      drawAlertsBox(alertsBox);
+    },
+    test: async () => {
+      const r = await post("/api/me/test-notification");
+      const mail = r.email.ok ? (r.email.mode === "smtp" ? `${t("Email sent to")} ${r.email.to}` : t("Email previewed only (no mail server)")) : `${t("Email")}: ${r.email.error}`;
+      const dev = r.push.devices ? `${r.push.sent}/${r.push.devices} ${t("devices got the alert")}` : t("No device has alerts on: tick Phone / computer and Save");
+      toast(`${mail} · ${dev}`, !r.email.ok || !r.push.sent);
+    },
   });
 }
 

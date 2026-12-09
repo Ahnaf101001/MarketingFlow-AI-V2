@@ -25,7 +25,10 @@ async function setup(user) {
   if (existing?.confirmedAt) throw fail(400, "Two-step login is already on");
   const secret = toBase32(crypto.randomBytes(20));
   await MfaFactor.findOneAndUpdate({ userId: user.id }, { secret: encrypt(secret), confirmedAt: null, recovery: [], lastStep: 0 }, { upsert: true });
-  return { secret, uri: `otpauth://totp/MarketingFlow:${encodeURIComponent(user.email)}?secret=${secret}&issuer=MarketingFlow` };
+  const uri = `otpauth://totp/MarketingFlow:${encodeURIComponent(user.email)}?secret=${secret}&issuer=MarketingFlow`;
+  // a QR code the authenticator app scans (made here, so the key never goes to an outside service)
+  const qr = await require("qrcode").toDataURL(uri, { errorCorrectionLevel: "M", margin: 2, width: 260, color: { dark: "#000000", light: "#ffffff" } }).catch(() => "");
+  return { secret, uri, qr };
 }
 
 // A code works once (lastStep), in the current or the previous 30 seconds
@@ -52,12 +55,22 @@ async function verify(userId, input, { confirm = false } = {}) {
 
 async function confirm(user, code) {
   if (!(await verify(user.id, code, { confirm: true }))) throw fail(400, "Wrong code. Check the time on your phone and try again.");
-  const recovery = Array.from({ length: 8 }, () => crypto.randomBytes(5).toString("hex"));
+  const recovery = newRecovery();
   await MfaFactor.updateOne({ userId: user.id }, { confirmedAt: new Date(), recovery: recovery.map(sha256) });
   await runSystem(() => User.updateOne({ _id: user.id }, { mfaOn: true }));
   forgetSessions();
   return recovery;
 }
+
+const newRecovery = () => Array.from({ length: 8 }, () => crypto.randomBytes(5).toString("hex"));
+// New recovery codes (the old ones stop working); needs a code from the app or an unused recovery code
+async function regenerateRecovery(user, code) {
+  if (!(await verify(user.id, code))) throw fail(400, "Wrong code");
+  const recovery = newRecovery();
+  await MfaFactor.updateOne({ userId: user.id }, { recovery: recovery.map(sha256) });
+  return recovery;
+}
+async function recoveryLeft(userId) { const f = await MfaFactor.findOne({ userId }).select("recovery confirmedAt").lean(); return f?.confirmedAt ? f.recovery.length : 0; }
 
 async function turnOff(user, code) {
   if (!(await verify(user.id, code))) throw fail(400, "Wrong code");
@@ -75,4 +88,4 @@ async function proveSession(sessionId, userId, code) {
   forgetSessions();
 }
 
-module.exports = { setup, confirm, verify, turnOff, proveSession, codeAt, stepNow };
+module.exports = { setup, confirm, verify, turnOff, regenerateRecovery, recoveryLeft, proveSession, codeAt, stepNow };

@@ -121,4 +121,4 @@ async function requireFreshMfa(req) {
   if (!session?.mfaAt || Date.now() - new Date(session.mfaAt) > MFA_FRESH) throw fail(403, "Type the code from your authenticator app to continue", "MFA_REAUTH");
 }
 
-module.exports = { requireAdmin, requireLogin, requireFreshMfa, currentUser, startSession, endSession, forgetSessions, accessIn };
+module.exports = { mfaRule, requireAdmin, requireLogin, requireFreshMfa, currentUser, startSession, endSession, forgetSessions, accessIn };

@@ -22,10 +22,12 @@ router.post("/subscribe", handle(async (req, res) => {
   res.json({ ok: true });
 }));
 
-router.post("/unsubscribe", handle(async (req, res) => {
-  await PushSubscription.deleteOne({ organizationId: req.org, endpoint: String(req.body.endpoint || "") });
+const unsubscribe = handle(async (req, res) => {
+  await PushSubscription.deleteOne({ organizationId: req.org, endpoint: String(req.body?.endpoint || req.query.endpoint || "") });
   res.json({ ok: true });
-}));
+});
+router.post("/unsubscribe", unsubscribe);
+router.delete("/unsubscribe", unsubscribe);
 
 router.post("/test", handle(async (req, res) => {
   const sub = await PushSubscription.findOne({ organizationId: req.org, endpoint: String(req.body.endpoint || "") }).lean();

@@ -86,9 +86,10 @@ router.post("/customers/:org/expire", handle(async (req, res) => res.json(await 
 router.post("/customers/:org/notify", handle(async (req, res) => {
   const c = await customerOrg(req.params.org, { platform: true }), title = String(req.body.title || "").trim().slice(0, 120);
   if (title.length < 2) throw fail(400, "Write a title");
-  await notify(c._id, title, String(req.body.message || "").trim().slice(0, 300), "billing");
-  await log(req, "customer.notified", { org: c._id, entity: "customer", entityId: c._id, summary: title });
-  res.json({ ok: true });
+  const r = await notify(c._id, title, String(req.body.message || "").trim().slice(0, 300), "billing", { wait: true });
+  const email = require("../platform/notifications").emailStatus();
+  await log(req, "customer.notified", { org: c._id, entity: "customer", entityId: c._id, summary: `${title} · in app${r.emails ? ` · ${r.emails} email(s)` : ""}${r.pushes ? ` · ${r.pushes} device(s)` : ""}` });
+  res.json({ ok: true, inApp: r.inApp, emails: r.emails, pushes: r.pushes, emailMode: email.mode, emailNote: email.note });
 }));
 router.get("/customers/:org/quote", handle(async (req, res) => {
   const months = Number(req.query.months || 1);
@@ -354,7 +355,16 @@ router.get("/audit/export", handle(async (req, res) => {
 }));
 
 /* ---------- settings ---------- */
-const facts = () => ({ engine: config.ORCHESTRATION_ENGINE, sandbox: config.SANDBOX, signup: config.ALLOW_SIGNUP, benchmarkGate: config.AI.BENCHMARK_GATE, superAdmins: config.SUPER_ADMIN_EMAILS.length, support: config.SUPPORT_CONTACT || "" });
+const facts = () => ({ engine: config.ORCHESTRATION_ENGINE, sandbox: config.SANDBOX, signup: config.ALLOW_SIGNUP, benchmarkGate: config.AI.BENCHMARK_GATE, superAdmins: config.SUPER_ADMIN_EMAILS.length, support: config.SUPPORT_CONTACT || "",
+  email: require("../platform/notifications").emailStatus(), push: require("../services/push").pushReady() });
+// "Send test email" (System settings): to the Super Admin's own address, or to the address typed
+router.post("/settings/test-email", handle(async (req, res) => {
+  const to = String(req.body.to || req.user.email).trim();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) throw fail(400, "Write an email address");
+  const r = await require("../platform/notifications").sendEmailNow(to, "MarketingFlow test email", "This is a test from Super Admin → System settings. Email delivery works.", config.PUBLIC_BASE_URL ? `${config.PUBLIC_BASE_URL}/#admin-settings` : "");
+  await log(req, "email.tested", { entity: "settings", summary: `${r.ok ? "sent" : "failed"} (${r.mode})` });
+  res.json({ ...r, to });
+}));
 router.get("/settings", handle(async (req, res) => res.json({ settings: await settings.load(), facts: facts(), mfaOn: req.user.mfaOn })));
 router.put("/settings", handle(async (req, res) => {
   if (req.body.requireAdminMfa === true && !req.user.mfaOn) throw fail(403, "Turn on two-step login for yourself first (Workspace → Security)", "MFA_SETUP");

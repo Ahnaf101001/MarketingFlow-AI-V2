@@ -107,7 +107,11 @@ function editSubscription(c, plans, done) {
     },
   });
 }
-const notifyOne = (c) => ask("Send a notification", [{ name: "title", label: "Title", required: true }, { name: "message", label: "Message", type: "textarea", rows: 3 }], { label: "Send", save: async (x) => { await post(`/api/admin/customers/${c._id}/notify`, x); toast(t("Sent")); } });
+const notifyOne = (c) => ask("Send a notification", [{ name: "title", label: "Title", required: true }, { name: "message", label: "Message", type: "textarea", rows: 3 }], { label: "Send", extra: `<p class="small muted">${t("Shown in their bell; also emailed to people who turned on Email, and sent to phones / computers that turned on alerts.")}</p>`, save: async (x) => {
+  const r = await post(`/api/admin/customers/${c._id}/notify`, x);
+  const mail = r.emailMode === "off" ? t("email not set up on the server") : `${r.emails || 0} ${t("email(s)")}${r.emailMode === "preview" ? ` (${t("preview")})` : ""}`;
+  toast(`${t("Sent")}: ${t("in app")} · ${mail} · ${r.pushes || 0} ${t("device(s)")}`, r.emailMode === "off" && !r.pushes);
+} });
 const giveCredits = (c, done) => ask("Give credits", [{ name: "amount", label: "Credits (negative = take away)", type: "number", required: true, half: true }, { name: "note", label: "Note", half: true }], { save: async (x) => { await post("/api/admin/credits", { ...x, org: c._id }); toast(t("Saved")); await done(); } });
 
 /* ---------- dashboard ---------- */

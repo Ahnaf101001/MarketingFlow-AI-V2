@@ -317,6 +317,19 @@ governanceRoutes.put("/retention", handle(async (req, res) => {
 
 const me = express.Router();
 me.get("/", handle(async (req, res) => res.json({ user: req.user, role: req.role, perms: req.perms, preferences: await M.NotificationPreference.findOne({ organizationId: req.org, userId: req.user.id }).lean() })));
+// "Send test notification" (Security): an email to me and an alert on my devices, with the result of each
+me.post("/test-notification", handle(async (req, res) => {
+  const N = require("../platform/notifications"), base = require("../config").PUBLIC_BASE_URL;
+  const [email, push] = await Promise.all([
+    N.sendEmailNow(req.user.email, "MarketingFlow test notification", "Email notifications work for your account.", base ? `${base}/#security` : ""),
+    require("../services/push").pushToUser(req.org, req.user.id, { title: "MarketingFlow test ✅", body: "Phone / computer alerts work on this device.", url: "/#security" }),
+  ]);
+  res.json({ email: { ...email, to: req.user.email }, push, status: N.emailStatus() });
+}));
+me.get("/notification-status", handle(async (req, res) => {
+  const P = require("../services/push");
+  res.json({ email: require("../platform/notifications").emailStatus(), push: P.pushReady(), devices: await M.PushSubscription.countDocuments({ organizationId: req.org, userId: req.user.id }) });
+}));
 me.put("/preferences", handle(async (req, res) => {
   const d = pick(req.body, ["channels", "quietFrom", "quietTo", "digest", "muted"]);
   for (const k of ["quietFrom", "quietTo"]) if (d[k] && !/^\d{2}:\d{2}$/.test(d[k])) throw fail(400, "Write times like 22:00");
