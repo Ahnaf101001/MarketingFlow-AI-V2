@@ -136,11 +136,20 @@ async function performance(org, days = 30) {
 
 /* ---------- rules before the AI (FR-COM-AR-01, AR-03) ---------- */
 // An approved quick answer: the same question, or all the keywords
+// A keyword quick answer fits a message that is about its topic only: "cash on delivery ache?" yes, but
+// "delivery charge koto ar cash on delivery ache?" asks two things and got only the cash-on-delivery line.
+// At most 4 words more than the keywords; longer messages go on to the approved facts and the model.
+function keywordHit(t, keywords = []) {
+  const ks = keywords.map((k) => normalizeText(k)).filter(Boolean);
+  if (!ks.length || !ks.every((k) => t.includes(k))) return false;
+  const keyWords = ks.reduce((n, k) => n + k.split(" ").filter(Boolean).length, 0);
+  return t.split(" ").filter(Boolean).length <= keyWords + 4;
+}
 async function cannedAnswer(org, text) {
   const t = normalizeText(text);
   if (t.length < 4) return null;
   const rows = await CannedReply.find({ organizationId: org, active: true }).lean();
-  const hit = rows.find((r) => r.question && normalizeText(r.question) === t) || rows.find((r) => r.keywords?.length && r.keywords.every((k) => t.includes(normalizeText(k))) && t.split(" ").length <= 14);
+  const hit = rows.find((r) => r.question && normalizeText(r.question) === t) || rows.find((r) => keywordHit(t, r.keywords));
   if (hit) await CannedReply.updateOne({ _id: hit._id, organizationId: org }, { $inc: { uses: 1 } });
   return hit || null;
 }
@@ -152,4 +161,4 @@ async function replyMode(org, channel, intent) {
   return rows.sort((a, b) => weight(b) - weight(a))[0] || { mode: "auto", threshold: null };
 }
 
-module.exports = { handoff, assign, replied, released, openTicket, checkSla, watchUnanswered, performance, cannedAnswer, replyMode, pickAgent, summarise, isMember };
+module.exports = { handoff, assign, replied, released, openTicket, checkSla, watchUnanswered, performance, cannedAnswer, keywordHit, replyMode, pickAgent, summarise, isMember };

@@ -810,6 +810,27 @@ test("chat: shop questions get no product photos; product turns keep the photos 
   assert.deepEqual(photosForTurn("black abaya ache?", reply("Ji, AFIYA ar Queen Abaya ache"), all).map((p) => p._id), ["a", "q"], "a kind of product: those named in the reply");
 });
 
+test("chat: a photo request without the full name gets only the best match; a reply that is only a price names the product", () => {
+  const { bestPhotoMatches, namePrice } = require("../src/services/agent");
+  const P = (_id, name, category, price) => ({ _id, name, category, imageUrl: `/photos/${_id}`, variants: [{ _id: "v", name: "Default", price }], price });
+  const all = [P("c", "Cotton Panjabi", "Men", 1450), P("e", "Embroidered Eid Panjabi", "Men", 2450), P("f", "Eid Family Combo", "Combo", 3700), P("j", "Dhakai Jamdani Saree", "Women", 6800)];
+  all[2].description = "Matching Eid set: a panjabi for father, a saree for mother and a frock";
+  assert.deepEqual(bestPhotoMatches("Eid Panjabi er chobi dekhan", all).map((p) => p._id), ["e"], "the product's own name beats a word in another's description");
+  assert.deepEqual(bestPhotoMatches("panjabi er pic den", all).map((p) => p._id), ["c", "e"], "equal matches are all shown");
+  assert.deepEqual(bestPhotoMatches("chobi dekhan", all), [], "nothing named: no random photos");
+  assert.equal(namePrice("৳6,800", "জামদানি শাড়ির দাম কত?", all), "Dhakai Jamdani Saree-এর দাম ৳6,800।");
+  assert.equal(namePrice("৳1,450", "Cotton Panjabi er dam koto?", all), "Cotton Panjabi er dam ৳1,450.");
+  assert.equal(namePrice("6800 taka", "how much is the saree?", all), "Dhakai Jamdani Saree: 6800 taka.");
+  assert.equal(namePrice("Cotton Panjabi: ৳1,450.", "x", all), "Cotton Panjabi: ৳1,450.", "a full sentence stays");
+  assert.equal(namePrice("৳999", "x", all), "৳999", "no product with that price: unchanged");
+  const { keywordHit } = require("../src/services/support"), { normalizeText } = require("../src/lib/places");
+  const hit = (q) => keywordHit(normalizeText(q), ["cash", "delivery"]);
+  assert.equal(hit("cash on delivery ache?"), true, "about the quick answer's topic");
+  assert.equal(hit("COD/cash on delivery hobe?"), true);
+  assert.equal(hit("delivery charge koto ar cash on delivery ache?"), false, "two questions: the quick answer would answer only one");
+  assert.equal(hit("delivery charge koto?"), false, "a keyword missing");
+});
+
 test("chat: refund, hours and address questions find the shop's approved fact; Banglish replies get the style guide", () => {
   const { FAQ_TOPICS, FAQ_FILLER, replyLanguage } = require("../src/services/agent");
   const topics = (q) => FAQ_TOPICS.filter((x) => x.ask.test(q)).map((x) => x.topic);

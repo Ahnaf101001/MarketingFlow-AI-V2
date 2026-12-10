@@ -720,6 +720,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     const noStock = missing.find((m) => m.startsWith("stock for "));
     if (noStock) return messenger.reply(org, conv, "ai", `দুঃখিত, ${noStock.replace("stock for ", "")} এখন যথেষ্ট স্টকে নেই। অন্য কোনোটা দেখাব?`);
   }
+  answer.reply = namePrice(answer.reply, ownWords, products);
   const sent = await messenger.reply(org, conv, "ai", answer.reply || settings.ai.handoffMessage, optionButtons(draft, products));
   sent.meta = { intent: answer.intent, confidence: answer.confidence, sources: answer.sourceIds || [], via: "model" };
   conv.slaDueAt = null;
@@ -1218,6 +1219,29 @@ function photosForTurn(words, answer, chosen, contextIds = []) {
   const kindAsked = (p) => p.category && p.category.trim().length >= 3 && t.toLowerCase().includes(p.category.toLowerCase().trim()); // "black abaya ache?"
   return chosen.filter((p) => namesIn(t, p) || (THIS_ONE.test(t) && contextIds.includes(p._id)) || ((browse || kindAsked(p)) && namesIn(answer.reply, p)));
 }
+// Only the best match counts: "Eid Panjabi er chobi" matched "Embroidered Eid Panjabi" with two words and also sent
+// "Cotton Panjabi" and "Eid Family Combo" for one word each. Equal best matches ("borkar pic") are all kept, at most 3;
+// a turn that matches nothing gets no photo (the customer is asked which product).
+function bestPhotoMatches(ownWords, products) {
+  const words = normalizeText(ownWords || "").split(" ").filter((w) => w.length > 2 && !PHOTO_WORDS.test(w));
+  const about = (p) => normalizeText(`${p.name} ${p.nameBn || ""} ${p.category || ""} ${(p.info || []).map((i) => `${i.label} ${i.value}`).join(" ")} ${p.description || ""}`);
+  const named = (p) => normalizeText(`${p.name} ${p.nameBn || ""}`);
+  // a word of the product's own name counts twice: "Eid Panjabi" is the Eid Panjabi, not the combo whose text mentions one
+  const score = (p) => { const a = about(p), n = named(p); return words.reduce((s, w) => s + (n.includes(w) ? 2 : a.includes(w) ? 1 : 0), 0); };
+  const scored = products.filter((p) => p.imageUrl).map((p) => ({ p, s: score(p) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s);
+  return scored.filter((x) => x.s === scored[0].s).slice(0, 3).map((x) => x.p);
+}
+// A reply that is only an amount ("৳6,800") says which product it is about, when exactly one product has that price
+const ONLY_AMOUNT = /^(?:৳|tk\.?|taka)?\s*[\d০-৯][\d০-৯,.]*\s*(?:৳|tk\.?|taka|টাকা)?$/i;
+function namePrice(reply, words, products) {
+  const r = String(reply || "").trim().replace(/[.।!\s]+$/, "");
+  if (!ONLY_AMOUNT.test(r)) return reply;
+  const n = Number(r.replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d)).replace(/[^\d.]/g, ""));
+  const hits = products.filter((p) => (p.variants || []).some((v) => priceOf(p, v) === n));
+  if (hits.length !== 1) return reply;
+  const name = hits[0].name, lang = V.detectLanguage(words);
+  return lang === "bn" ? `${name}-এর দাম ${r}।` : lang === "banglish" ? `${name} er dam ${r}.` : `${name}: ${r}.`;
+}
 async function sendProductPhotos(org, conv, products, answer, ownWords, draft) {
   const asked = PHOTO_WORDS.test(ownWords || "");
   if (!asked && infoTurn(ownWords, products)) return; // address, hours, delivery, payment, returns: no product photos
@@ -1225,12 +1249,8 @@ async function sendProductPhotos(org, conv, products, answer, ownWords, draft) {
   const find = (x) => products.find((p) => p._id === String(x)) || products.find((p) => p.name.toLowerCase() === String(x).toLowerCase().trim());
   let wanted = photosForTurn(ownWords, answer, (Array.isArray(answer.photos) ? answer.photos : []).map(find).filter(Boolean), [...(draft.items || []).map((i) => i.productId), ...(conv.lastProductIds || [])]);
   if (!wanted.length && (asked || promised)) wanted = [...(draft.items || []).map((i) => i.productId), ...(conv.lastProductIds || [])].map(find).filter(Boolean);
-  // "বোরকার পিক দেন" without a product name: up to 3 products with a photo that best match their words
-  if (!wanted.length && (asked || promised)) {
-    const words = normalizeText(ownWords || "").split(" ").filter((w) => w.length > 2);
-    const about = (p) => normalizeText(`${p.name} ${p.nameBn || ""} ${p.category || ""} ${(p.info || []).map((i) => `${i.label} ${i.value}`).join(" ")} ${p.description || ""}`);
-    wanted = products.filter((p) => p.imageUrl).map((p) => ({ p, s: words.filter((w) => about(p).includes(w)).length })).sort((a, b) => b.s - a.s).slice(0, 3).map((x) => x.p);
-  }
+  // "বোরকার পিক দেন" without a product name: the products with a photo that best match their words (at most 3)
+  if (!wanted.length && (asked || promised)) wanted = bestPhotoMatches(ownWords, products);
   wanted = [...new Map(wanted.map((p) => [p._id, p])).values()].slice(0, 3);
   if (wanted.length) conv.lastProductIds = wanted.map((p) => p._id);
 
@@ -1315,4 +1335,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn };
+module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

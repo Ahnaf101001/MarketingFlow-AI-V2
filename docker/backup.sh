@@ -41,10 +41,16 @@ verify() {
   f=${1:-$(newest)}
   f="$DIR/$(basename "$f")"
   if [ ! -f "$f" ]; then say "no backup to verify"; return 1; fi
+  # A test that was cut off (restart of the container during the restore) left its whole copy of the data behind:
+  # every scratch database of an earlier test goes first, and this one is dropped however the restore ends.
+  drop_scratch() { mongosh --quiet "$URI" --eval "db.getMongo().getDBNames().filter((n) => /^verify_[0-9]+\$/.test(n)).forEach((n) => db.getSiblingDB(n).dropDatabase())" >/dev/null 2>&1 || true; }
+  drop_scratch
   t="verify_$(date +%s)"
-  unlock "$f" | mongorestore --quiet --uri "$URI" --archive --gzip --nsInclude "$DB.*" --nsFrom "$DB.*" --nsTo "$t.*" --noIndexRestore
-  n=$(mongosh --quiet "$URI" --eval "const d=db.getSiblingDB('$t');let n=0;for(const c of d.getCollectionNames())n+=d.getCollection(c).countDocuments();print(n)")
-  mongosh --quiet "$URI" --eval "db.getSiblingDB('$t').dropDatabase()" >/dev/null
+  n=0
+  if unlock "$f" | mongorestore --quiet --uri "$URI" --archive --gzip --nsInclude "$DB.*" --nsFrom "$DB.*" --nsTo "$t.*" --noIndexRestore; then
+    n=$(mongosh --quiet "$URI" --eval "const d=db.getSiblingDB('$t');let n=0;for(const c of d.getCollectionNames())n+=d.getCollection(c).countDocuments();print(n)" || echo 0)
+  fi
+  drop_scratch
   say "verified $(basename "$f") $n documents"
   [ "$n" -gt 0 ]
 }
