@@ -1,7 +1,7 @@
 // Bulk import products from any file (price lists, catalogues, Word / PDF / Excel / CSV / JSON / .zip with photos).
 //   1. choose files   2. check every row (edit, photos, category, stock)   3. save in batches with progress
 // Nothing is saved before step 3. The server: /api/commerce/products/import (src/routes/productImport.js).
-import { post } from "../api.js";
+import { get, post } from "../api.js";
 import { esc, taka, openModal, closeModal, toast, options, pill } from "../ui.js";
 import { pickPhoto, shrinkPhoto } from "../photo.js";
 
@@ -11,6 +11,8 @@ const BATCH = 50;
 const STATUS_COLOR = { ready: "green", missing_price: "yellow", duplicate: "red", duplicateName: "red", inFile: "red" };
 
 let S = null; // the import in progress
+let TREE = null; // the product-category tree (GET /api/products/categories), loaded once
+const tree = async () => (TREE ||= await get("/api/products/categories").catch(() => ({ categories: [] })));
 
 export function openBulkImport(onDone) {
   S = { step: 1, files: [], mode: "skip", defaultStock: 0, priceFrom: "none", missingPrice: "draft", thumbs: false, ai: true, data: null, rows: [], filter: "all", q: "", selected: new Set(), busy: false, onDone, done: null };
@@ -100,6 +102,8 @@ async function readFiles() {
   const data = await upload(`${BASE}/parse`, form);
   S.data = data;
   S.rows = data.rows;
+  S.main = "";
+  await tree();
   S.selected = new Set(S.rows.filter((r) => r.status === "ready" || (r.status === "missing_price" && S.missingPrice === "draft") || (S.mode !== "skip" && r.status !== "inFile")).map((r) => r.key));
   if (!S.rows.length) { toast(data.warnings?.[0] || "No products were found in these files", true); return; }
   stepPreview();
@@ -110,7 +114,18 @@ const FILTERS = [["all", "All"], ["ready", "Ready"], ["price", "Needs price"], [
 const matches = (r) => ({
   all: true, ready: r.status === "ready", price: r.price == null || r.price === "", dup: ["duplicate", "duplicateName", "inFile"].includes(r.status),
   issues: (r.issues || []).length > 0, photo: !(r.images || []).length, selected: S.selected.has(r.key),
-})[S.filter] && (!S.q || `${r.sku} ${r.name} ${r.category} ${r.brand}`.toLowerCase().includes(S.q.toLowerCase()));
+})[S.filter] && (!S.main || (r.mainCategory || "") === (S.main === "-" ? "" : S.main)) && (!S.q || `${r.sku} ${r.name} ${r.category} ${r.mainCategory || ""} ${r.subCategory || ""} ${r.brand}`.toLowerCase().includes(S.q.toLowerCase()));
+// the main categories as <option>s ("" = not sorted)
+const mainOptions = (current, first = "Not sorted") => `<option value="">${esc(first)}</option>${(TREE?.categories || []).map((c) => `<option value="${esc(c.name)}" ${c.name === current ? "selected" : ""}>${esc(`${c.icon} ${c.name}`)}</option>`).join("")}`;
+// a new main category for a row: Books & Media / Gaming keep to their fixed subcategories, others keep the sheet group
+function setMain(r, main) {
+  const c = (TREE?.categories || []).find((x) => x.name === main);
+  r.mainCategory = c ? c.name : ""; r.categoryManual = true;
+  if (!c) { r.subCategory = ""; return; }
+  if (c.fixedSubs) r.subCategory = c.subs.includes(r.subCategory) ? r.subCategory : c.subs[0];
+  else if (!r.subCategory) r.subCategory = r.category && r.category !== "General" ? r.category : "Other";
+  for (const k of ["format", "platform", "audience"]) if (!c.facets.includes(k)) r[k] = "";
+}
 
 function counts() {
   const rows = S.rows;
@@ -138,13 +153,14 @@ function stepPreview() {
     <div class="bi-sum">
       <div><b>${c.total}</b><span>Total</span></div><div class="ok"><b>${c.ready}</b><span>Ready</span></div>
       <div class="warn"><b>${c.price}</b><span>Needs price</span></div><div class="bad"><b>${c.dup}</b><span>Duplicates</span></div>
-      <div><b>${cats.length}</b><span>Categories</span></div><div><b>${c.photos}</b><span>With photo</span></div>
+      <div><b>${new Set(S.rows.map((r) => r.mainCategory).filter(Boolean)).size}</b><span>Main categories</span></div><div><b>${cats.length}</b><span>Sheet groups</span></div><div><b>${c.photos}</b><span>With photo</span></div>
     </div>
     ${(d.warnings || []).length ? `<div class="bi-warn">${d.warnings.map((w) => `<div>⚠️ ${esc(w)}</div>`).join("")}</div>` : ""}
     ${(d.unmatchedImages || []).length ? `<div class="small muted mt">${d.unmatchedImages.length} photo(s) didn't match a product. Use “Photo” on a row to choose one.</div>` : ""}
     <div class="bi-tools">
       <input type="search" class="bi-q" placeholder="Search SKU, name, category, brand…" value="${esc(S.q)}">
       <select class="bi-filter">${options(FILTERS, S.filter)}</select>
+      <select class="bi-mainf" aria-label="Main category shown"><option value="">All main categories</option>${(TREE?.categories || []).filter((c) => S.rows.some((r) => r.mainCategory === c.name)).map((c) => `<option value="${esc(c.name)}" ${S.main === c.name ? "selected" : ""}>${esc(`${c.icon} ${c.name} (${S.rows.filter((r) => r.mainCategory === c.name).length})`)}</option>`).join("")}${S.rows.some((r) => !r.mainCategory) ? `<option value="-" ${S.main === "-" ? "selected" : ""}>Not sorted (${S.rows.filter((r) => !r.mainCategory).length})</option>` : ""}</select>
       <button type="button" class="btn sm light" data-bulk="all">Tick shown</button>
       <button type="button" class="btn sm light" data-bulk="none">Untick shown</button>
       <span class="bi-sel muted small"></span>
@@ -153,6 +169,8 @@ function stepPreview() {
       <input class="bi-cat" list="biCats" placeholder="Category for ticked rows">
       <datalist id="biCats">${cats.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
       <button type="button" class="btn sm light" data-bulk="cat">Set category</button>
+      <select class="bi-main" aria-label="Main category for ticked rows">${mainOptions("", "Main category for ticked rows")}</select>
+      <button type="button" class="btn sm light" data-bulk="main">Set main category</button>
       <input type="number" min="0" class="bi-stock" placeholder="Stock for ticked rows" style="width:150px">
       <button type="button" class="btn sm light" data-bulk="stock">Set stock</button>
       <button type="button" class="btn sm light" data-bulk="tp">MRP = TP where missing</button>
@@ -163,6 +181,7 @@ function stepPreview() {
   q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { S.q = q.value; drawRows(body); }, 250); };
   q.onkeydown = (e) => { if (e.key === "Enter") e.preventDefault(); };
   f.onchange = () => { S.filter = f.value; drawRows(body); };
+  const mf = body.querySelector(".bi-mainf"); mf.onchange = () => { S.main = mf.value; drawRows(body); };
   body.addEventListener("click", (e) => onClick(e, body));
   body.addEventListener("change", (e) => onEdit(e, body));
   body.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches("input")) e.preventDefault(); });
@@ -176,12 +195,13 @@ function drawRows(body) {
   body.querySelector(".bi-table").innerHTML = shown.length ? `
     <div class="table"><table class="bi-grid"><thead><tr>
       <th><input type="checkbox" class="bi-all" aria-label="Tick all shown" ${shown.every((r) => S.selected.has(r.key)) ? "checked" : ""}></th>
-      <th>Photo</th><th>SKU</th><th>Product name</th><th>Category</th><th>Brand</th><th>Pack size</th><th>TP</th><th>MRP</th><th>Stock</th><th>Status</th></tr></thead>
+      <th>Photo</th><th>SKU</th><th>Product name</th><th>Main category</th><th>Sheet group</th><th>Brand</th><th>Pack size</th><th>TP</th><th>MRP</th><th>Stock</th><th>Status</th></tr></thead>
     <tbody>${shown.slice(0, MAX_SHOWN).map((r) => `<tr class="${S.selected.has(r.key) ? "" : "off"}">
       <td><input type="checkbox" data-pick="${r.key}" ${S.selected.has(r.key) ? "checked" : ""} aria-label="Import ${esc(r.name)}"></td>
       <td><button type="button" class="bi-photo" data-photo="${r.key}" title="Choose a photo">${(r.images || [])[0] ? `<img src="${esc(r.images[0])}" alt="">` : r.thumbnail ? `<img src="${esc(r.thumbnail)}" alt="">` : "+ Photo"}</button></td>
       <td>${cell(r, "sku", "90px")}</td>
       <td>${cell(r, "name", "240px")}${(r.info || []).length || r.notes ? `<div class="small muted">${esc([...(r.info || []).map((i) => `${i.label}: ${i.value}`), r.notes].filter(Boolean).join(" · "))}</div>` : ""}</td>
+      <td><select data-k="${r.key}" data-f="mainCategory" style="width:190px" aria-label="Main category of ${esc(r.name)}">${mainOptions(r.mainCategory || "")}</select>${r.subCategory ? `<div class="small muted">${esc(r.subCategory)}${[r.audience, r.format, r.platform].filter(Boolean).map((x) => ` · ${esc(x)}`).join("")}</div>` : ""}</td>
       <td>${cell(r, "category", "150px")}</td>
       <td>${cell(r, "brand", "100px")}</td>
       <td>${cell(r, "packSize", "100px")}</td>
@@ -209,6 +229,7 @@ function onEdit(e, body) {
   if (!el.dataset.k) return;
   const r = rowOf(el.dataset.k);
   const v = el.value.trim();
+  if (el.dataset.f === "mainCategory") { setMain(r, v); return drawRows(body); }
   r[el.dataset.f] = el.type === "number" ? (v === "" ? null : Math.max(0, Number(v))) : v;
   if (el.dataset.f === "price") { restatus(r); drawRows(body); }
 }
@@ -222,6 +243,7 @@ async function onClick(e, body) {
     case "all": shown.forEach((r) => S.selected.add(r.key)); break;
     case "none": shown.forEach((r) => S.selected.delete(r.key)); break;
     case "cat": { const v = body.querySelector(".bi-cat").value.trim(); if (!v) return toast("Type a category", true); ticked.forEach((r) => (r.category = v)); toast(`Category set on ${ticked.length} rows`); break; }
+    case "main": { const v = body.querySelector(".bi-main").value; if (!v) return toast("Choose a main category", true); ticked.forEach((r) => setMain(r, v)); toast(`${v} set on ${ticked.length} rows`); break; }
     case "stock": { const v = body.querySelector(".bi-stock").value; if (v === "") return toast("Type a stock number", true); ticked.forEach((r) => (r.stock = Math.max(0, parseInt(v, 10) || 0))); toast(`Stock set on ${ticked.length} rows`); break; }
     case "tp": { let n = 0; ticked.forEach((r) => { if ((r.price == null || r.price === "") && r.costPrice != null) { r.price = r.costPrice; restatus(r); n++; } }); toast(`${n} ticked rows now use the TP as the price`); break; }
   }
@@ -271,7 +293,7 @@ async function stepSave() {
   try {
     for (let i = 0; i < batches; i++) {
       const part = rows.slice(i * BATCH, (i + 1) * BATCH).map((r) => {
-        const out = { key: r.key, sku: r.sku, name: r.name, category: r.category, categoryCode: r.categoryCode, brand: r.brand, packSize: r.packSize, costPrice: r.costPrice, price: r.price, discountPrice: r.discountPrice,
+        const out = { key: r.key, sku: r.sku, name: r.name, category: r.category, categoryCode: r.categoryCode, mainCategory: r.mainCategory || "", subCategory: r.subCategory || "", format: r.format || "", platform: r.platform || "", audience: r.audience || "", categoryManual: !!r.categoryManual, brand: r.brand, packSize: r.packSize, costPrice: r.costPrice, price: r.price, discountPrice: r.discountPrice,
           stock: r.stock, description: r.description, notes: r.notes, info: r.info, size: r.size, colour: r.colour, variant: r.variant, variants: r.variants, images: r.images };
         if (S.thumbs && !(r.images || []).length) out.thumbnail = thumbnail(r);
         return out;

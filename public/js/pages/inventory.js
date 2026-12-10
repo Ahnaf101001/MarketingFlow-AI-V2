@@ -12,11 +12,19 @@ import { optionSummary, sameStock } from "../options.js";
 import { openBulkImport } from "./bulkImport.js";
 
 // show: "" all · "low" low stock · "offer" on offer · "archived"
-let filters = { q: "", show: "" };
+// main / sub / format / platform / audience: the product-category tree (src/data/productCategories.js)
+let filters = { q: "", show: "", main: "", sub: "", format: "", platform: "", audience: "", showEmpty: false };
 let products = [];
+let lowFromLink = false;
+const closed = new Set(); // sections the person folded (kept while the page is open)
+let TREE = null;
+export const loadTree = async () => (TREE ||= await get("/api/products/categories").catch(() => ({ categories: [], facets: {} })));
+const NOT_SORTED = "Not sorted";
+const catOf = (name) => (TREE?.categories || []).find((c) => c.name === name);
 
 export async function render(root, params) {
-  if (params.low) filters.show = "low";
+  // "Running low" on Home opens #inventory?low=1; that filter is for that visit only, so plain #inventory shows everything again
+  if (params.low) { filters.show = "low"; lowFromLink = true; } else if (lowFromLink) { filters.show = ""; lowFromLink = false; }
   onAction(root, {
     add: () => productForm(null, () => draw(root)),
     offerAll: () => offerForAll(() => draw(root)),
@@ -24,11 +32,20 @@ export async function render(root, params) {
     edit: (el) => productForm(find(el), () => draw(root)),
     adjust: (el) => adjustForm(find(el), () => draw(root)),
     history: (el) => showHistory(find(el)),
-    filter: (el) => { filters.show = el.dataset.value; return draw(root); },
+    filter: (el) => { filters.show = el.dataset.value; lowFromLink = false; return draw(root); },
+    main: (el) => { filters.main = el.dataset.value; filters.sub = filters.format = filters.platform = filters.audience = ""; return draw(root); },
+    sub: (el) => { filters.sub = el.dataset.value; return draw(root); },
+    facet: (el) => { filters[el.dataset.facet] = filters[el.dataset.facet] === el.dataset.value ? "" : el.dataset.value; return draw(root); },
+    showEmpty: () => { filters.showEmpty = !filters.showEmpty; return draw(root); },
+    expandAll: () => { closed.clear(); root.querySelectorAll("details.cat-sec").forEach((d) => (d.open = true)); },
+    collapseAll: () => { root.querySelectorAll("details.cat-sec").forEach((d) => { d.open = false; closed.add(d.dataset.group); }); },
     archive: async (el) => { const back = filters.show === "archived"; await post(`/api/products/${el.dataset.id}/archive`, { archived: !back }); toast(back ? "Product is back in the shop" : "Product archived"); draw(root); },
     remove: async (el) => { if (!(await confirmBox("Delete this product for good?", "Delete"))) return; await del(`/api/products/${el.dataset.id}`); toast("Deleted"); draw(root); },
   });
   liveSearch(root, filters, () => draw(root));
+  // folding a section is remembered for the next redraw ("toggle" doesn't bubble: listen while it goes down)
+  root.addEventListener("toggle", (e) => { const d = e.target; if (!d.matches?.("details.cat-sec")) return; d.open ? closed.delete(d.dataset.group) : closed.add(d.dataset.group); }, true);
+  await loadTree();
   await draw(root);
   if (params.add) productForm(null, () => draw(root));
 }
@@ -40,31 +57,90 @@ async function draw(root) {
   const q = filters.q ? `q=${encodeURIComponent(filters.q)}` : "";
   const all = await get(`/api/products?${q}${archived ? "&archived=1" : ""}`);
   const show = { low: (p) => p.lowStock, offer: (p) => p.offerOn };
-  products = show[filters.show] ? all.filter(show[filters.show]) : all;
+  const listed = show[filters.show] ? all.filter(show[filters.show]) : all; // search + All / Low stock / On offer / Archived
   const count = (k) => (archived ? null : all.filter(show[k]).length || null);
   const nothingYet = !all.length && !filters.q && !archived;
+  const mainOf = (p) => p.mainCategory || NOT_SORTED;
+  // a chosen category that has nothing in this view any more falls back to all
+  if (filters.main && !listed.some((p) => mainOf(p) === filters.main) && !catOf(filters.main)) filters.main = "";
+  const inMain = filters.main ? listed.filter((p) => mainOf(p) === filters.main) : listed;
+  const main = catOf(filters.main);
+  const facetKeys = main?.facets || [];
+  const facetOk = (p) => facetKeys.every((k) => !filters[k] || p[k] === filters[k]);
+  products = inMain.filter((p) => (!filters.sub || (p.subCategory || "Other") === filters.sub) && facetOk(p));
   root.innerHTML = `
     <div class="page-head"><div><h1>Products</h1><p>Add what you sell, in your own words. The AI answers customers from here.</p></div>
       <div class="row"><button class="btn light" data-action="offerAll">🏷️ Offer for all</button><button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button><button class="btn" data-action="add">+ Add product</button></div></div>
     <div class="card">
       <div class="filters"><input data-filter="q" placeholder="Search products…" value="${esc(filters.q)}">
         ${chips([["", "All", archived ? null : all.length || null], ["low", "Low stock", count("low")], ["offer", "On offer", count("offer")], ["archived", "Archived"]], filters.show, "filter")}</div>
-      ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button> <button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button>`) : table([
-        ["Product", (p) => `<div class="prod-cell">${thumb(p.imageUrl, p.name)}<div><b>${esc(p.name)}</b>${detailsLine(p) ? `<div class="small muted">${esc(detailsLine(p))}</div>` : ""}</div></div>`],
-        ["Price", (p) => (p.offerOn
-          ? `<b>${taka(p.salePrice)}</b> <s class="small muted">${taka(p.price)}</s><div>${pill(offerText(p.offer), "pink")}</div>${p.offer.until ? `<div class="small muted">until ${untilText(p.offer.until)}</div>` : ""}`
-          : taka(p.price) + (p.offerEnded ? `<div class="small muted">offer ended</div>` : ""))],
-        ["Options", (p) => optionSummary(p.variants.map((v) => ({ name: v.name, price: v.price ?? (p.offerOn ? p.salePrice : p.price), stock: p.alwaysAvailable ? null : v.available })))
-          || p.variants.map((v) => pill(optionText(p, v), p.alwaysAvailable ? "grey" : v.available <= 0 ? "red" : v.available <= p.lowStockAt ? "yellow" : "grey")).join(" ")],
-        ["Stock", (p) => p.alwaysAvailable ? pill("Always available", "green") : sameStock(p.variants.map((v) => ({ name: v.name, stock: v.available }))) != null ? `<b>${sameStock(p.variants.map((v) => ({ name: v.name, stock: v.available })))}</b><div class="small muted">each option</div>` : `<b>${p.available}</b>${p.reserved ? `<div class="small muted">${p.reserved} in orders</div>` : ""}`],
-        ["", (p) => `<div class="row" style="flex-wrap:nowrap;justify-content:flex-end">
-          ${archived ? `<button class="btn sm light" data-action="archive" data-id="${p._id}">Restore</button><button class="btn sm danger" data-action="remove" data-id="${p._id}">Delete</button>`
-            : `${p.alwaysAvailable ? "" : `<button class="btn sm light" data-action="adjust" data-id="${p._id}">Stock +/−</button>`}
-          <button class="btn sm light" data-action="edit" data-id="${p._id}">Edit</button>
-          ${moreMenu(`<button type="button" class="menu-item" data-action="history" data-id="${p._id}">Stock history</button><button type="button" class="menu-item" data-action="archive" data-id="${p._id}">Archive (hide from the AI)</button>`)}`}</div>`],
-      ], products, { emptyText: archived ? "No archived products" : filters.q ? "No products match your search" : "Nothing here" })}
+      ${nothingYet ? "" : categoryBar(listed, inMain, main)}
+      ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button> <button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button>`)
+        : groups(products, archived)}
     </div>`;
 }
+
+// Main-category pills with counts (empty ones folded behind "Show empty"), then the chosen category's subcategory chips
+// and its own filters (Format for Books & Media, Platform for Gaming, For for Fashion & Apparel)
+function categoryBar(listed, inMain, main) {
+  const n = {};
+  for (const p of listed) { const k = p.mainCategory || NOT_SORTED; n[k] = (n[k] || 0) + 1; }
+  const cats = TREE?.categories || [];
+  const full = cats.filter((c) => n[c.name]).sort((a, b) => n[b.name] - n[a.name]);
+  const emptyOnes = cats.filter((c) => !n[c.name]);
+  const pills = [["", "All categories", listed.length], ...full.map((c) => [c.name, `${c.icon} ${c.name}`, n[c.name]]), ...(n[NOT_SORTED] ? [[NOT_SORTED, NOT_SORTED, n[NOT_SORTED]]] : []),
+    ...(filters.showEmpty ? emptyOnes.map((c) => [c.name, `${c.icon} ${c.name}`, 0]) : [])];
+  let html = `<div class="cat-bar" role="toolbar" aria-label="Main categories">${chips(pills, filters.main, "main")}
+    ${emptyOnes.length ? `<button type="button" class="link small" data-action="showEmpty">${filters.showEmpty ? "Hide empty" : `Show empty (${emptyOnes.length})`}</button>` : ""}</div>`;
+  if (filters.main) {
+    const sn = {};
+    for (const p of inMain) { const k = p.subCategory || "Other"; sn[k] = (sn[k] || 0) + 1; }
+    const subs = Object.keys(sn).sort((a, b) => sn[b] - sn[a] || a.localeCompare(b));
+    if (subs.length > 1 || filters.sub) html += `<div class="cat-subs">${chips([["", "All subcategories", inMain.length], ...subs.map((k) => [k, k, sn[k]])], filters.sub, "sub")}</div>`;
+    for (const k of main?.facets || []) {
+      const fn = {};
+      for (const p of inMain) if (p[k]) fn[p[k]] = (fn[p[k]] || 0) + 1;
+      const values = (TREE?.facets?.[k]?.values || []).filter((v) => fn[v] || filters[k] === v);
+      html += `<div class="cat-facet"><span class="small muted">${esc(TREE?.facets?.[k]?.label || k)}:</span>
+        <div class="chips">${values.length ? values.map((v) => `<button type="button" class="chip ${filters[k] === v ? "on" : ""}" data-action="facet" data-facet="${k}" data-value="${esc(v)}">${esc(v)}<span>${fn[v] || 0}</span></button>`).join("")
+          : `<span class="small muted">none set yet: choose it with Edit</span>`}</div></div>`;
+    }
+  }
+  return html;
+}
+
+// The product list in foldable sections: by main category, or by subcategory inside a chosen main category
+function groups(list, archived) {
+  const emptyText = archived ? "No archived products" : filters.q ? "No products match your search" : "Nothing here";
+  if (!list.length) return empty(emptyText);
+  const by = filters.main ? (p) => p.subCategory || "Other" : (p) => p.mainCategory || NOT_SORTED;
+  const map = new Map();
+  for (const p of list) { const k = by(p); if (!map.has(k)) map.set(k, []); map.get(k).push(p); }
+  const keys = [...map.keys()].sort((a, b) => (a === NOT_SORTED) - (b === NOT_SORTED) || map.get(b).length - map.get(a).length || a.localeCompare(b));
+  const cols = columns(archived);
+  const tools = keys.length > 1 ? `<div class="row cat-tools"><span class="small muted">${list.length} products in ${keys.length} ${filters.main ? "subcategories" : "categories"}</span>
+    <button type="button" class="btn sm light" data-action="expandAll">Expand all</button><button type="button" class="btn sm light" data-action="collapseAll">Collapse all</button></div>` : "";
+  return tools + keys.map((k) => {
+    const id = `${filters.main || "*"}|${k}`, c = filters.main ? null : catOf(k);
+    return `<details class="cat-sec" data-group="${esc(id)}" ${closed.has(id) ? "" : "open"}>
+      <summary><b>${esc(c ? `${c.icon} ${k}` : k)}</b><span class="cat-n">${map.get(k).length}</span></summary>${table(cols, map.get(k), { emptyText })}</details>`;
+  }).join("");
+}
+
+const columns = (archived) => [
+  ["Product", (p) => `<div class="prod-cell">${thumb(p.imageUrl, p.name)}<div><b>${esc(p.name)}</b>${detailsLine(p) ? `<div class="small muted">${esc(detailsLine(p))}</div>` : ""}${!filters.main && p.subCategory ? `<div class="small muted">${esc(p.subCategory)}</div>` : ""}</div></div>`],
+  ["Price", (p) => (p.offerOn
+    ? `<b>${taka(p.salePrice)}</b> <s class="small muted">${taka(p.price)}</s><div>${pill(offerText(p.offer), "pink")}</div>${p.offer.until ? `<div class="small muted">until ${untilText(p.offer.until)}</div>` : ""}`
+    : taka(p.price) + (p.offerEnded ? `<div class="small muted">offer ended</div>` : ""))],
+  ["Options", (p) => optionSummary(p.variants.map((v) => ({ name: v.name, price: v.price ?? (p.offerOn ? p.salePrice : p.price), stock: p.alwaysAvailable ? null : v.available })))
+    || p.variants.map((v) => pill(optionText(p, v), p.alwaysAvailable ? "grey" : v.available <= 0 ? "red" : v.available <= p.lowStockAt ? "yellow" : "grey")).join(" ")],
+  ["Stock", (p) => p.alwaysAvailable ? pill("Always available", "green") : sameStock(p.variants.map((v) => ({ name: v.name, stock: v.available }))) != null ? `<b>${sameStock(p.variants.map((v) => ({ name: v.name, stock: v.available })))}</b><div class="small muted">each option</div>` : `<b>${p.available}</b>${p.reserved ? `<div class="small muted">${p.reserved} in orders</div>` : ""}`],
+  ["", (p) => `<div class="row" style="flex-wrap:nowrap;justify-content:flex-end">
+    ${archived ? `<button class="btn sm light" data-action="archive" data-id="${p._id}">Restore</button><button class="btn sm danger" data-action="remove" data-id="${p._id}">Delete</button>`
+      : `${p.alwaysAvailable ? "" : `<button class="btn sm light" data-action="adjust" data-id="${p._id}">Stock +/−</button>`}
+    <button class="btn sm light" data-action="edit" data-id="${p._id}">Edit</button>
+    ${moreMenu(`<button type="button" class="menu-item" data-action="history" data-id="${p._id}">Stock history</button><button type="button" class="menu-item" data-action="archive" data-id="${p._id}">Archive (hide from the AI)</button>`)}`}</div>`],
+];
 
 // "Warranty: 1 year · RAM: 8GB" under the product name
 const detailsLine = (p) => (p.info || []).filter((i) => i.value).slice(0, 3).map((i) => (i.label ? `${i.label}: ${i.value}` : i.value)).join(" · ");
@@ -75,6 +151,8 @@ const optionText = (p, v) => {
 };
 
 /* ---------- add / edit ---------- */
+// Main category choices: "Sort automatically" sorts the product by its name and category words when it is saved
+const mainOptions = (p) => `<option value="">${p?.mainCategory && p.categorySource !== "manual" ? `Automatic (${esc(p.mainCategory)})` : "Sort automatically"}</option>${(TREE?.categories || []).map((c) => `<option value="${esc(c.name)}" ${p?.categorySource === "manual" && p.mainCategory === c.name ? "selected" : ""}>${esc(`${c.icon} ${c.name}`)}</option>`).join("")}`;
 // One line of the product's "spec card": name on the left, value on the right
 const infoRow = (i = {}) => `<div class="pf-row info-row">
   <input name="ilabel[]" class="info-label" placeholder="যেমন: ঘের" list="infoLabels" value="${esc(i.label || "")}">
@@ -186,6 +264,11 @@ export function productForm(p, refresh) {
         <button type="button" class="photo-box" id="photoBox" data-action="choosePhoto" title="Add or change the photo">${photoBox(p?.imageUrl)}</button>
         <div class="pf-fields">
           <div><label>Product name</label><input name="name" required placeholder="e.g. IQRA Abaya, Redmi 13, Honey" value="${esc(p?.name || "")}"></div>
+          <div class="pf-two pf-cat">
+            <div><label>Main category</label><select name="mainCategory" aria-label="Main category">${mainOptions(p)}</select></div>
+            <div><label>Subcategory</label><input name="subCategory" list="pfSubs" placeholder="e.g. Sheer Support Stockings" value="${esc(p?.subCategory || "")}"><datalist id="pfSubs"></datalist></div>
+          </div>
+          <div class="pf-two pf-facets"></div>
           <div class="pf-two">
             <div><label>Price (৳)</label><input type="number" name="price" min="0" required value="${p?.price ?? ""}"></div>
             <div class="simple-stock" ${named.length ? "hidden" : ""}><label>Stock</label>${p && first
@@ -224,6 +307,8 @@ export function productForm(p, refresh) {
       const labels = list(d.ilabel), values = list(d.ivalue);
       const info = labels.map((label, i) => ({ label, value: values[i] }));
       const product = { name: d.name, price: d.price, description: d.description, info, variants, alwaysAvailable: !!d.alwaysAvailable, offer: offerFrom(d) };
+      // the category is only sent when the person touched it: an automatic one stays automatic
+      if (catTouched) Object.assign(product, { mainCategory: d.mainCategory || "", subCategory: d.subCategory || "", format: d.format || "", platform: d.platform || "", audience: d.audience || "" });
       const saved = p ? await put(`/api/products/${p._id}`, product) : await post("/api/products", product);
       const id = p?._id || saved._id;
       if (newPhoto) await post(`/api/products/${id}/photo`, { image: newPhoto });
@@ -232,6 +317,19 @@ export function productForm(p, refresh) {
       refresh();
     },
   });
+  // main category -> its subcategory ideas and its own filter (Format / Platform / For)
+  let catTouched = false;
+  const mainBox = body.querySelector("[name=mainCategory]"), subBox = body.querySelector("[name=subCategory]");
+  const fillCat = () => {
+    const c = catOf(mainBox.value);
+    body.querySelector("#pfSubs").innerHTML = (c?.subs || []).map((x) => `<option value="${esc(x)}">`).join("");
+    subBox.placeholder = c ? `e.g. ${c.subs[0]}` : "Chosen from the name when empty";
+    body.querySelector(".pf-facets").innerHTML = (c?.facets || []).map((k) => `<div><label>${esc(TREE.facets[k].label)}</label><select name="${k}"><option value="">Not set</option>${TREE.facets[k].values.map((v) => `<option ${p?.[k] === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>`).join("");
+  };
+  mainBox.onchange = () => { catTouched = true; const c = catOf(mainBox.value); if (c?.fixedSubs && !c.subs.includes(subBox.value)) subBox.value = c.subs[0]; if (!c) subBox.value = ""; fillCat(); };
+  body.querySelector(".pf-cat").addEventListener("input", (e) => { if (e.target === subBox) catTouched = true; });
+  body.querySelector(".pf-facets").addEventListener("change", () => (catTouched = true));
+  if (TREE) fillCat(); else loadTree().then(() => { mainBox.innerHTML = mainOptions(p); fillCat(); });
   const always = body.querySelector("[name=alwaysAvailable]");
   const showStock = () => {
     const hasOptions = body.querySelectorAll(".variant-row").length > 0;

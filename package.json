@@ -10,7 +10,7 @@
     "worker": "node worker.js",
     "lint": "eslint .",
     "check:paid-ai": "node scripts/check-paid-ai.js",
-    "test:unit": "node --test tests/unit.test.js tests/import.test.js tests/security-notify.test.js",
+    "test:unit": "node --test tests/unit.test.js tests/import.test.js tests/security-notify.test.js tests/categories.test.js",
     "test:e2e": "node --test --test-concurrency=1 tests/e2e.test.js",
     "test": "npm run lint && npm run check:paid-ai && npm run test:unit",
     "test:admin": "node --test --test-concurrency=1 tests/admin.test.js",

@@ -776,3 +776,18 @@ dialog.wide.bulk-import { width: min(1320px, 98vw); }
 .bi-progress { height: 12px; border-radius: 999px; background: var(--line); overflow: hidden; }
 .bi-progress i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
 @media (max-width: 800px) { .bi-sum { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+/* Products page: main-category pills, subcategory chips and foldable sections */
+.cat-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 22px 0; }
+.cat-bar .chips { flex: 1 1 auto; }
+.cat-subs, .cat-facet { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 22px 0; }
+.cat-subs .chip, .cat-facet .chip { min-height: 30px; font-size: 12.5px; }
+.cat-tools { justify-content: flex-end; gap: 8px; padding: 12px 22px 4px; }
+.cat-tools .small { margin-right: auto; }
+details.cat-sec { border-top: 1px solid var(--line); }
+details.cat-sec > summary { display: flex; align-items: center; gap: 10px; padding: 12px 22px; cursor: pointer; list-style: none; font-size: 14.5px; user-select: none; }
+details.cat-sec > summary::-webkit-details-marker { display: none; }
+details.cat-sec > summary::before { content: "▸"; color: var(--faint); transition: transform .15s; }
+details.cat-sec[open] > summary::before { transform: rotate(90deg); }
+details.cat-sec > summary:hover { background: rgba(16,24,40,.03); }
+.cat-n { min-width: 24px; padding: 0 8px; border-radius: 99px; background: rgba(16,24,40,.06); font-size: 12px; font-weight: 600; line-height: 21px; text-align: center; }

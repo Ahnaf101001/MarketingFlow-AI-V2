@@ -66,6 +66,42 @@ test("onboarding: category, subcategory, name, models, editable configuration", 
   await B.post("/api/onboarding/generate", { categoryKey: "healthcare_medical_services", subcategoryKey: "pharmacy", businessName: `Beta Pharmacy ${run}`, businessModels: ["B2C"] });
 });
 
+test("product categories: sorted on save, grouped counts, Format / Platform filters, a person's choice stays", async () => {
+  const mk = (name, extra = {}) => B.post("/api/products", { name: `${name} ${run}`, price: 100, stock: 2, ...extra });
+  const novel = await mk("The Great Gatsby (Paperback)", { category: "Novel" });
+  const ebook = await mk("Atomic Habits ebook", { category: "Self-help" });
+  const ends = await mk("Metal Bookends pair", { category: "Books" });
+  const ps5 = await mk("PS5 Slim Console", { category: "Consoles" });
+  const pad = await mk("Xbox Wireless Controller", { category: "Accessories" });
+  assert.deepEqual([novel.mainCategory, novel.subCategory, novel.format, novel.categorySource], ["Books & Media", "Fiction & Literature", "Paperback", "auto"]);
+  assert.deepEqual([ends.mainCategory, ends.subCategory, ends.format], ["Office & Stationery", "Library & Archival Supplies", ""], "library supplies are not books");
+  assert.deepEqual([ps5.mainCategory, ps5.platform], ["Gaming", "PlayStation"]);
+  const t = await B.get("/api/products/categories");
+  assert.equal(t.categories.length, 20);
+  assert.ok(t.counts["Books & Media"].n >= 2 && t.counts["Gaming"].subs["Consoles & Handhelds"] >= 1 && t.counts["Office & Stationery"].subs["Library & Archival Supplies"] >= 1);
+  const ids = (rows) => rows.map((p) => p._id).sort();
+  assert.deepEqual(ids(await B.get(`/api/products?main=${encodeURIComponent("Books & Media")}&format=Paperback&q=${run}`)), [novel._id]);
+  assert.deepEqual(ids(await B.get(`/api/products?main=${encodeURIComponent("Books & Media")}&format=Ebook&q=${run}`)), [ebook._id]);
+  assert.deepEqual(ids(await B.get(`/api/products?main=Gaming&platform=Xbox&q=${run}`)), [pad._id]);
+  assert.deepEqual(ids(await B.get(`/api/products?main=Gaming&q=${run}`)), ids([ps5, pad]));
+  // a person's choice in the form is kept, even when the name changes later; "" sorts it by its words again
+  const moved = await B.put(`/api/products/${pad._id}`, { name: pad.name, price: 100, mainCategory: "Electronics & Tech", subCategory: "Computer Accessories" });
+  assert.deepEqual([moved.mainCategory, moved.categorySource, moved.platform], ["Electronics & Tech", "manual", ""], "a gaming filter does not stay on another category");
+  assert.equal((await B.put(`/api/products/${pad._id}`, { name: `Xbox Elite Controller ${run}`, price: 100 })).mainCategory, "Electronics & Tech");
+  assert.equal((await B.put(`/api/products/${pad._id}`, { name: pad.name, price: 100, mainCategory: "" })).categorySource, "auto");
+  assert.equal((await B.get(`/api/products?main=Gaming&platform=Xbox&q=${run}`)).length, 1, "automatic again");
+  // many at once; another workspace's products are not touched
+  const r = await B.post("/api/products/categorize", { ids: [novel._id, ebook._id], mainCategory: "Books & Media", subCategory: "Non-Fiction" });
+  assert.equal(r.changed, 2);
+  assert.equal((await A.post("/api/products/categorize", { ids: [novel._id], mainCategory: "Gaming" })).changed, 0);
+  await B.refused("POST", "/api/products/categorize", { ids: [novel._id], mainCategory: "Not a category" }, 400);
+  // the bulk importer keeps the chosen main category and the sheet group
+  const res = await B.post("/api/commerce/products/import/commit", { mode: "create", rows: [{ key: "r1", name: `Sheer Support Stockings 140 Den ${run}`, category: "Sheer Support Stockings", price: 1600, mainCategory: "Health & Wellness", subCategory: "Sheer Support Stockings" }, { key: "r2", name: `Bath Thermometer ${run}`, category: "Local Purchase", price: 450 }] });
+  assert.equal(res.created, 2, JSON.stringify(res));
+  const imported = await B.get(`/api/products?main=${encodeURIComponent("Health & Wellness")}&q=${run}`);
+  assert.deepEqual(imported.map((p) => p.subCategory).sort(), ["Sheer Support Stockings", "Thermometers"]);
+});
+
 test("dynamic catalogue: variants, filters, regulated products", async () => {
   S.p = await A.post("/api/products", { name: `Cotton Panjabi ${run}`, nameBn: `পাঞ্জাবি${run}`, price: 1250, sku: "PJ", costPrice: 700, attributes: { brand: "Alpha", fabric_material: "Cotton", size: ["M", "L"], colour: ["White", "Red"] }, stockPerVariant: 10 });
   assert.equal(S.p.variants.length, 4);

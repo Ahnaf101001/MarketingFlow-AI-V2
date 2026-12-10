@@ -14,6 +14,7 @@ const { emit } = require("../platform/events");
 const { tx } = require("../lib/tx");
 const time = require("../lib/time");
 const { needWarehouse } = require("../platform/permissions");
+const productCategory = require("../services/productCategory");
 
 const REASONS = ["restock", "damage", "correction", "return"];
 
@@ -46,6 +47,10 @@ function cleanProduct(b, tz) {
   ["nameBn", "sku", "description", "imageUrl"].forEach(text);
   if (b.category !== undefined) p.category = String(b.category || "").trim() || "General";
   if (b.costPrice !== undefined) p.costPrice = b.costPrice === "" || b.costPrice == null ? null : Number(b.costPrice);
+  // main category / subcategory / filters: a person's choice is kept ("manual"); "" = sort it by its words again
+  const cat = productCategory.fromInput(b);
+  if (cat.mainCategory !== undefined) { Object.assign(p, cat); p.categorySource = cat.mainCategory ? "manual" : ""; if (!cat.mainCategory) p.subCategory = ""; }
+  else if (Object.keys(cat).length) Object.assign(p, cat);
   if (b.lowStockAt !== undefined) p.lowStockAt = Math.max(0, Number(b.lowStockAt) || 0);
   if (b.offer !== undefined) p.offer = cleanOffer(b.offer, tz);
   if (b.alwaysAvailable !== undefined) p.alwaysAvailable = !!b.alwaysAvailable && b.alwaysAvailable !== "false";
@@ -58,9 +63,31 @@ function cleanProduct(b, tz) {
 
 router.get("/", handle(async (req, res) => {
   const q = { organizationId: req.org, archived: req.query.archived === "1" ? true : { $ne: true } };
-  if (req.query.q) { const re = new RegExp(escapeRegex(req.query.q), "i"); q.$or = [{ name: re }, { nameBn: re }, { sku: re }, { category: re }, { "info.value": re }, { "variants.name": re }]; }
+  if (req.query.q) { const re = new RegExp(escapeRegex(req.query.q), "i"); q.$or = [{ name: re }, { nameBn: re }, { sku: re }, { category: re }, { mainCategory: re }, { subCategory: re }, { "info.value": re }, { "variants.name": re }]; }
+  if (req.query.main !== undefined) q.mainCategory = String(req.query.main); // "" = not sorted yet
+  if (req.query.sub) q.subCategory = String(req.query.sub);
+  for (const k of ["format", "platform", "audience"]) if (req.query[k]) q[k] = String(req.query[k]);
   const rows = (await Product.find(q).sort({ createdAt: -1 }).lean()).map(withTotals);
   res.json(req.query.low === "1" ? rows.filter((p) => p.lowStock) : rows);
+}));
+
+// The product-category tree with this workspace's counts: { categories, facets, counts: { main: { n, subs: { sub: n } } } }
+router.get("/categories", handle(async (req, res) => {
+  const rows = await Product.aggregate([{ $match: { organizationId: req.org, archived: { $ne: true } } }, { $group: { _id: { m: "$mainCategory", s: "$subCategory" }, n: { $sum: 1 } } }]);
+  const counts = {};
+  for (const r of rows) { const m = r._id.m || ""; counts[m] = counts[m] || { n: 0, subs: {} }; counts[m].n += r.n; counts[m].subs[r._id.s || ""] = (counts[m].subs[r._id.s || ""] || 0) + r.n; }
+  res.json({ ...productCategory.tree(), counts });
+}));
+
+// Move many products to one category at once: { ids, mainCategory, subCategory? } (a person's choice: kept from now on)
+router.post("/categorize", handle(async (req, res) => {
+  const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).map(String).slice(0, 2000);
+  if (!ids.length) throw fail(400, "Choose the products first");
+  const cat = productCategory.fromInput({ mainCategory: req.body.mainCategory ?? "", subCategory: req.body.subCategory ?? "", ...(req.body.format !== undefined ? { format: req.body.format } : {}), ...(req.body.platform !== undefined ? { platform: req.body.platform } : {}), ...(req.body.audience !== undefined ? { audience: req.body.audience } : {}) });
+  if (!cat.mainCategory) throw fail(400, "Choose a main category");
+  const r = await Product.updateMany({ organizationId: req.org, _id: { $in: ids } }, { $set: { ...cat, categorySource: "manual" } });
+  await gateway.invalidate(req.org, ...ids.map((id) => `product:${id}`));
+  res.json({ ok: true, changed: r.modifiedCount ?? 0 });
 }));
 
 // Dynamic fields (SRS 6): the values are checked against the template, variant axes make the variants
@@ -80,7 +107,9 @@ const changed = (org, id) => gateway.invalidate(org, `product:${id}`, "products"
 router.post("/", handle(async (req, res) => {
   const dyn = await dynamic(req);
   const variants = dyn.variants || cleanVariants(req.body.variants?.length ? req.body.variants : [{ name: "Default", stock: req.body.stock }]);
-  const product = await Product.create({ ...cleanProduct(req.body, await time.tzOf(req.org)), ...extras(req.body), ...(dyn.set || {}), organizationId: req.org, variants });
+  const fields = cleanProduct(req.body, await time.tzOf(req.org));
+  if (req.body.category === undefined && fields.subCategory) fields.category = fields.subCategory; // the old category word follows the chosen subcategory
+  const product = await Product.create({ ...fields, ...extras(req.body), ...(dyn.set || {}), organizationId: req.org, variants });
   if (dyn.fields) await taxonomy.saveAttributes(req.org, product._id, dyn.fields, dyn.set.attributes);
   await emit(req.org, "product.created", { productId: product._id, name: product.name });
   for (const v of variants) {

@@ -16,6 +16,7 @@ const { newId } = require("../models/_base");
 const { fail } = require("../lib/errors");
 const V = require("../ai/validate");
 const stock = require("./stock");
+const productCategory = require("./productCategory");
 
 const MAX_FILES = 40, MAX_ROWS = 5000, MAX_ZIP_ENTRIES = 2000, MAX_ZIP_BYTES = 250 * 1024 * 1024, MAX_PHOTO = 1.5 * 1024 * 1024;
 
@@ -636,12 +637,14 @@ async function parse(org, files = [], opts = {}) {
     r.statusLabel = STATUS[r.status];
     seen.add(dupKey);
   });
+  // main category + subcategory for every row (the sheet group stays the subcategory); the person can change them
+  productCategory.classifyMany(rows).forEach((c, i) => Object.assign(rows[i], c));
   const count = (s) => rows.filter((r) => s.includes(r.status)).length;
   return {
     files: ctx.files, rows, unmatchedImages, warnings: [...new Set(ctx.warnings)],
     summary: {
       total: rows.length, ready: count(["ready"]), missingPrice: rows.filter((r) => r.price == null).length, duplicates: count(["duplicate", "duplicateName", "inFile"]),
-      categories: [...new Set(rows.map((r) => r.category))], brands: [...new Set(rows.map((r) => r.brand).filter(Boolean))],
+      categories: [...new Set(rows.map((r) => r.category))], mainCategories: [...new Set(rows.map((r) => r.mainCategory).filter(Boolean))], brands: [...new Set(rows.map((r) => r.brand).filter(Boolean))],
       images: { matched: rows.filter((r) => r.images.length).length, unmatched: unmatchedImages.length },
     },
   };
@@ -661,6 +664,8 @@ function cleanRow(r) {
   if (r.notes) add("Remarks", r.notes);
   return {
     name, sku: oneLine(r.sku).slice(0, 64), category: tidyCategory(r.category || "General") || "General", price: money(r.price), costPrice: money(r.costPrice),
+    ...productCategory.fromInput({ mainCategory: r.mainCategory ?? "", subCategory: r.subCategory ?? "", format: r.format ?? "", platform: r.platform ?? "", audience: r.audience ?? "" }),
+    categoryManual: r.categoryManual === true || r.categoryManual === "1",
     description: cleanText(r.description || "").slice(0, 2000), info: info.slice(0, 20), size: oneLine(r.size).slice(0, 40), colour: oneLine(r.colour).slice(0, 40), variant: oneLine(r.variant).slice(0, 60),
     attributes: Object.fromEntries(Object.entries({ brand: oneLine(r.brand), packSize: oneLine(r.packSize), categoryCode: oneLine(r.categoryCode), discountPrice: money(r.discountPrice) }).filter(([, v]) => v != null && v !== "")),
     stock: r.stock === "" || r.stock == null ? null : Math.max(0, Math.min(1e7, parseInt(r.stock, 10) || 0)),
@@ -669,6 +674,11 @@ function cleanRow(r) {
     thumbnail: typeof r.thumbnail === "string" && r.thumbnail.startsWith("data:image/") ? r.thumbnail : null,
   };
 }
+
+// the category fields of a confirmed row: empty main category = sorted by its words when saved
+const catOf = (r) => (r.mainCategory
+  ? { mainCategory: r.mainCategory, subCategory: r.subCategory || "", format: r.format || "", platform: r.platform || "", audience: r.audience || "", categorySource: r.categoryManual ? "manual" : "auto" }
+  : { ...productCategory.classify(r), categorySource: "auto" });
 
 async function commit(org, body = {}, actor = null) {
   const rows = Array.isArray(body.rows) ? body.rows : [];
@@ -704,6 +714,7 @@ async function commit(org, body = {}, actor = null) {
     if (old && mode === "skip") { result.skipped += list.length; continue; }
     if (old && mode === "update") {
       const set = { name: head.name, category: head.category };
+      if (old.categorySource !== "manual") Object.assign(set, catOf(head));
       if (head.price != null) set.price = head.price;
       if (head.costPrice != null) set.costPrice = head.costPrice;
       if (head.description && !old.description) set.description = head.description;
@@ -727,7 +738,7 @@ async function commit(org, body = {}, actor = null) {
     }
     const price = head.price ?? Math.min(...list.map((r) => r.price).filter((p) => p != null)) ?? null;
     const doc = {
-      _id, organizationId: org, name: head.name, sku: list.length > 1 ? "" : head.sku, category: head.category, price: Number.isFinite(price) ? price : 0, costPrice: head.costPrice,
+      _id, organizationId: org, name: head.name, sku: list.length > 1 ? "" : head.sku, category: head.category, ...catOf(head), price: Number.isFinite(price) ? price : 0, costPrice: head.costPrice,
       description: head.description, info: head.info, attributes: head.attributes, images, imageUrl: images[0] || "",
       status: Number.isFinite(price) ? "active" : "draft", source: "import", variants,
     };

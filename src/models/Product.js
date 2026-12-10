@@ -30,7 +30,14 @@ const productSchema = new Schema(
     name: { type: String, required: true },
     nameBn: { type: String, default: "" },
     sku: { type: String, default: "" },
-    category: { type: String, default: "General" },
+    category: { type: String, default: "General" }, // the shop's own word or the sheet's group, kept as written
+    // Product-category tree (src/data/productCategories.js, services/productCategory.js). Not the onboarding taxonomy.
+    mainCategory: { type: String, default: "" }, // one of the 20 main categories ("" = not sorted yet)
+    subCategory: { type: String, default: "" }, // "Sheer Support Stockings", "Fiction & Literature"
+    format: { type: String, default: "" }, // Books & Media only: Hardcover / Paperback / Ebook / Audiobook
+    platform: { type: String, default: "" }, // Gaming only: PlayStation / Xbox / Nintendo / PC / Mobile
+    audience: { type: String, default: "" }, // Fashion & Apparel only: Men / Women / Kids / Unisex
+    categorySource: { type: String, default: "" }, // "auto" = sorted by words · "manual" = a person chose it (never re-sorted)
     price: { ...money, default: undefined, required: true, validate: notNegative },
     costPrice: moneyOrNull,
     description: { type: String, default: "" },
@@ -56,5 +63,15 @@ const productSchema = new Schema(
   },
   options
 );
+productSchema.index({ organizationId: 1, mainCategory: 1, subCategory: 1 });
+
+// Every way a product is saved (form, importer, website sync, seeds) gets a main category. A person's own choice stays;
+// an automatic one follows a changed name or category.
+productSchema.pre("validate", function sortIntoCategory() {
+  if (this.categorySource === "manual") return;
+  if (!this.isNew && this.mainCategory && !this.isModified("name") && !this.isModified("category")) return;
+  if (this.isNew && this.mainCategory) { this.categorySource = this.categorySource || "auto"; return; }
+  Object.assign(this, require("../services/productCategory").classify(this), { categorySource: "auto" });
+});
 
 module.exports = mongoose.model("Product", productSchema);
