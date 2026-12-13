@@ -40,7 +40,10 @@ test("a step that can't work fails at once with a dead letter; it can be tried a
   const { _id } = await s.call("POST", "/api/automation/run/WF-MKT-016", { payload: { experimentId: "none" } });
   const r = await s.finished(_id, 60000);
   assert.deepEqual([r.status, r.steps.length], ["failed", 1]);
-  assert.ok((await s.call("GET", "/api/automation")).dead.some((d) => d.refId === _id));
+  // the run is marked failed a moment before its dead letter is written, so look for a few seconds
+  let dead = false;
+  for (let i = 0; i < 20 && !dead; i++) { dead = (await s.call("GET", "/api/automation")).dead.some((d) => d.refId === _id); if (!dead) await sleep(250); }
+  assert.ok(dead, "dead letter recorded");
   await s.call("POST", `/api/automation/runs/${_id}/retry`);
   await sleep(2000);
   assert.equal((await s.finished(_id, 60000)).steps.length, 2, "tried once more");

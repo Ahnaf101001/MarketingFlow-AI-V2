@@ -582,3 +582,35 @@ test("dashboard files: kept a year under /v/<build>/, index.html never kept, not
   for (const p of ["/v/0000000000/index.html", "/v/0000000000/sw.js", `${app.replace("/js/app.js", "")}/widget.js`]) assert.equal((await fetch(BASE + p)).status, 404, p);
   assert.equal((await fetch(`${BASE}/js/app.js`)).status, 200); // the plain address still works
 });
+
+test("products (13 Dec): Archive all under All, Delete all under Archived; a product on an order stays archived", async () => {
+  const G = new Client("G");
+  await G.post("/api/auth/signup", { name: "Gamma", email: `gamma.${run}@example.com`, password: "Passw0rd!x", business: `Gamma Gadgets ${run}` });
+  const mk = (name, extra = {}) => G.post("/api/products", { name: `${name} ${run}`, price: 900, stock: 3, ...extra });
+  const [ordered, plain] = [await mk("Ordered Lamp"), await mk("Plain Fan")];
+  await mk("Desk Clock");
+  const photo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const pic = (await G.post(`/api/products/${plain._id}/photo`, { image: photo })).imageUrl;
+  await G.post("/api/orders", { customerName: "Keeper", phone: "01711990011", address: "House 2, Road 9, Uttara, Dhaka", items: [{ productId: ordered._id, qty: 1 }] });
+  // a filtered view archives only what it shows
+  const one = await G.post("/api/products/bulk-archive", { ids: [plain._id] });
+  assert.equal(one.archived, 1);
+  // the AI and the shop no longer see archived products
+  const all = await G.post("/api/products/bulk-archive", {});
+  assert.equal(all.archived, 2, JSON.stringify(all));
+  assert.equal((await G.get("/api/products")).length, 0, "nothing active is left");
+  assert.equal((await G.get("/api/products?archived=1")).length, 3);
+  assert.equal((await G.get("/api/products?q=Desk")).length, 0);
+  // Delete all: the count first, then for good; the ordered one stays archived (the order keeps it)
+  const dry = await G.ok("DELETE", "/api/products/archived?dryRun=1");
+  assert.deepEqual([dry.count, dry.kept], [3, 1]);
+  const del = await G.ok("DELETE", "/api/products/archived");
+  assert.deepEqual([del.deleted, del.kept, del.photos], [2, 1, 1], JSON.stringify(del));
+  const left = await G.get("/api/products?archived=1");
+  assert.deepEqual(left.map((p) => p._id), [ordered._id]);
+  assert.equal((await G.raw("GET", pic)).status, 404, "the deleted product's own picture is gone");
+  const orders = await G.get("/api/orders");
+  assert.equal((orders.rows || orders)[0].items[0].productId, ordered._id, "the order still points to its product");
+  // other shops are untouched: A still has its products
+  assert.ok((await A.get("/api/products")).length > 0);
+});

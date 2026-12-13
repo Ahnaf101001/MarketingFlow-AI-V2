@@ -10,6 +10,7 @@ import { pickPhoto, shrinkPhoto } from "../photo.js";
 import { thumb } from "../mobile/kit.js";
 import { optionSummary, sameStock } from "../options.js";
 import { openBulkImport } from "./bulkImport.js";
+import { can } from "../kit.js";
 
 // show: "" all · "low" low stock · "offer" on offer · "archived"
 // main / sub / format / platform / audience: the product-category tree (src/data/productCategories.js)
@@ -44,6 +45,26 @@ export async function render(root, params) {
     collapseAll: () => { root.querySelectorAll("details.cat-sec").forEach((d) => { d.open = false; closed.add(d.dataset.group); }); },
     archive: async (el) => { const back = filters.show === "archived"; await post(`/api/products/${el.dataset.id}/archive`, { archived: !back }); toast(back ? "Product is back in the shop" : "Product archived"); draw(root); },
     remove: async (el) => { if (!(await confirmBox("Delete this product for good?", "Delete"))) return; await del(`/api/products/${el.dataset.id}`); toast("Deleted"); draw(root); },
+    // "Archive all" under All: the products this view shows (all of them, or the search / category picked)
+    archiveAll: async () => {
+      const filtered = !!(filters.q || filters.main || filters.sub || filters.format || filters.platform || filters.audience);
+      const ids = products.map((p) => p._id), n = ids.length;
+      if (!n) return;
+      if (!(await confirmBox(`Archive all ${n} active product${n === 1 ? "" : "s"}${filtered ? " shown" : ""}? Customers and the AI will stop seeing them until restored.`, "Archive all"))) return;
+      const r = await post("/api/products/bulk-archive", filtered ? { ids } : {});
+      toast(`${r.archived} product${r.archived === 1 ? "" : "s"} archived. Restore any of them from Archived.`);
+      draw(root);
+    },
+    // "Delete all" under Archived: products on orders or returns stay archived (old orders keep them)
+    deleteAll: async () => {
+      const c = await del("/api/products/archived?dryRun=1");
+      if (!c.count) { toast("Nothing archived"); return draw(root); }
+      const sure = await confirmBox(`Permanently delete all ${c.count} archived product${c.count === 1 ? "" : "s"}? This cannot be undone.${c.kept ? ` ${c.kept} of them ${c.kept === 1 ? "is" : "are"} on orders or returns and will stay archived, so those orders keep their details.` : ""}`, "Delete all");
+      if (!sure) return;
+      const r = await del("/api/products/archived");
+      toast(`${r.deleted} product${r.deleted === 1 ? "" : "s"} deleted${r.kept ? `, ${r.kept} kept (on orders or returns)` : ""}`);
+      draw(root);
+    },
   });
   liveSearch(root, filters, () => draw(root));
   // folding a section is remembered for the next redraw ("toggle" doesn't bubble: listen while it goes down)
@@ -76,11 +97,18 @@ async function draw(root) {
       <div class="row"><button class="btn light" data-action="popularity" title="Count orders, chats and post engagement again">⭐ Refresh popularity</button><button class="btn light" data-action="offerAll">🏷️ Offer for all</button><button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button><button class="btn" data-action="add">+ Add product</button></div></div>
     <div class="card">
       <div class="filters"><input data-filter="q" placeholder="Search products…" value="${esc(filters.q)}">
-        ${chips([["", "All", archived ? null : all.length || null], ["popular", "⭐ Most popular", count("popular")], ["low", "Low stock", count("low")], ["offer", "On offer", count("offer")], ["archived", "Archived"]], filters.show, "filter")}</div>
+        ${chips([["", "All", archived ? null : all.length || null], ["popular", "⭐ Most popular", count("popular")], ["low", "Low stock", count("low")], ["offer", "On offer", count("offer")], ["archived", "Archived", archived ? all.length || null : null]], filters.show, "filter")}
+        ${bulkButton(archived, all)}</div>
       ${nothingYet ? "" : categoryBar(listed, inMain, main)}
       ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button> <button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button>`)
         : groups(products, archived)}
     </div>`;
+}
+
+// "Archive all" on the All view, a red "Delete all" on the Archived view (only when there is something to act on)
+function bulkButton(archived, all) {
+  if (archived) return all.length && can("catalogue.delete") ? `<button type="button" class="btn sm danger bulk-act" data-action="deleteAll" title="Delete every archived product for good">🗑️ Delete all</button>` : "";
+  return !filters.show && all.length && can("catalogue.edit") ? `<button type="button" class="btn sm light bulk-act" data-action="archiveAll" title="Archive every product this view shows">🗄️ Archive all</button>` : "";
 }
 
 // Main-category pills with counts (empty ones folded behind "Show empty"), then the chosen category's subcategory chips

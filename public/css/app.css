@@ -99,6 +99,7 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; accent-colo
 .check { display: flex; align-items: center; gap: 9px; font-size: 14px; color: var(--ink-2); font-weight: 500; cursor: pointer; margin: 0; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
 .filters input, .filters select { width: auto; min-width: 160px; }
+.filters .bulk-act { margin-left: auto; }
 .filters input[data-filter="q"] { min-width: 280px; padding-left: 38px; background: var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2398a2b3' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-3.5-3.5'/%3E%3C/svg%3E") no-repeat 13px center; }
 
 /* ---------- 5. cards, tabs, KPIs ---------- */
@@ -799,3 +800,4 @@ details.cat-sec > summary:hover { background: rgba(16,24,40,.03); }
 /* Products: popularity badge (services/productPopularity.js) */
 .pop-badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #fff4e5; color: #b54708; border: 1px solid #fedf89; cursor: help; vertical-align: middle; }
 .pop-badge.trending { background: #ecfdf3; color: #067647; border-color: #abefc6; }
+.scan-status { white-space: normal; max-width: 360px; line-height: 18px; padding-top: 4px; padding-bottom: 4px; }

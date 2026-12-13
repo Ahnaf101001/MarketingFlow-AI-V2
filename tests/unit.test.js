@@ -869,3 +869,12 @@ test("chat (13 Dec): small talk is a greeting, Bangla product names, suggestions
   // the Banglish style never teaches a guessed "apu"
   assert.ok(!/Ji apu/.test(require("fs").readFileSync(require("path").join(__dirname, "../src/services/agent.js"), "utf8")));
 });
+
+test("products (13 Dec): Delete all archived needs catalogue.delete; Archive all needs catalogue.edit", () => {
+  const { permissionFor, allows, ROLES } = require("../src/platform/permissions");
+  assert.equal(permissionFor("DELETE", "/products/archived"), "catalogue.delete");
+  assert.equal(permissionFor("POST", "/products/bulk-archive"), "catalogue.edit");
+  assert.equal(permissionFor("DELETE", "/products/abc123"), "catalogue.edit", "one product: as before");
+  assert.equal(allows(ROLES.catalogue_manager.permissions, "catalogue.delete"), true);
+  assert.equal(allows(ROLES.inventory_manager.permissions, "catalogue.delete"), false);
+});

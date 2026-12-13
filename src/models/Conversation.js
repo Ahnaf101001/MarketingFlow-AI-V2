@@ -1,5 +1,5 @@
 // A Messenger chat with one customer, plus the order the AI is collecting ("draft").
-const { mongoose, Schema, Mixed, newId, options } = require("./_base");
+const { mongoose, Schema, Mixed, newId, options, FAST_WRITES } = require("./_base");
 
 const messageSchema = new Schema(
   {
@@ -57,7 +57,7 @@ const conversationSchema = new Schema(
     adContext: { type: Mixed, default: undefined }, // the Facebook / Instagram ad the customer came from: { adId, title, photoUrl, postId, at, used }
     lastProductIds: { type: [String], default: undefined }, // products this chat is about (shared post, photo, AI reply): "ছবি দেন" sends these
   },
-  options
+  { ...options, ...FAST_WRITES } // a chat answer waited for 2-3 journaled writes (see _base.js)
 );
 conversationSchema.index({ organizationId: 1, psid: 1 }, { unique: true });
 conversationSchema.index({ organizationId: 1, updatedAt: -1 });

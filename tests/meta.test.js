@@ -543,3 +543,52 @@ test("product discovery: a Page with old posts, photos and price banners (OCR); 
     assert.equal((await get({ name: "Kitchen Scale KS 32" })).isPopular, false, "no engagement, no badge");
   } finally { scan._deps.fetchImage = require("../src/lib/web").fetchImage; }
 }));
+
+// 13 Dec: "Beurer HM 16 thermo hygrometer" (a post) and "Beurer HM16 Thermo-Hygrometer" (a photo) were added as two
+// products. Model codes written any way are one code; a product already in Products is matched the same way and only
+// gets the new posts linked; two different codes stay two products; a picture read once is remembered on the next scan.
+test("product discovery: near-duplicates merge (HM 16 = HM16), existing products are matched and linked, pictures are remembered", { timeout: 300000 }, () => inShop(async () => {
+  const scan = require("../src/services/metaProductScan"), { png } = require("../src/lib/browser");
+  const banner = await png(`<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="#2b2ea8"/><text x="60" y="160" font-size="64" font-weight="700" fill="#fff" font-family="Arial">Bath Scale</text><text x="60" y="290" font-size="54" font-weight="700" fill="#fff" font-family="Arial">Product Code : BF 105</text><text x="60" y="420" font-size="70" font-weight="700" fill="#fff" font-family="Arial">PRICE 6,500 TK</text></svg>`, 900, 600);
+  scan._deps.fetchImage = async (url) => (url === "https://cdn.test/bf105.png" ? banner : null);
+  const ih18 = await M.Product.findOne({ organizationId: org, name: "IH 18 Nebulizer (Beurer)" }).lean();
+  assert.ok(ih18, "made by the test before");
+  on("GET", new RegExp(`^/${S.page.accountId}/posts$`), () => ({ data: [
+    { id: "hm_post", message: "Beurer HM 16 thermo hygrometer\nPrice: 1,715 tk", created_time: "2026-12-10T10:00:00+0000", reactions: { summary: { total_count: 5 } } },
+    { id: "ih_again", message: "Beurer IH18 Nebulizer\nPrice: 4,286 tk", created_time: "2026-12-11T10:00:00+0000" },
+    { id: "po40", message: "Beurer PO 40 Pulse Oximeter\nPrice: 3,000 tk", created_time: "2026-12-11T11:00:00+0000" },
+  ] }));
+  on("GET", new RegExp(`^/${S.page.accountId}/photos$`), () => ({ data: [
+    { id: "hm_photo", name: "Beurer HM16 Thermo-Hygrometer – ১,৭১৫৳", images: [{ width: 900, source: "https://cdn.test/none.png" }], created_time: "2026-12-10T10:05:00+0000", likes: { summary: { total_count: 2 } } },
+    { id: "po30", name: "Beurer PO 30 Pulse Oximeter – 2,500 tk", images: [], created_time: "2026-12-11T11:05:00+0000" },
+    { id: "bf105", name: "", images: [{ width: 900, source: "https://cdn.test/bf105.png" }], created_time: "2026-12-12T10:00:00+0000" },
+  ] }));
+  on("GET", new RegExp(`^/${S.page.accountId}/videos$`), () => ({ data: [] }));
+  try {
+    const only = { accountIds: [S.page._id], useAI: false };
+    const p = await scan.preview(org, only);
+    const show = JSON.stringify(p.rows.map((r) => [r.name, r.sku, r.price, r.duplicate, r.metaSource.postIds]));
+    const hm = p.rows.filter((r) => /HM ?16/i.test(r.name));
+    assert.equal(hm.length, 1, `one product for HM 16 and HM16: ${show}`);
+    assert.deepEqual([hm[0].price, hm[0].metaSource.postIds.sort()], [1715, ["hm_photo", "hm_post"]], show);
+    const again = p.rows.find((r) => /IH ?18/.test(r.name));
+    assert.deepEqual([again?.duplicate, again?.matchId, again?.matchName], [true, ih18._id, "IH 18 Nebulizer (Beurer)"], `"Beurer IH18 Nebulizer" is the IH 18 already there: ${show}`);
+    assert.deepEqual(p.rows.filter((r) => /PO ?[34]0/.test(r.name)).map((r) => r.price).sort(), [2500, 3000], `PO 30 and PO 40 are two products: ${show}`);
+    assert.ok(p.summary.picturesRead >= 1 && p.rows.some((r) => r.sku === "BF 105"), JSON.stringify(p.summary));
+    const st = await scan.state(org);
+    assert.equal(st.progress?.done, true, "the progress says done (Setup → Connections stops showing a scan)");
+
+    const approvalId = await scan.decide(org, "auto", user);
+    const r = await scan.addApproved(org, { approvalId, ...only });
+    assert.ok(r.created >= 4, JSON.stringify(r));
+    assert.equal(await M.Product.countDocuments({ organizationId: org, name: /HM ?16/i }), 1);
+    const linked = await M.Product.findById(ih18._id).lean();
+    assert.deepEqual([linked.price, linked.name, linked.metaSource.postIds.includes("ih_again")], [ih18.price, ih18.name, true], "only the new post is linked: name and price stay");
+    assert.ok((await M.Organization.findById(org).lean()).productDiscovery.lastRun.linked >= 1);
+
+    // the next scan: everything is already there, the picture is not read again
+    const next = await scan.preview(org, only);
+    assert.equal(next.summary.new, 0, JSON.stringify(next.rows.filter((x) => !x.duplicate).map((x) => x.name)));
+    assert.deepEqual([next.summary.picturesRead, next.summary.picturesRemembered >= 1], [0, true], JSON.stringify(next.summary));
+  } finally { scan._deps.fetchImage = require("../src/lib/web").fetchImage; }
+}));

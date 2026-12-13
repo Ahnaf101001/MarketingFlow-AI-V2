@@ -41,16 +41,19 @@ const { Mixed } = Schema.Types;
 // Short way to define a collection that belongs to a shop: string id, organizationId, createdBy, timestamps.
 //   define("Brand", { name: req, voice: {} }, { index: [{ name: 1 }], unique: [{ code: 1 }] })
 // Indexes always start with organizationId (SRS FR-DATA-02, NFR-SCALE-05). { global: true } = platform data without a shop.
-// fast: a metrics row (one per AI answer) is written without waiting for the disk journal (w:1). On this kind of server
-// a journaled write costs about 0.1 s, and a chat answer waited for it; such a row can be lost only in a crash within
-// ~0.1 s of being written. Orders, payments, stock and chats keep the journaled default.
+// fast: written without waiting for the disk journal (w:1, j:false). On this kind of server a journaled write costs
+// 0.07-0.13 s and a chat answer made 4-6 of them in a row; MongoDB still writes the journal every 0.1 s, so such a row can
+// be lost only in a crash within ~0.1 s of being written. Used for the busy, re-creatable chat side (chats and their
+// messages, comments, customers found in chats, AI metrics, post engagement). Orders, payments, stock, approvals and
+// the audit log keep the journaled default.
+const FAST_WRITES = { writeConcern: { w: 1, j: false } };
 function define(name, shape, { index = [], unique = [], global: isGlobal = false, appendOnly = false, setup = null, fast = false } = {}) {
   const schema = new Schema({
     _id: { type: String, default: newId },
     ...(isGlobal ? {} : { organizationId: { type: String, required: true } }),
     createdBy: { type: String, default: null },
     ...shape,
-  }, { ...options, minimize: false, ...(fast ? { writeConcern: { w: 1, j: false } } : {}) });
+  }, { ...options, minimize: false, ...(fast ? FAST_WRITES : {}) });
   // no query of the app can change or delete a row
   if (appendOnly) schema.pre(["updateOne", "updateMany", "findOneAndUpdate", "findOneAndReplace", "replaceOne", "deleteOne", "deleteMany", "findOneAndDelete"], { query: true, document: false }, () => { throw new Error(`${name}: rows can't be changed`); });
   // a record about an order belongs to the branch of the order (FR-ROLE-01)
@@ -79,4 +82,4 @@ const moneyOrNull = { ...money, default: null };
 const notNegative = { validator: (v) => v == null || Number(v.toString()) >= 0, message: "{PATH} can't be below 0" };
 const currency = { type: String, default: "BDT" };
 
-module.exports = { mongoose, Schema, Mixed, newId, options, define, plainNumbers, isDec, f: { str, req, num, bool, date, list, any, money, moneyOrNull, notNegative, currency } };
+module.exports = { mongoose, Schema, Mixed, newId, options, FAST_WRITES, define, plainNumbers, isDec, f: { str, req, num, bool, date, list, any, money, moneyOrNull, notNegative, currency } };

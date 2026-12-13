@@ -14,6 +14,9 @@ import { drawAdAccounts } from "../adAccounts.js";
 
 let showForm = false;
 let waitTimer = null;
+// the "Scan for products" running from this page: { ids, at } (the button becomes a status badge; nothing spins)
+let scanJob = null;
+let progressTimer = null;
 
 export async function render(root, params) {
   if (params.connected) toast(Number(params.instagram) ? `Connected ${params.instagram} Instagram account(s)` : `Connected ${params.pages || 0} Page(s)`);
@@ -50,8 +53,9 @@ export async function render(root, params) {
       await post("/api/accounts/discovery", { decision: "auto" });
       toast("Scanning your Page for products…");
       waitForScan(root);
+      draw(root);
     },
-    scanPreview: async (el) => { if (!el.dataset.id) await post("/api/accounts/discovery", { decision: "preview" }); await previewScan(root, el.dataset.id ? [el.dataset.id] : null); },
+    scanPreview: async (el) => { if (!el.dataset.id) await post("/api/accounts/discovery", { decision: "preview" }); startPreview(root, el.dataset.id ? [el.dataset.id] : null); },
     scanLater: async () => { await post("/api/accounts/discovery", { decision: "later" }); toast("OK. You can scan any time with \"Scan for products\" beside your Page."); draw(root); },
     copy: async (el) => {
       try { await navigator.clipboard.writeText(el.dataset.text); toast("Copied"); } catch { toast(el.dataset.text); }
@@ -91,11 +95,11 @@ async function draw(root, justConnected) {
         ["Status", (a) => (a.status === "active" ? pill("Working", "green") : pill("Reconnect needed", "red")) + (a.statusNote ? `<div class="small muted">${esc(a.statusNote)}</div>` : "")],
         ["Messages & comments", (a) => (a.webhooksOn ? pill("On", "green") : pill("Off", "red"))],
         ["Last message from Facebook", (a) => (a.lastWebhookAt ? dateTime(a.lastWebhookAt) : `<span class="small muted">none yet</span>`)],
-        ["", (a) => `<div class="row">${can("catalogue.edit") ? `<button class="btn sm light" data-action="scanPreview" data-id="${a._id}" title="Find products in this Page's posts">Scan for products</button>` : ""}<button class="btn sm danger" data-action="remove" data-platform="Facebook" data-id="${a._id}">Disconnect</button></div>`],
+        ["", (a) => `<div class="row">${can("catalogue.edit") ? scanControl(a, scan) : ""}<button class="btn sm danger" data-action="remove" data-platform="Facebook" data-id="${a._id}">Disconnect</button></div>`],
       ], pages, { emptyText: canConnect ? "No Page connected yet. Press Connect Facebook, log in, and tick the Page you sell from." : isPhone() ? "No Page connected yet." : "First add your Meta app above." })}
       ${scan?.lastRun ? lastScan(scan.lastRun) : ""}
     </div>
-    ${pages.length ? instagramCard(instagram) : ""}
+    ${pages.length ? instagramCard(instagram, scan) : ""}
     <div class="card help-card"><h3>If messages don't arrive</h3><ol class="small" style="padding-left:18px;line-height:1.9">
       <li>Press <b>Check connection</b>. "Messages & comments" must say <b>On</b>, and Status must say <b>Working</b>.</li>
       <li>Send your Page a message from another Facebook account. "Last message from Facebook" should show the time within a few seconds.</li>
@@ -115,6 +119,7 @@ async function draw(root, justConnected) {
     <div class="card" id="webChatBox"><p class="small muted">Loading…</p></div>
 
 `;
+  if (running(scan) && !progressTimer) watchProgress(root); // a scan runs (this page, the workflow, or before a reload)
   drawAdAccounts(root.querySelector("#adBox"), { compact: true }).catch((e) => { const b = root.querySelector("#adBox"); if (b) b.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
   if (!can("settings.view")) { for (const x of ["#webChatBox", "#websiteBox"]) root.querySelector(x).innerHTML = `<p class="small muted">Your role doesn't include this. Ask the owner.</p>`; return; }
   drawWebChat(root.querySelector("#webChatBox")).catch((e) => { const b = root.querySelector("#webChatBox"); if (b) b.innerHTML = `<p class="small muted">${esc(e.message)}</p>`; });
@@ -122,12 +127,12 @@ async function draw(root, justConnected) {
 }
 
 // Instagram works through the Facebook Page, so this card shows only after a Page is connected
-function instagramCard(list) {
+function instagramCard(list, scan) {
   const rows = list.map((a) => `<div class="row between ig-row">
       <div class="row">${a.pictureUrl ? `<img src="${esc(a.pictureUrl)}" alt="" data-onerr="remove" referrerpolicy="no-referrer" style="width:28px;height:28px;border-radius:50%">` : ""}
         <div><b>${esc(a.accountName)}</b><div class="small muted">${a.lastWebhookAt ? `Last message ${dateTime(a.lastWebhookAt)}` : "No message yet"}</div></div></div>
       <div class="row">${a.status === "active" ? pill("Working", "green") : pill("Reconnect needed", "red")}
-        ${can("catalogue.edit") ? `<button class="btn sm light" data-action="scanPreview" data-id="${a._id}">Scan for products</button>` : ""}
+        ${can("catalogue.edit") ? scanControl(a, scan) : ""}
         <button class="btn sm danger" data-action="remove" data-platform="Instagram" data-id="${a._id}">Disconnect</button></div></div>`).join("");
   return `<div class="card">
     <div class="row between"><h3>Instagram</h3><a class="btn ${list.length ? "light sm" : ""}" href="/api/meta/connect?with=instagram">${list.length ? "Reconnect Instagram" : "Connect Instagram"}</a></div>
@@ -189,9 +194,42 @@ function scanBanner(scan) {
     <div class="row mt"><button class="btn" data-action="scanAuto">Scan & add automatically</button><button class="btn light" data-action="scanPreview">Preview first</button><button class="btn light" data-action="scanLater">Not now</button></div></div>`;
 }
 
+// "Scan for products", or while a scan runs a status badge in its place (updated every 2 seconds, no spinner)
+const running = (scan) => !!scanJob || !!(scan?.progress && !scan.progress.done);
+const progressText = (p) => !p ? "Starting…" : p.done ? `Done: ${p.found || 0} found${p.created != null ? `, ${p.created} added` : ""}`
+  : `${p.stage || "Scanning"}${p.read ? ` · ${p.read} posts read` : ""}${p.found ? ` · ${p.found} products` : ""}${p.picturesTotal ? ` · pictures ${p.pictures || 0}/${p.picturesTotal}` : ""}`;
+function scanControl(a, scan) {
+  const mine = scanJob ? !scanJob.ids || scanJob.ids.includes(a._id) : scan?.progress && !scan.progress.done && (!scan.progress.accountIds?.length || scan.progress.accountIds.includes(a._id));
+  if (mine) return `<span class="pill p-blue scan-status" data-scan-status role="status" aria-live="polite">${esc(progressText(scan?.progress && !scan.progress.done ? scan.progress : null))}</span>`;
+  if (scan?.progress?.done && !running(scan)) return `<span class="pill p-green scan-status" role="status">✓ ${esc(progressText(scan.progress))}</span><button class="btn sm light" data-action="scanPreview" data-id="${a._id}" title="Find products in this Page's posts">Scan again</button>`;
+  return `<button class="btn sm light" data-action="scanPreview" data-id="${a._id}" title="Find products in this Page's posts" ${running(scan) ? "disabled" : ""}>Scan for products</button>`;
+}
+// asks the server how far the scan is and writes it into the badge(s)
+const stopWatching = () => { clearInterval(progressTimer); progressTimer = null; };
+function watchProgress(root) {
+  stopWatching();
+  const started = Date.now();
+  progressTimer = setInterval(async () => {
+    if (!document.body.contains(root)) return stopWatching();
+    const s = await get("/api/accounts/discovery").catch(() => null);
+    if (s?.progress && !s.progress.done) root.querySelectorAll("[data-scan-status]").forEach((b) => (b.textContent = progressText(s.progress)));
+    // finished (or a workflow scan that never started within a minute): the page is drawn again with the result
+    if (!scanJob && (s?.progress?.done || (!s?.progress && Date.now() - started > 60e3))) { stopWatching(); draw(root); }
+  }, 2000);
+}
+// The preview runs in the background of the page: the button gives way to the badge at once, the list opens when ready
+function startPreview(root, accountIds) {
+  if (scanJob) { toast("A scan is already running"); return; }
+  scanJob = { ids: accountIds, at: Date.now() };
+  const job = post("/api/accounts/discovery/preview", accountIds ? { accountIds } : {});
+  draw(root);
+  job.then((r) => { scanJob = null; stopWatching(); if (document.body.contains(root)) { draw(root); showPreview(root, r); } })
+    .catch((e) => { scanJob = null; stopWatching(); toast(e.message, true); if (document.body.contains(root)) draw(root); });
+}
+
 function lastScan(r) {
   const when = r.at ? dateTime(r.at) : "";
-  return `<p class="small muted mt">Last product scan ${esc(when)}: ${r.found || 0} found, ${r.created || 0} added${r.drafts ? ` (${r.drafts} as drafts: price to check)` : ""}, ${r.skipped || 0} already in Products.${(r.sources || []).filter((x) => x.error).map((x) => ` ${esc(x.name)}: ${esc(x.error)}`).join("")}</p>`;
+  return `<p class="small muted mt">Last product scan ${esc(when)}: ${r.found || 0} found, ${r.created || 0} added${r.drafts ? ` (${r.drafts} as drafts: price to check)` : ""}, ${r.skipped || 0} already in Products${r.linked ? ` (${r.linked} linked to the new posts)` : ""}.${r.ms ? ` Took ${Math.max(1, Math.round(r.ms / 1000))} s.` : ""}${(r.sources || []).filter((x) => x.error).map((x) => ` ${esc(x.name)}: ${esc(x.error)}`).join("")}</p>`;
 }
 
 // After "Scan & add automatically" the workflow does the work; the page asks until the result is there (max 5 minutes)
@@ -209,9 +247,7 @@ function waitForScan(root) {
   }, 4000);
 }
 
-async function previewScan(root, accountIds) {
-  toast("Reading your posts…");
-  const r = await post("/api/accounts/discovery/preview", accountIds ? { accountIds } : {});
+function showPreview(root, r) {
   const rows = r.rows || [];
   const line = (x) => `<tr class="${x.duplicate ? "muted" : ""}">
       <td><input type="checkbox" class="scan-pick" data-key="${esc(x.key)}" ${x.duplicate ? "disabled" : "checked"} aria-label="Add ${esc(x.name)}"></td>
@@ -220,9 +256,10 @@ async function previewScan(root, accountIds) {
       <td>${x.price != null ? `${taka(x.price)}${x.needsCheck ? `<div>${pill("Read from the picture: check it (saved as draft)", "yellow")}</div>` : ""}` : pill("No price written: saved as draft", "yellow")}</td>
       <td>${esc(x.mainCategory || "Not sorted")}${x.subCategory ? `<div class="small muted">${esc(x.subCategory)}</div>` : ""}</td>
       <td class="small">${x.metaSource?.permalink ? `<a href="${esc(x.metaSource.permalink)}" target="_blank" rel="noopener">${esc(x.from)}</a>` : esc(x.from)}${x.engagement ? `<div class="muted">${x.engagement.reactions || 0} reactions · ${x.engagement.comments || 0} comments${x.engagement.views ? ` · ${x.engagement.views} views` : ""}</div>` : ""}${x.metaSource?.postIds?.length > 1 ? `<div class="muted">in ${x.metaSource.postIds.length} posts / photos</div>` : ""}</td>
-      <td>${x.duplicate ? pill("Already in Products", "grey") : ""}</td></tr>`;
+      <td>${x.duplicate ? `${pill("Already in Products", "grey")}${x.matchName && x.matchName !== x.name ? `<div class="small muted">as “${esc(x.matchName)}”</div>` : ""}` : ""}</td></tr>`;
   const sources = (r.sources || []).map((x) => `${esc(x.name)}: ${x.error ? `<span class="bad-text">${esc(x.error)}</span>` : `${x.read != null ? `${x.read} posts, photos and videos read, ` : ""}${x.found} with a product in the words`}${(x.notes || []).filter((n) => n !== x.error).map((n) => `<br><span class="bad-text">${esc(n)}</span>`).join("")}`).join("<br>");
-  const fromPictures = r.summary?.fromPictures ? `<br>${r.summary.fromPictures} more found by reading the pictures (${r.summary.picturesRead} pictures read).` : r.summary?.picturesRead ? `<br>${r.summary.picturesRead} pictures read.` : "";
+  const remembered = r.summary?.picturesRemembered ? `, ${r.summary.picturesRemembered} remembered from the last scan` : "";
+  const fromPictures = r.summary?.fromPictures ? `<br>${r.summary.fromPictures} more found by reading the pictures (${r.summary.picturesRead} pictures read${remembered}).` : r.summary?.picturesRead || remembered ? `<br>${r.summary.picturesRead || 0} pictures read${remembered}.` : "";
   openModal({
     title: `Products found on your Meta assets: ${r.summary?.new || 0} new`,
     wide: true,

@@ -1,6 +1,7 @@
 // Inventory: products, variants and stock.
 const router = require("express").Router();
-const { Product, StockMovement, StockLevel, ProductAttributeValue, Order } = require("../models");
+const { Product, StockMovement, StockLevel, ProductAttributeValue, Order, Photo, ReturnRequest } = require("../models");
+const { audit } = require("../platform/audit");
 const { handle, fail } = require("../lib/errors");
 const { escapeRegex, rowsOf } = require("../lib/utils");
 const { newId } = require("../models/_base");
@@ -192,9 +193,65 @@ router.post("/offer", handle(async (req, res) => {
   res.json({ ok: true, changed: r.modifiedCount ?? r.nModified ?? 0 });
 }));
 
+// "Archive all" (Products → All): every active product of this workspace, or only the ones the search / category shows.
+// Archived products leave the shop and the AI at once; orders keep them, and stock held for orders stays held (those
+// orders still need it: an unpaid hold ends by itself when its time is over, services/stock.js expireReservations).
+// { q?, main?, sub?, dryRun? } -> { archived, ids }. One audit entry for the whole action.
+function bulkQuery(org, b, archived) {
+  const q = { organizationId: org, archived: archived ? true : { $ne: true } };
+  if (b.q) { const re = new RegExp(escapeRegex(String(b.q).slice(0, 100)), "i"); q.$or = [{ name: re }, { nameBn: re }, { sku: re }, { category: re }, { mainCategory: re }, { subCategory: re }, { "info.value": re }, { "variants.name": re }]; }
+  if (b.main !== undefined && b.main !== null && b.main !== "*") q.mainCategory = b.main === "Not sorted" ? "" : String(b.main);
+  if (b.sub) q.subCategory = String(b.sub) === "Other" ? "" : String(b.sub);
+  if (Array.isArray(b.ids) && b.ids.length) q._id = { $in: b.ids.map(String).slice(0, 5000) }; // exactly the rows the page shows
+  return q;
+}
+router.post("/bulk-archive", handle(async (req, res) => {
+  const q = bulkQuery(req.org, req.body || {}, false);
+  const ids = (await Product.find(q).select("_id").limit(5000).lean()).map((p) => p._id);
+  if (req.body?.dryRun) return res.json({ archived: 0, count: ids.length });
+  if (!ids.length) return res.json({ archived: 0, ids: [] });
+  const r = await Product.updateMany({ organizationId: req.org, _id: { $in: ids }, archived: { $ne: true } }, { $set: { archived: true } });
+  await gateway.invalidate(req.org, "products", ...ids.map((id) => `product:${id}`)); // answers that named them are forgotten
+  await audit(req.org, "product.bulk_archive", { entity: "product", summary: `Archive all: ${r.modifiedCount ?? ids.length} products archived${req.body?.q || req.body?.main || req.body?.ids?.length ? " (the products shown)" : ""}`, after: { count: r.modifiedCount ?? ids.length, ids: ids.slice(0, 500), filter: { q: req.body?.q || "", main: req.body?.main ?? "", sub: req.body?.sub || "" } }, actor: { id: req.user.id, name: req.user.name } });
+  res.json({ archived: r.modifiedCount ?? ids.length, ids });
+}));
+
+// "Delete all" (Products → Archived): every archived product goes for good, with its stock rows, field values and the
+// pictures no other product uses. A product that is on an order, a return or a quotation stays archived instead, so
+// old orders keep their own copy AND the product they point to (the same rule as deleting one product).
+// The stock ledger is append-only and stays. -> { deleted, kept, photos }
+router.delete("/archived", handle(async (req, res) => {
+  const all = await Product.find({ organizationId: req.org, archived: true }).select("_id name imageUrl images").limit(5000).lean();
+  if (!all.length) return res.json({ deleted: 0, kept: 0, photos: 0 });
+  const ids = all.map((p) => p._id);
+  const used = new Set([
+    ...(await Order.distinct("items.productId", { organizationId: req.org, "items.productId": { $in: ids } })),
+    ...(await ReturnRequest.distinct("items.productId", { organizationId: req.org, "items.productId": { $in: ids } }).catch(() => [])),
+  ].map(String));
+  if (req.query.dryRun === "1") return res.json({ deleted: 0, count: all.length, kept: all.filter((p) => used.has(p._id)).length });
+  const gone = all.filter((p) => !used.has(p._id)), goneIds = gone.map((p) => p._id);
+  if (goneIds.length) {
+    await Product.deleteMany({ organizationId: req.org, _id: { $in: goneIds }, archived: true });
+    await StockLevel.deleteMany({ organizationId: req.org, productId: { $in: goneIds } });
+    await ProductAttributeValue.deleteMany({ organizationId: req.org, productId: { $in: goneIds } });
+  }
+  // pictures: only saved ones (/photos/<id>) that no remaining product shows
+  const photoIds = [...new Set(gone.flatMap((p) => photos.picturesOf(p)).filter((u) => String(u).startsWith("/photos/")).map((u) => u.split("/").pop()))];
+  let removedPhotos = 0;
+  if (photoIds.length) {
+    const stillUsed = new Set((await Product.find({ organizationId: req.org, $or: [{ imageUrl: { $in: photoIds.map((x) => `/photos/${x}`) } }, { images: { $in: photoIds.map((x) => `/photos/${x}`) } }] }).select("imageUrl images").lean()).flatMap((p) => photos.picturesOf(p)).map((u) => String(u).split("/").pop()));
+    const free = photoIds.filter((x) => !stillUsed.has(x));
+    if (free.length) removedPhotos = (await Photo.deleteMany({ organizationId: req.org, _id: { $in: free }, kind: { $in: ["product", "import"] } })).deletedCount || 0;
+  }
+  await gateway.invalidate(req.org, "products", ...goneIds.map((id) => `product:${id}`));
+  await audit(req.org, "product.bulk_delete_archived", { entity: "product", summary: `Delete all archived: ${goneIds.length} products deleted for good${used.size ? `, ${all.length - goneIds.length} kept archived (on orders or returns)` : ""}, ${removedPhotos} pictures removed`, before: { products: gone.slice(0, 500).map((p) => ({ id: p._id, name: p.name })) }, after: { deleted: goneIds.length, kept: all.length - goneIds.length, photos: removedPhotos }, actor: { id: req.user.id, name: req.user.name } });
+  res.json({ deleted: goneIds.length, kept: all.length - goneIds.length, photos: removedPhotos });
+}));
+
 router.post("/:id/archive", handle(async (req, res) => {
   const product = await Product.findOneAndUpdate({ _id: req.params.id, organizationId: req.org }, { archived: req.body.archived !== false }, { new: true });
   if (!product) throw fail(404, "Product not found");
+  await changed(req.org, product._id); // the AI stops (or starts again) quoting it at once
   res.json({ ok: true });
 }));
 

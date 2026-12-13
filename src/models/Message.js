@@ -1,7 +1,7 @@
 // Every chat message as a row of its own (SRS FR-DATA-02): the whole history, searchable and countable with indexes.
 // The conversation keeps its newest 300 messages next to it, because the AI and the Inbox read them with every answer;
 // models/Conversation.js writes each new or changed message here.
-const { mongoose, Schema, newId } = require("./_base");
+const { mongoose, Schema, newId, FAST_WRITES } = require("./_base");
 
 const messageSchema = new Schema(
   {
@@ -19,7 +19,7 @@ const messageSchema = new Schema(
     meta: { type: Schema.Types.Mixed, default: undefined },
     reviewed: { type: Boolean, default: undefined },
   },
-  { versionKey: false }
+  { versionKey: false, ...FAST_WRITES } // copies of chat messages (see _base.js)
 );
 messageSchema.index({ organizationId: 1, conversationId: 1, at: -1 });
 messageSchema.index({ organizationId: 1, at: -1, from: 1 }); // numbers of a period

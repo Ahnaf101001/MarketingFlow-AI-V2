@@ -1,5 +1,5 @@
 // A comment on one of your Facebook or Instagram posts, and what the comment engine did with it.
-const { mongoose, Schema, newId, options } = require("./_base");
+const { mongoose, Schema, newId, options, FAST_WRITES } = require("./_base");
 
 const commentSchema = new Schema(
   {
@@ -32,7 +32,7 @@ const commentSchema = new Schema(
     dmSent: { type: Boolean, default: false },
     error: { type: String, default: "" },
   },
-  options
+  { ...options, ...FAST_WRITES }
 );
 commentSchema.index({ organizationId: 1, commentId: 1 }, { unique: true });
 commentSchema.index({ organizationId: 1, createdAt: -1 });

@@ -5,7 +5,7 @@
 const { fail } = require("../lib/errors");
 
 const MODULES = {
-  overview: ["view"], catalogue: ["view", "edit"], inventory: ["view", "edit"], orders: ["view", "edit", "approve"], customers: ["view", "edit"],
+  overview: ["view"], catalogue: ["view", "edit", "delete"], inventory: ["view", "edit"], orders: ["view", "edit", "approve"], customers: ["view", "edit"],
   inbox: ["view", "reply", "assign"], tickets: ["view", "edit"], comments: ["view", "reply"], brand: ["view", "edit"], content: ["view", "edit", "publish", "approve"],
   media: ["view", "edit", "approve"], ads: ["view", "edit", "approve"], budget: ["view", "edit"], experiments: ["view", "edit"], leads: ["view", "edit"],
   analytics: ["view", "export"], competitors: ["view", "edit"], knowledge: ["view", "edit", "approve"], payments: ["view", "edit", "refund"],
@@ -74,7 +74,7 @@ const SPECIAL = [
   ["POST", /^\/payments\/refunds\/[^/]+\/(approve|reject)$/, "payments.refund"], ["POST", /^\/returns\/[^/]+\/inspect$/, "returns.inspect"],
   ["POST", /^\/creative\/assets\/[^/]+\/approval$/, "media.approve"], ["POST", /^\/content\/[^/]+\/publish$/, "content.publish"],
   ["POST", /^\/content\/posts\/(bulk)/, "content.publish"], ["POST", /^\/ai\/assist$/, "ai.use"], ["GET", /^\/analytics\/.*export/, "analytics.export"],
-  ["POST", /^\/products\/[^/]+\/adjust$/, "inventory.edit"], ["POST", /^\/orders\/quote$/, "orders.view"], ["POST", /^\/inbox\/simulate$/, "inbox.reply"],
+  ["POST", /^\/products\/[^/]+\/adjust$/, "inventory.edit"], ["DELETE", /^\/products\/archived$/, "catalogue.delete"], ["POST", /^\/orders\/quote$/, "orders.view"], ["POST", /^\/inbox\/simulate$/, "inbox.reply"],
 ];
 
 // Express finds routes without looking at upper / lower case, so the policy doesn't either

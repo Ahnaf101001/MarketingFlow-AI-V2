@@ -134,3 +134,32 @@ test("scanner names (13 Dec live scan): OCR stock words, order instructions, two
     assert.equal(scan.hashtagName("#stay_safe_and_healthy"), "");
   });
 });
+
+test("scan (13 Dec): model codes written any way are one product; different codes are two", () => {
+  const same = (a, b) => scan.sameProduct(scan.signOf(a), scan.signOf(b));
+  assert.equal(same("Beurer HM 16 thermo hygrometer", "Beurer HM16 Thermo-Hygrometer"), true);
+  assert.equal(same("IH 18 Nebulizer (Beurer)", "Beurer IH18 Nebulizer"), true);
+  assert.equal(same("Beurer Electric breast pump – BY 40", "Beurer BY40 Electric Breast Pump"), true);
+  assert.equal(same("Beurer KS 59", "Beurer KS 59 – উচ্চ ক্ষমতাসম্পন্ন ডিজিটাল ওজন মাপার যন্ত্র"), true, "a bare code names the product");
+  assert.equal(same("Beurer PO 30 Pulse Oximeter", "Beurer PO 40 Pulse Oximeter"), false);
+  assert.equal(same("IH 50 Mesh Nebulizer (Beurer)", "IH 18 Nebulizer (Beurer)"), false);
+  assert.equal(same("Electric Breast Pump", "Beurer Electric breast pump – BY 40"), false, "without a shared code only the same letters are one product");
+  assert.equal(same("Cotton Panjabi", "Cotton Panjabi XL 42"), false, "a size is not a model code");
+  assert.deepEqual([...scan.codesOf("Price 1500 TK 500, size XL 42, 500 ml")], [], "prices and sizes are not codes");
+  assert.equal(scan.sameProduct(scan.signOf("Kids Frock", "SKU-77"), scan.signOf("Girls frock red", "sku 77")), true, "the same SKU");
+});
+
+test("comments (13 Dec): a request for a person waits for a person; 'Price?' under a product post names that product", () => {
+  const comments = require("../src/services/comments");
+  assert.deepEqual(comments.categorize("I want to talk to a human"), { category: "complaint", note: "asks for a person" });
+  assert.equal(comments.categorize("manager er sathe kotha bolte chai").category, "complaint");
+  assert.equal(comments.categorize("dam koto?").category, "price");
+  const products = [
+    { _id: "a", name: "Cotton Panjabi", variants: [], metaSource: { postId: "100_200" } },
+    { _id: "b", name: "Silk Saree", variants: [], metaSource: { postIds: ["100_300", "400"] } },
+  ];
+  assert.equal(comments.productOf({ message: "Price?", postId: "100_200" }, products)?._id, "a", "the post's own product");
+  assert.equal(comments.productOf({ message: "dam koto", postId: "100_400" }, products)?._id, "b", "a photo id matches its post");
+  assert.equal(comments.productOf({ message: "Silk saree price?", postId: "100_200" }, products)?._id, "b", "a named product wins");
+  assert.equal(comments.productOf({ message: "Price?", postId: "999" }, products), null);
+});

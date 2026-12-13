@@ -44,7 +44,8 @@ const { sha256 } = require("../lib/crypto");
 
 const CONFIRM_WORDS = /^(confirm(ed)?|yes|yeah|yep|ok(ay)?|done|sure|হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|কনফার্ম|ওকে|ji|hae|ha)$/i;
 const CHANGE_WORDS = /^(change|edit|বদল|পরিবর্তন)/i;
-const HUMAN_WORDS = /(human|real person|agent|manush|মানুষ|complain|অভিযোগ|refund|রিফান্ড|ফেরত দিতে|damaged|broken|নষ্ট|ভাঙা|fraud|প্রতারণা|scam)/i;
+// "agent" only as a person to talk to ("when will the delivery agent come?" is a delivery question)
+const HUMAN_WORDS = /(human|real person|(?:live|human|real|support|customer care|sales) agent|talk to (?:an? )?agent|manush|মানুষ|complain|অভিযোগ|refund|রিফান্ড|ফেরত দিতে|damaged|broken|নষ্ট|ভাঙা|fraud|প্রতারণা|scam)/i;
 // "What is your return and refund policy?" asks about a rule the shop has approved: answered, not handed off (a person only
 // as a last resort). A request ("I want a refund", "amar refund chai", "টাকা ফেরত চাই") or a complaint still goes to a person.
 const POLICY_ASK = /\b(?:policy|policies|rules?|how (?:do|does|can|long)|what(?:'s| is| are)|niyom|kivabe|kibhabe)\b|নিয়ম|নীতি|কিভাবে|কীভাবে/i;
@@ -772,8 +773,8 @@ const FAQ_TOPICS = [
   { topic: "payment", ask: /\bpay|bkash|bikash|cash on|\bcod\b|payment|পেমেন্ট|বিকাশ|ক্যাশ অন|টাকা (?:দেব|দিব|দেওয়া|দেয়া)/i, fact: /cash on|ক্যাশ অন|bkash|বিকাশ/i },
   { topic: "returns", also: ["refund"], ask: /exchange|return|refund|ferot|change kor|bodla|bodol|এক্সচেঞ্জ|রিটার্ন|রিফান্ড|ফেরত|বদল|পাল্টা/i, fact: /exchange|refund|এক্সচেঞ্জ|রিফান্ড|বদলা|change kora/i },
   // the shop's approved hours and address facts, word for word (the model wrote them clumsily in Banglish)
-  { topic: "hours", ask: /\bopen\b|opening|\bclos(?:e|ed|ing)\b|\bhours\b|khola|khole|bondho|খোলা|খোলে|বন্ধ থাকে/i, fact: /\bopen|খোলা/i },
-  { topic: "location", ask: /address|thikana|pick ?up|showroom|outlet|\blocated\b|\b(?:shop|dokan|store|office)\w*\s*(?:ta\s*|er\s*)?(?:kothay|kothai)|\bwhere (?:is|are) (?:your|the) (?:shop|store)|ঠিকানা|পিকআপ|শোরুম|(?:দোকান|শপ)\S*\s*(?:টা\s*)?কোথায়/i, fact: /address|ঠিকানা/i },
+  { topic: "hours", ask: /\bopen\b|opening|\bclos(?:e|ed|ing)\b|\bhours\b|khola|khole|bondho|খোলা|খোলে|বন্ধ থাকে/i, fact: /\bopen|খোলা|\bkhola\b|\bkhole\b/i }, // a Banglish fact says "khola"
+  { topic: "location", ask: /address|thikana|pick ?up|showroom|outlet|\blocated\b|\b(?:shop|dokan|store|office)\w*\s*(?:ta\s*|er\s*)?(?:kothay|kothai)|\bwhere (?:is|are) (?:your|the) (?:shop|store)|ঠিকানা|পিকআপ|শোরুম|(?:দোকান|শপ)\S*\s*(?:টা\s*)?কোথায়/i, fact: /address|ঠিকানা|thikana|\boutlet\b|\broad\b|আউটলেট|রোড/i },
   { topic: "products", ask: /\bsize|chart|height|lomba|সাইজ|মাপ|উচ্চতা|লম্বা/i, fact: /\bsize|সাইজ/i },
 ];
 // Bangla script, or English vs Banglish by their small everyday words (the shop has a fact in each; send the matching one)
@@ -798,7 +799,9 @@ const FAQ_FILLER = new Set(("a an the is are am be do does did can could would s
   "mille milbe mile jodi fit thik hole kintu tahole ki? ta te er je kono " +
   // refund, hours and address questions: their topic words
   "refund refunds ferot niyom rule rules open opening close closing closed hours khola khole bondho kokhon koytay koita porjonto theke " +
-  "shop store dokan address located location where kothay kothai thikana pickup pick up showroom outlet physical taka ferot").split(/\s+/));
+  "shop store dokan address located location where kothay kothai thikana pickup pick up showroom outlet physical taka ferot " +
+  // "Which payment methods do you accept?", "apnader dokan kokhon khola thake?": how the question is put, not a new topic
+  "method methods mode modes way ways option options accept accepted accepting take taken thake thaken thakbe thako somoy somoi timing timings schedule usually normally generally").split(/\s+/));
 async function faqAnswer(org, words, { only } = {}) {
   const t = String(words || "").trim();
   if (t.length < 4 || t.length > 140 || FAQ_SKIP.test(t) || V.INJECTION_SIGNS.test(t)) return null;

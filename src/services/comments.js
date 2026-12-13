@@ -28,6 +28,8 @@ const RULES = [
   ["praise", /(nice|good|great|awesome|wow|love|beautiful|sundor|সুন্দর|ভালো|valo|bhalo|অসাধারণ|দারুণ|darun|❤|😍|👍|🥰)/i],
 ];
 const BUYING = ["price", "stock", "size", "delivery", "order"];
+// "I want to talk to a person", "manager ke den": never answered by a template, a person takes it
+const WANTS_PERSON = /\b(human|real person|manager|owner|call me|talk to (?:someone|a person|you))\b|manush|মানুষ|ম্যানেজার|কারো সাথে কথা|ফোন দিন|কল দিন|kotha bolte/i;
 const SPAM = /(https?:\/\/|www\.|\.com\b|t\.me\/|bit\.ly|wa\.me)/i;
 
 function categorize(text, blockedWords = []) {
@@ -36,8 +38,22 @@ function categorize(text, blockedWords = []) {
   if (blocked) return { category: "spam", note: `contains blocked word "${blocked}"` };
   if (SPAM.test(t)) return { category: "spam", note: "contains a link" };
   if (/(.)\1{9,}/u.test(t)) return { category: "spam", note: "repeated characters" };
+  if (WANTS_PERSON.test(t)) return { category: "complaint", note: "asks for a person" };
   const rule = RULES.find(([, re]) => re.test(t));
   return { category: rule ? rule[0] : "other", note: rule ? "" : "no rule matched" };
+}
+
+// what a reply needs of a product (the whole catalogue was read for every comment)
+const REPLY_FIELDS = "name nameBn price variants offer alwaysAvailable metaSource.postId metaSource.postIds";
+const productsFor = (org) => Product.find({ organizationId: org, archived: { $ne: true } }).select(REPLY_FIELDS).lean();
+// The product a comment is about: named in it, else the product the post itself shows ("Price?" under a product post;
+// the post was linked to the product by the Page scan, services/metaProductScan.js)
+function productOf(comment, products) {
+  const named = mentionedProducts(comment.message, products)[0];
+  if (named || !comment.postId) return named || null;
+  const post = String(comment.postId), bare = post.split("_").pop();
+  const onPost = products.filter((p) => [p.metaSource?.postId, ...(p.metaSource?.postIds || [])].some((x) => x && (x === post || String(x).split("_").pop() === bare)));
+  return onPost.length === 1 ? onPost[0] : null; // a post with several products: the reply names none (the DM asks)
 }
 
 // Products whose name appears in the comment
@@ -76,6 +92,14 @@ async function pageToken(org, pageId) {
 // Private reply: Meta allows exactly one Messenger message per comment. It opens a chat in the inbox.
 async function sendDm(org, comment) {
   if (comment.dmSent) return;
+  // Meta allows ONE private reply per comment: a saved comment is claimed first, so a retried workflow step or a second
+  // worker never sends it twice (released again when sending fails)
+  const saved = comment._id && !comment.isNew;
+  if (saved && !(await Comment.updateOne({ _id: comment._id, organizationId: org, dmSent: { $ne: true } }, { $set: { dmSent: true } })).modifiedCount) { comment.dmSent = true; return; }
+  try { await sendDmNow(org, comment); }
+  catch (e) { if (saved) await Comment.updateOne({ _id: comment._id, organizationId: org }, { $set: { dmSent: false } }).catch(() => {}); throw e; }
+}
+async function sendDmNow(org, comment) {
   const text = `আসসালামু আলাইকুম ${String(comment.fromName).replace(/^@/, "").split(" ")[0]}! 👋 আপনার কমেন্টের জন্য ধন্যবাদ। কোন পণ্য, সাইজ/কালার আর কয়টা লাগবে জানালে এখানেই অর্ডার রেডি করে দিচ্ছি।`;
   let psid = `sim_comment_${comment.commentId}`;
   if (!isSimulated(comment)) {
@@ -152,17 +176,17 @@ async function newComment(org, { platform = "Facebook", pageId, commentId, postI
   }
   if (category === "complaint") {
     comment.status = "needs_human";
-    comment.note = "complaint: reply yourself";
-    await notify(org, `${comment.fromName} left a complaint`, comment.message.slice(0, 140), "comments");
+    comment.note = note === "asks for a person" ? "asks for a person: reply yourself" : "complaint: reply yourself";
+    await notify(org, note === "asks for a person" ? `${comment.fromName} asks for a person` : `${comment.fromName} left a complaint`, comment.message.slice(0, 140), "comments");
     return comment.save();
   }
 
-  if (settings.sendDm && BUYING.includes(category)) {
-    await sendDm(org, comment).catch((e) => (comment.error = `DM failed: ${e.message}`));
-  }
-
-  const products = await Product.find({ organizationId: org, archived: { $ne: true } }).lean();
-  const product = mentionedProducts(comment.message, products)[0] || null;
+  // the private message and the product lookup at the same time
+  const [, products] = await Promise.all([
+    settings.sendDm && BUYING.includes(category) ? sendDm(org, comment).catch((e) => (comment.error = `DM failed: ${e.message}`)) : null,
+    productsFor(org),
+  ]);
+  const product = productOf(comment, products);
   const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES) : "";
   if (!text) {
     comment.status = comment.dmSent ? "replied" : category === "other" ? "needs_human" : "ignored";
@@ -190,11 +214,11 @@ async function applyModel(org, comment, d) {
   const confidence = Math.round((d.confidence > 1 ? d.confidence / 100 : d.confidence) * 100) || 0;
   Object.assign(comment, { classifiedBy: "model", confidence, note: `model: ${d.intent} (${confidence}%)` });
   if (["spam", "abuse"].includes(d.intent)) { comment.category = "spam"; comment.status = "needs_human"; await comment.save(); return { outcome: "needs_human" }; }
-  if (["complaint", "refund"].includes(d.intent) || d.sentiment === "negative") { comment.category = "complaint"; comment.status = "needs_human"; await comment.save(); await notify(org, `${comment.fromName} left a complaint`, comment.message.slice(0, 140), "comments"); return { outcome: "complaint" }; }
+  if (["complaint", "refund", "human", "handoff"].includes(d.intent) || d.sentiment === "negative" || WANTS_PERSON.test(comment.message)) { comment.category = "complaint"; comment.status = "needs_human"; await comment.save(); await notify(org, `${comment.fromName} left a complaint`, comment.message.slice(0, 140), "comments"); return { outcome: "complaint" }; }
   const category = SAFE[d.intent];
   const o = await Organization.findById(org).select("comments zones").lean();
-  const products = await Product.find({ organizationId: org, archived: { $ne: true } }).lean();
-  const text = category ? templateReply(category, mentionedProducts(comment.message, products)[0] || null, o?.zones?.length ? o.zones : DEFAULT_ZONES) : "";
+  const products = await productsFor(org);
+  const text = category ? templateReply(category, productOf(comment, products), o?.zones?.length ? o.zones : DEFAULT_ZONES) : "";
   comment.category = category || "other";
   comment.suggestion = text;
   const mode = await require("./support").replyMode(org, `${comment.platform} comment`, d.intent);
@@ -219,9 +243,14 @@ async function removeOnPlatform(org, comment, by) {
 }
 
 // Background job: sends public replies whose delay is over
+// Background job: sends public replies whose delay is over. Each comment is claimed first ("sending"), so two workers
+// (or a slow run overlapping the next one) never post the same reply twice; a claim older than 10 minutes is free again.
 async function sendWaitingReplies() {
-  const due = await Comment.find({ status: "waiting", replySendAt: { $lte: new Date() } }).limit(50);
-  for (const c of due) {
+  const now = new Date();
+  const due = await Comment.find({ $or: [{ status: "waiting", replySendAt: { $lte: now } }, { status: "sending", updatedAt: { $lt: new Date(now - 600e3) } }] }).select("_id status").limit(50).lean();
+  for (const d of due) {
+    const c = await Comment.findOneAndUpdate({ _id: d._id, status: d.status }, { $set: { status: "sending" } }, { new: true });
+    if (!c) continue; // another worker took it
     try { await postPublicReply(c.organizationId, c, c.reply); }
     catch (e) { c.status = "failed"; c.error = e.message; }
     await c.save();
@@ -237,4 +266,4 @@ async function report(org, comment, by, reason) {
   return comment.save();
 }
 
-module.exports = { handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };
+module.exports = { productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };
