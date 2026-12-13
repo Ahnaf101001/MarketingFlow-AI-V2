@@ -25,6 +25,11 @@ const organizationSchema = new Schema(
     // The shop's own Meta app (optional, services/metaApp.js). Empty = use the shared app from .env.
     // { appId, appSecret (encrypted), configId, name, savedAt, webhookOk, webhookNote }
     metaApp: { type: Schema.Types.Mixed, default: null },
+    // "Scan your Meta app / Page for products?" (services/metaProductScan.js): { pending, reason, askedAt, decision, decidedAt,
+    // decidedBy, approval: { id, by, at, used }, lastRun: { at, mode, found, created, updated, skipped, drafts, errors } }
+    productDiscovery: { type: Schema.Types.Mixed, default: null },
+    // Product popularity settings (services/productPopularity.js): { topN, minScore, days }
+    popularity: { type: Schema.Types.Mixed, default: null },
     logoUrl: { type: String, default: "" },
     returnPolicy: { type: String, default: "" }, // printed on invoices
     orderPrefix: { type: String, default: "ORD-" },

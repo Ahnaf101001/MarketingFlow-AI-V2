@@ -672,7 +672,22 @@ function cleanRow(r) {
     images: [...new Set((Array.isArray(r.images) ? r.images : []).map(String).filter((u) => /^\/photos\/[\w-]{6,40}$/.test(u)))].slice(0, 10),
     variants: Array.isArray(r.variants) ? r.variants.slice(0, 50) : [],
     thumbnail: typeof r.thumbnail === "string" && r.thumbnail.startsWith("data:image/") ? r.thumbnail : null,
+    metaSource: cleanMetaSource(r.metaSource),
+    // a price read from a product picture (services/metaProductScan.js): kept, but the product waits as a draft until checked
+    needsCheck: r.needsCheck === true && money(r.price) != null,
   };
+}
+// Where a row was found on the shop's own Meta assets (services/metaProductScan.js); anything else is dropped
+function cleanMetaSource(m) {
+  if (!m || typeof m !== "object" || !["catalogue", "post", "photo", "video", "instagram"].includes(m.kind)) return null;
+  const id = oneLine(m.id).slice(0, 80);
+  const metaId = (s) => /^[\w:.-]{1,80}$/.test(s) && !/^demo-/.test(s);
+  if (!metaId(id)) return null;
+  const permalink = /^https:\/\/(www\.|m\.)?(facebook|instagram)\.com\//.test(String(m.permalink || "")) ? String(m.permalink).slice(0, 300) : "";
+  const postId = oneLine(m.postId).slice(0, 80);
+  // every post / photo / video the product was found in: popularity counts their Meta engagement
+  const postIds = [...new Set([postId, ...(Array.isArray(m.postIds) ? m.postIds : [])].map((x) => oneLine(x).slice(0, 80)).filter(metaId))].slice(0, 20);
+  return { kind: m.kind, id, postId, postIds, permalink, priceFrom: m.priceFrom === "picture" ? "picture" : m.priceFrom === "text" ? "text" : "", scannedAt: new Date() };
 }
 
 // the category fields of a confirmed row: empty main category = sorted by its words when saved
@@ -694,8 +709,10 @@ async function commit(org, body = {}, actor = null) {
   const photoIds = [...new Set(clean.flatMap((r) => (r.images || []).map((u) => u.split("/").pop())))];
   const okPhotos = new Set((await Photo.find({ _id: { $in: photoIds }, organizationId: org, kind: { $in: ["import", "product"] } }).select("_id").lean()).map((p) => `/photos/${p._id}`));
   const skus = clean.map((r) => r.sku).filter(Boolean);
-  const existing = mode === "create" ? [] : await Product.find({ organizationId: org, $or: [{ sku: { $in: skus } }, { "variants.sku": { $in: skus } }, { name: { $in: clean.map((r) => r.name).filter(Boolean) } }] });
-  const findOld = (r) => existing.find((p) => (r.sku ? p.sku === r.sku || p.variants.some((v) => v.sku === r.sku) : p.name.toLowerCase() === r.name.toLowerCase()));
+  const metaIds = clean.map((r) => r.metaSource?.id).filter(Boolean);
+  const existing = mode === "create" ? [] : await Product.find({ organizationId: org, $or: [{ sku: { $in: skus } }, { "variants.sku": { $in: skus } }, { name: { $in: clean.map((r) => r.name).filter(Boolean) } }, ...(metaIds.length ? [{ "metaSource.id": { $in: metaIds } }] : [])] });
+  // the same Meta item first, then the SKU, then the name
+  const findOld = (r) => (r.metaSource && existing.find((p) => p.metaSource?.id === r.metaSource.id)) || existing.find((p) => (r.sku ? p.sku === r.sku || p.variants.some((v) => v.sku === r.sku) : p.name.toLowerCase() === r.name.toLowerCase()));
   // rows of one product with sizes / colours / options become one product with variants
   const groups = new Map();
   for (const r of clean) {
@@ -724,6 +741,7 @@ async function commit(org, body = {}, actor = null) {
       set.attributes = { ...(old.attributes || {}), ...head.attributes };
       if (images.length && !old.imageUrl) { set.images = images; set.imageUrl = images[0]; photoLinks.push([old._id, images]); }
       if (old.status === "draft" && head.price != null) set.status = "active";
+      if (head.metaSource && !old.metaSource) set.metaSource = head.metaSource;
       updates.push({ updateOne: { filter: { _id: old._id, organizationId: org }, update: { $set: set } } });
       result.updated += list.length; result.ids.push(old._id);
       continue;
@@ -740,7 +758,8 @@ async function commit(org, body = {}, actor = null) {
     const doc = {
       _id, organizationId: org, name: head.name, sku: list.length > 1 ? "" : head.sku, category: head.category, ...catOf(head), price: Number.isFinite(price) ? price : 0, costPrice: head.costPrice,
       description: head.description, info: head.info, attributes: head.attributes, images, imageUrl: images[0] || "",
-      status: Number.isFinite(price) ? "active" : "draft", source: "import", variants,
+      status: Number.isFinite(price) && !head.needsCheck ? "active" : "draft", source: head.metaSource ? "meta" : "import", variants,
+      ...(head.metaSource ? { metaSource: head.metaSource } : {}),
     };
     docs.push({ doc, thumbnail: !images.length ? head.thumbnail : null, keys: list.map((r) => r.key) });
     for (const v of variants) if (v.onHand) moves.push({ organizationId: org, productId: _id, variantId: v._id, label: stock.labelOf(doc, v), onHandChange: v.onHand, reason: "initial", note: "bulk import" });
@@ -781,4 +800,4 @@ async function keepUploadedPhoto(org, dataUrl) {
   return saved.url;
 }
 
-module.exports = { parse, commit, sweepImportPhotos, keepUploadedPhoto, _test: { readOne, toNumber, cleanText, unmojibake, rowsFromGrid, readXlsx, readPdf, readDocx, readJson, parseDelimited, rowsFromTextPatterns, matchImages, kindOf, codeLike, tidyCategory } };
+module.exports = { parse, commit, sweepImportPhotos, keepUploadedPhoto, keepPhoto, rowsFromTextPatterns, rowsFromTextAI, toNumber, _test: { readOne, toNumber, cleanText, unmojibake, rowsFromGrid, readXlsx, readPdf, readDocx, readJson, parseDelimited, rowsFromTextPatterns, matchImages, kindOf, codeLike, tidyCategory } };

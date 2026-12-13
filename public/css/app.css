@@ -791,3 +791,11 @@ details.cat-sec > summary::before { content: "▸"; color: var(--faint); transit
 details.cat-sec[open] > summary::before { transform: rotate(90deg); }
 details.cat-sec > summary:hover { background: rgba(16,24,40,.03); }
 .cat-n { min-width: 24px; padding: 0 8px; border-radius: 99px; background: rgba(16,24,40,.06); font-size: 12px; font-weight: 600; line-height: 21px; text-align: center; }
+
+/* Setup → Connections: "Scan your Page for products?" (services/metaProductScan.js) */
+.scan-card { border-color: #c7d2fe; background: linear-gradient(135deg, #eef2ff, var(--card)); }
+.scan-card .row { flex-wrap: wrap; gap: 8px; }
+
+/* Products: popularity badge (services/productPopularity.js) */
+.pop-badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #fff4e5; color: #b54708; border: 1px solid #fedf89; cursor: help; vertical-align: middle; }
+.pop-badge.trending { background: #ecfdf3; color: #067647; border-color: #abefc6; }

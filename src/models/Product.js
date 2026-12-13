@@ -60,10 +60,20 @@ const productSchema = new Schema(
     regulated: { type: Schema.Types.Mixed, default: null }, // { prescription: true, approval: true } = order-blocking rules
     status: { type: String, default: "active" }, // active | draft | archived
     source: { type: String, default: "manual" },
+    // Found on the shop's own Meta assets (services/metaProductScan.js): { kind: catalogue|post|instagram, id, postId, permalink, scannedAt }
+    metaSource: { type: Schema.Types.Mixed, default: undefined },
+    // Popularity counted in code from orders, chats and post engagement (services/productPopularity.js, FR-MKT-OPT-01)
+    isPopular: { type: Boolean, default: false },
+    popularityTag: { type: String, default: "" }, // "Most popular" | "Trending" | ""
+    popularityScore: { type: Number, default: 0 },
+    popularityReasons: { type: String, default: "" }, // the exact counts: "14 orders · 9 chats · 180 reactions"
+    popularityUpdatedAt: { type: Date, default: null },
   },
   options
 );
 productSchema.index({ organizationId: 1, mainCategory: 1, subCategory: 1 });
+productSchema.index({ organizationId: 1, "metaSource.id": 1 }, { sparse: true });
+productSchema.index({ organizationId: 1, isPopular: 1 });
 
 // Every way a product is saved (form, importer, website sync, seeds) gets a main category. A person's own choice stays;
 // an automatic one follows a changed name or category.

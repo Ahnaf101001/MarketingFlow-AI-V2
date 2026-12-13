@@ -16,6 +16,8 @@ const social = require("../services/social");
 const { can } = require("../platform/permissions");
 const { runSystem, runTenant } = require("../lib/tenant");
 const { audit } = require("../platform/audit");
+const metaProductScan = require("../services/metaProductScan");
+const { emit } = require("../platform/events");
 
 // Permissions the app asks for. pages_messaging = reply in Messenger, pages_manage_engagement = reply to comments.
 const SCOPES = [
@@ -128,7 +130,9 @@ async function finishLogin(req, res) {
       if (!nInstagram && !taken.length) return back("error=" + encodeURIComponent("No Instagram account was found. Make it a Business account, link it to your Facebook Page, then press Connect Instagram again and tick it."));
       await metaApp.registerInstagramWebhook(login.org); // so Instagram messages and comments reach us
     }
-    back(`connected=1&pages=${nPages}&instagram=${nInstagram}${taken.length ? "&taken=" + encodeURIComponent(taken.join(", ")) : ""}`);
+    // never a silent import: the shop is ASKED in Setup → Connections whether to scan the new Page for products
+    if (nPages || nInstagram) await runTenant(login.org, () => metaProductScan.ask(login.org, nInstagram ? "instagram" : "page")).catch((e) => console.warn("product scan question:", e.message));
+    back(`connected=1&scan=1&pages=${nPages}&instagram=${nInstagram}${taken.length ? "&taken=" + encodeURIComponent(taken.join(", ")) : ""}`);
   } catch (e) {
     console.error("Facebook connect:", e.message);
     back("error=" + encodeURIComponent(e.message));
@@ -148,7 +152,33 @@ router.get("/app", handle(async (req, res) => {
 }));
 
 router.put("/app", handle(async (req, res) => {
-  res.json({ ok: true, ...(await metaApp.saveOwnApp(req.org, req.body)) });
+  const saved = await metaApp.saveOwnApp(req.org, req.body);
+  const asked = await metaProductScan.ask(req.org, "app").catch(() => false); // only when a Page is already connected
+  res.json({ ok: true, ...saved, askScan: asked });
+}));
+
+/* ---------- products on the shop's Meta assets (asked, never silent) ---------- */
+const canAddProducts = (req) => { if (!can(req, "catalogue.edit")) throw fail(403, "Your role can't add products"); };
+router.get("/discovery", handle(async (req, res) => res.json(await metaProductScan.state(req.org))));
+// The answer to "Scan your Meta app / Page for products?": auto | preview | later
+router.post("/discovery", handle(async (req, res) => {
+  const decision = String(req.body.decision || "");
+  if (decision !== "later") canAddProducts(req);
+  const approvalId = await metaProductScan.decide(req.org, decision, req.user);
+  const accountIds = Array.isArray(req.body.accountIds) ? req.body.accountIds.map(String).slice(0, 20) : null;
+  // "Scan & add automatically" runs as workflow WF-COM-017 (n8n, or BullMQ) with the approval just made
+  if (approvalId) await emit(req.org, "meta.products_scan", { approvalId, accountIds, by: req.user.name }, { id: `scan:${approvalId}` });
+  res.json({ ok: true, decision, started: !!approvalId });
+}));
+// Preview: the products found, nothing saved (pictures wait a day like an import)
+router.post("/discovery/preview", handle(async (req, res) => {
+  canAddProducts(req);
+  const accountIds = Array.isArray(req.body.accountIds) ? req.body.accountIds.map(String).slice(0, 20) : null;
+  res.json(await metaProductScan.preview(req.org, { accountIds }));
+}));
+router.post("/discovery/add", handle(async (req, res) => {
+  canAddProducts(req);
+  res.json(await metaProductScan.addRows(req.org, req.body.rows, { id: req.user.id, name: req.user.name }));
 }));
 
 router.delete("/app", handle(async (req, res) => {

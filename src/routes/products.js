@@ -67,6 +67,7 @@ router.get("/", handle(async (req, res) => {
   if (req.query.main !== undefined) q.mainCategory = String(req.query.main); // "" = not sorted yet
   if (req.query.sub) q.subCategory = String(req.query.sub);
   for (const k of ["format", "platform", "audience"]) if (req.query[k]) q[k] = String(req.query[k]);
+  if (req.query.popular === "1") q.isPopular = true;
   const rows = (await Product.find(q).sort({ createdAt: -1 }).lean()).map(withTotals);
   res.json(req.query.low === "1" ? rows.filter((p) => p.lowStock) : rows);
 }));
@@ -103,6 +104,12 @@ const extras = (b) => ({ ...(b.taxCategory !== undefined ? { taxCategory: String
 // SRS 9.10: a product sold as a download (a https link; a file of the library can be added as fileKey)
 function digitalOf(d) { if (!d || (!d.url && !d.fileKey)) return null; const url = String(d.url || "").trim(); if (url && !/^https:\/\/[^\s]+$/.test(url)) throw fail(400, "The download link must start with https://"); return { url, fileKey: String(d.fileKey || ""), note: String(d.note || "").slice(0, 200) }; }
 const changed = (org, id) => gateway.invalidate(org, `product:${id}`, "products"); // answers and texts that used the old price are forgotten
+
+// Popularity counted in code from orders, chats and post engagement (services/productPopularity.js)
+const popularity = require("../services/productPopularity");
+router.get("/popularity", handle(async (req, res) => res.json(await popularity.list(req.org))));
+router.post("/popularity/refresh", handle(async (req, res) => res.json(await popularity.refresh(req.org, { explain: req.body?.explain === true, by: { id: req.user.id, name: req.user.name } }))));
+router.put("/popularity/settings", handle(async (req, res) => res.json(await popularity.saveSettings(req.org, req.body || {}))));
 
 router.post("/", handle(async (req, res) => {
   const dyn = await dynamic(req);

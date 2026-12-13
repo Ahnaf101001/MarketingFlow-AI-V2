@@ -1,4 +1,4 @@
-// One shop with real data for all 36 workflows. Used by n8n.test.js and bullmq.test.js, so both engines do the same work.
+// One shop with real data for all workflows. Used by n8n.test.js and bullmq.test.js, so both engines do the same work.
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
 const path = require("path");

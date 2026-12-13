@@ -1,4 +1,4 @@
-// The stack WITHOUT n8n (SRS WF-LIC-01): all 36 workflows on the backend's own BullMQ driver.   npm run test:bullmq
+// The stack WITHOUT n8n (SRS WF-LIC-01): all workflows (38) on the backend's own BullMQ driver.   npm run test:bullmq
 // Needs ORCHESTRATION_ENGINE=bullmq (the default), no n8n container of this stack, SANDBOX_MODE=on and ALLOW_SIGNUP=on.
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -20,7 +20,7 @@ test("n8n is not there and not used", { timeout: 300000 }, async () => {
   assert.match(inWorker(`console.log(JSON.stringify(require("./src/config").N8N.WEBHOOK_URL))`), /^""$/m);
 });
 
-test("all 36 workflows finish with real data", { timeout: 1800000 }, async () => {
+test("all workflows finish with real data", { timeout: 1800000 }, async () => {
   const payload = await s.payload(), bad = [], started = [];
   for (const w of WORKFLOWS) started.push([w, (await s.call("POST", `/api/automation/run/${w.key}`, { payload }))._id]);
   for (const [w, id] of started) {
@@ -30,7 +30,7 @@ test("all 36 workflows finish with real data", { timeout: 1800000 }, async () =>
     else if (stopped) console.log(`    ${w.key} had nothing to do after ${stopped.step}`);
   }
   console.log(`    ${started.length} workflows, ${started.length - bad.length} finished`);
-  assert.equal(started.length, 36);
+  assert.equal(started.length, WORKFLOWS.length);
   assert.deepEqual(bad, []);
   const usage = (await s.call("GET", "/api/billing")).usage;
   assert.ok(usage.some((u) => u._id === "self_hosted") && !usage.some((u) => u._id === "paid"));

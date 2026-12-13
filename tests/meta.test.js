@@ -413,3 +413,133 @@ test("retention: each segment has its own message; consent, pause and once a wee
   assert.deepEqual(out.map((m) => [m.to, m.status === "blocked"]).sort(), [["01711000011", false], ["01711000012", true]]);
   assert.equal((await STEPS["retention.run"](org, {})).sent, 0, "not again");
 }));
+
+test("product discovery: asked, never silent; preview copies only written prices; the approval is used once (Meta assets)", () => inShop(async () => {
+  const scan = require("../src/services/metaProductScan"), { STEPS } = require("../src/services/workflowSteps");
+  const mine = await M.Product.create({ organizationId: org, name: "Shop Own Item", price: 500, variants: [{ name: "Default", onHand: 1, available: 1 }] });
+  on("GET", new RegExp(`^/${S.page.accountId}/posts$`), () => ({ data: [
+    { id: "p1", message: "Cotton Panjabi\nPrice: 1450 tk\n#eid", created_time: "2026-12-01T10:00:00+0000", permalink_url: "https://www.facebook.com/shop/posts/p1", full_picture: "https://127.0.0.1/p1.jpg", reactions: { summary: { total_count: 180 } }, comments: { summary: { total_count: 12 } }, shares: { count: 4 } },
+    { id: "p2", message: "Silk Saree\nNew stock, inbox for price", created_time: "2026-12-02T10:00:00+0000", full_picture: "https://169.254.169.254/x.jpg", reactions: { summary: { total_count: 3 } }, comments: { summary: { total_count: 0 } } },
+    { id: "p3", message: "Eid Mubarak to all our customers!", created_time: "2026-12-03T10:00:00+0000", full_picture: "https://x.example/e.jpg" },
+  ] }));
+  on("GET", new RegExp(`^/${S.ig.accountId}/media$`), () => ({ data: [{ id: "m1", caption: "Kids Frock 780 tk 👗", media_type: "IMAGE", media_url: "https://127.0.0.1/m1.jpg", permalink: "https://www.instagram.com/p/m1/", timestamp: "2026-12-04T10:00:00+0000", like_count: 40, comments_count: 5 }] }));
+  on("GET", /^\/900\/owned_product_catalogs$/, () => ({ data: [{ id: "7770001" }] }));
+  on("GET", /^\/7770001\/products$/, () => ({ data: [
+    { id: "c1", retailer_id: "SKU-WAL-9", name: "Leather Wallet", price: "1,200.00 BDT", availability: "in stock", product_type: "Accessories" },
+    { id: "c2", retailer_id: `${mine._id}_v1`, name: "Shop Own Item", price: "500.00 BDT", availability: "in stock" }, // sent there by MarketingFlow: not taken back
+  ] }));
+  const before = await M.Product.countDocuments({ organizationId: org });
+
+  // connecting asks; nothing is read or added by asking
+  assert.equal(await scan.ask(org, "page"), true);
+  let st = await scan.state(org);
+  assert.equal(st.pending, true);
+  assert.equal(asked("GET", /\/posts$/).length, 0, "asking reads nothing");
+  // the workflow step without a person's approval does nothing
+  assert.deepEqual(await STEPS["products.discover_meta"](org, {}), { stop: true, reason: "no approval from a person" });
+  assert.deepEqual(await STEPS["products.discover_meta"](org, { approvalId: "made-up" }), { stop: true, reason: "no approval from a person" });
+  assert.equal(await M.Product.countDocuments({ organizationId: org }), before, "no silent import");
+
+  // preview: rows only
+  await scan.decide(org, "preview", user);
+  const p = await scan.preview(org, { useAI: false });
+  assert.equal(await M.Product.countDocuments({ organizationId: org }), before, "a preview saves no product");
+  const row = (n) => p.rows.find((r) => r.name === n);
+  assert.deepEqual([row("Cotton Panjabi")?.price, row("Silk Saree")?.price, row("Silk Saree")?.priceMissing, row("Kids Frock")?.price, row("Leather Wallet")?.price, row("Leather Wallet")?.sku], [1450, null, true, 780, 1200, "SKU-WAL-9"], JSON.stringify(p.rows.map((r) => [r.name, r.price])));
+  assert.ok(!row("Eid Mubarak to all our customers!") && !p.rows.some((r) => /Shop Own Item/.test(r.name)), "a greeting and our own catalogue item are not products to add");
+  assert.equal(row("Cotton Panjabi").mainCategory, "Fashion & Apparel");
+  assert.equal(row("Kids Frock").metaSource.kind, "instagram");
+  assert.ok(p.rows.every((r) => !r.images.length), "pictures from internal / metadata / plain addresses are never fetched");
+  assert.equal((await M.Organization.findById(org).lean()).productDiscovery.pending, false, "answered: not asked again on reload");
+
+  // "Scan & add automatically": only with the approval made by the person, and only once
+  const approvalId = await scan.decide(org, "auto", user);
+  const r = await scan.addApproved(org, { approvalId, useAI: false });
+  assert.deepEqual([r.created, r.drafts], [p.summary.new, p.rows.filter((x) => !x.duplicate && x.price == null).length], JSON.stringify([r, p.rows.map((x) => [x.name, x.price, x.from, x.duplicate])])); // with the catalogue of the earlier sync test
+  const saree = await M.Product.findOne({ organizationId: org, name: "Silk Saree" }).lean(), panjabi = await M.Product.findOne({ organizationId: org, name: "Cotton Panjabi" }).lean();
+  assert.deepEqual([saree.status, saree.price, saree.source, saree.metaSource.id], ["draft", 0, "meta", "p2"], "no written price: a draft, never a guessed price");
+  assert.deepEqual([panjabi.status, panjabi.price, panjabi.metaSource.permalink, panjabi.mainCategory], ["active", 1450, "https://www.facebook.com/shop/posts/p1", "Fashion & Apparel"]);
+  assert.deepEqual(await scan.addApproved(org, { approvalId, useAI: false }), { stop: true, reason: "this approval was already used" });
+  assert.equal((await M.Product.findById(mine._id).lean()).price, 500, "existing products are never changed");
+  assert.ok(await M.AuditLog.exists({ organizationId: org, action: "product.meta_scan" }));
+  // a second scan finds the same items as already there
+  const again = await scan.preview(org, { useAI: false });
+  assert.equal(again.summary.new, 0, JSON.stringify(again.summary));
+
+  // popularity: the found post's own Meta counts + an order, counted in code
+  await M.Order.create({ organizationId: org, orderNo: `T-${Date.now()}`, status: "confirmed", customerName: "R", phone: "01711000001", address: "Road 1, Mirpur, Dhaka", items: [{ productId: panjabi._id, name: panjabi.name, qty: 2, price: 1450 }], subtotal: 2900, total: 2900 });
+  const out = await STEPS["products.popularity"](org, {});
+  assert.ok(out.popular >= 1, JSON.stringify(out));
+  const hot = await M.Product.findById(panjabi._id).lean();
+  assert.deepEqual([hot.isPopular, hot.popularityTag, hot.popularityReasons, hot.popularityScore], [true, "Most popular", "1 order · 2 sold · 180 reactions · 12 comments · 4 shares", 10 + 4 + 180 + 24 + 12]);
+  const saree2 = await M.Product.findById(saree._id).lean();
+  assert.deepEqual([saree2.isPopular, saree2.popularityReasons, saree2.popularityScore], [true, "3 reactions", 3], "a small Page: 3 reactions reach the threshold (3 points)");
+  const wallet = await M.Product.findOne({ organizationId: org, name: "Leather Wallet" }).lean();
+  assert.deepEqual([wallet.isPopular, wallet.popularityScore], [false, 0], "no signal, no badge");
+}));
+
+// A Page like "Youth Extract": Bangla marketing copy, a price list in one post, one photo per product with the name and
+// price in its caption, a sale banner whose name / code / price are printed only INSIDE the picture, a photo without any
+// price, old posts (2025). Pictures are drawn here and read by the real Tesseract OCR of the image.
+test("product discovery: a Page with old posts, photos and price banners (OCR); no price = draft; popularity from the Page", { timeout: 300000 }, () => inShop(async () => {
+  const scan = require("../src/services/metaProductScan"), { STEPS } = require("../src/services/workflowSteps"), { png } = require("../src/lib/browser");
+  const banner = (lines, bg = "#2b2ea8") => png(`<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="${bg}"/>${lines.map((l, i) => `<text x="60" y="${110 + i * 105}" font-size="${l[1] || 64}" font-weight="700" fill="#ffffff">${l[0]}</text>`).join("")}</svg>`, 900, 600);
+  const pictures = {
+    "https://cdn.test/ih60.png": await banner([["New Arrival", 48], ["Nebulizer"], ["Product Code : IH 60", 54], ["PRICE 10,000 TK", 70]]),
+    "https://cdn.test/mirror.png": await banner([["New Arrival", 48], ["Illuminated Mirror"], ["Product Code : BS 49", 54], ["PRICE 3,500 TK", 70]]),
+    "https://cdn.test/ks32.png": await banner([["Kitchen Scale"], ["Germany quality", 48]], "#0f5132"),
+    "https://cdn.test/logo.png": await banner([["Youth Extract"], ["Health & Beauty", 48]], "#000000"),
+  };
+  scan._deps.fetchImage = async (url) => pictures[url] || null;
+  on("GET", new RegExp(`^/${S.page.accountId}/posts$`), () => ({ data: [
+    { id: "ye_list", created_time: "2025-02-03T11:15:00+0000", permalink_url: "https://www.facebook.com/ye/posts/1", reactions: { summary: { total_count: 9 } }, comments: { summary: { total_count: 2 } },
+      message: "🌬️শ্বাস নিন স্বস্তিতে, নেবুলাইজারে থাকুক সুরক্ষা! 🌬️\n\n🔥আপনার প্রয়োজনের জন্য সেরা নেবুলাইজার সমূহ:\n\n💨IH 18 Nebulizer (Beurer) – মাত্র৪,২৮৬৳\n💨Air Family Nebulizer (Pic Solution) – মাত্র২,৮৫৮৳\n📞 01537-570379" },
+    { id: "ye_ks59", created_time: "2025-01-05T09:00:00+0000", reactions: { summary: { total_count: 2 } },
+      message: "🌟 উচ্চ ক্ষমতাসম্পন্ন ডিজিটাল ওজন মাপার যন্ত্র 🌟\n✅ ব্রান্ডঃ Beurer\n✅ মডেলঃ KS 59\n✅ ডিসকাউন্ট দামঃ 4,572 টাকা  (15% OFF)\n#অর্ডার কনফার্ম করতে ইনবক্স করুন অথবা কল করুন 📞+880 1537-570379\n#সারাদেশে ডেলিভারি 150 টাকা\nঢাকার মধ্যে ডেলিভারি চার্জ ৮০ টাকা" },
+    { id: "ye_brand", created_time: "2025-01-26T12:18:49+0000", message: "🌟 Youth Extract: Your Health & Beauty Partner 🌟\nStay tuned!", full_picture: "https://cdn.test/logo.png", reactions: { summary: { total_count: 40 } } },
+  ] }));
+  on("GET", new RegExp(`^/${S.page.accountId}/photos$`), (req) => (req.query.type === "uploaded" ? { data: [
+    { id: "ye_ph18", name: "IH 18 Nebulizer (Beurer) – মাত্র ৪,২৮৬৳", images: [{ width: 900, source: "https://cdn.test/ih60.png" }], created_time: "2025-02-03T11:15:49+0000", likes: { summary: { total_count: 4 } }, comments: { summary: { total_count: 1 } } },
+    { id: "ye_ph60", name: "", images: [{ width: 900, source: "https://cdn.test/ih60.png" }], created_time: "2025-02-03T11:15:49+0000", likes: { summary: { total_count: 1 } } },
+    { id: "ye_mirror", images: [{ width: 900, source: "https://cdn.test/mirror.png" }], created_time: "2025-02-03T11:15:49+0000" },
+    { id: "ye_ks32", name: "Kitchen Scale KS 32\n• Origin Germany\n• Brand Beurer", images: [{ width: 900, source: "https://cdn.test/ks32.png" }], created_time: "2025-01-20T10:00:00+0000" },
+    { id: "ye_logo", name: "", images: [{ width: 900, source: "https://cdn.test/logo.png" }], created_time: "2025-01-10T10:00:00+0000" },
+  ] } : { data: [] }));
+  on("GET", new RegExp(`^/${S.page.accountId}/videos$`), () => ({ data: [{ id: "ye_v1", title: "Beurer HC 25 Travel Hair Dryer", views: 190, created_time: "2025-02-03T11:16:24+0000", permalink_url: "/ye/videos/1/" }] }));
+  try {
+    const p = await scan.preview(org, { useAI: false });
+    const row = (n) => p.rows.find((r) => r.name === n);
+    const show = JSON.stringify(p.rows.map((r) => [r.name, r.price, r.needsCheck, r.sku, r.via, r.metaSource.kind]));
+    // the list post and the product's own photo are one product, with the written price and the photo's picture
+    assert.deepEqual([row("IH 18 Nebulizer (Beurer)")?.price, row("IH 18 Nebulizer (Beurer)")?.needsCheck, row("IH 18 Nebulizer (Beurer)")?.images.length, row("IH 18 Nebulizer (Beurer)")?.metaSource.postIds.sort()], [4286, false, 1, ["ye_list", "ye_ph18"]], show);
+    assert.equal(row("Air Family Nebulizer (Pic Solution)")?.price, 2858, show);
+    // printed only in the picture: name, code and price read by OCR; the price waits for a person (draft)
+    const mirror = row("Illuminated Mirror"), neb = p.rows.find((r) => r.sku === "IH 60");
+    assert.deepEqual([mirror?.price, mirror?.needsCheck, mirror?.sku, mirror?.metaSource.priceFrom, mirror?.images.length], [3500, true, "BS 49", "picture", 1], show);
+    assert.deepEqual([neb?.price, neb?.needsCheck, neb?.mainCategory, neb?.subCategory], [10000, true, "Health & Wellness", "Nebulizers"], show);
+    // no price written anywhere: a draft with price 0, never a guess; the model number is not a price
+    assert.deepEqual([row("Kitchen Scale KS 32")?.price, row("Kitchen Scale KS 32")?.mainCategory], [null, "Kitchen & Appliances"], show);
+    assert.ok(row("Beurer HC 25 Travel Hair Dryer"), show);
+    const ks59 = p.rows.find((r) => r.sku === "KS 59");
+    assert.deepEqual([ks59?.name, ks59?.price, ks59?.needsCheck, ks59?.subCategory], ["Beurer KS 59 – উচ্চ ক্ষমতাসম্পন্ন ডিজিটাল ওজন মাপার যন্ত্র", 4572, false, "Weight & Body Scales"], show);
+    assert.ok(!p.rows.some((r) => /ডেলিভারি|চার্জ|^\W*price\W*$|মূল্য$/i.test(r.name)), `delivery charges and price labels are not products: ${show}`);
+    assert.ok(!p.rows.some((r) => /Youth Extract|Health & Beauty|শ্বাস/.test(r.name)), `the logo, the brand post and the Bangla headline are not products: ${show}`);
+    assert.ok(p.summary.picturesRead >= 3 && p.summary.fromPictures >= 2, JSON.stringify(p.summary));
+
+    // "Scan & add automatically" adds them all at once; WF-COM-017 then counts popularity (its next step)
+    const approvalId = await scan.decide(org, "auto", user);
+    const added = await STEPS["products.discover_meta"](org, { approvalId });
+    assert.ok(added.created >= 7, JSON.stringify(added));
+    const get = (q) => M.Product.findOne({ organizationId: org, ...q }).lean();
+    const [ih18, mirrorP, ks32] = [await get({ name: "IH 18 Nebulizer (Beurer)" }), await get({ name: "Illuminated Mirror" }), await get({ name: "Kitchen Scale KS 32" })];
+    assert.deepEqual([ih18.status, ih18.price, ih18.source, !!ih18.imageUrl], ["active", 4286, "meta", true]);
+    assert.deepEqual([mirrorP.status, mirrorP.price, mirrorP.sku, !!mirrorP.imageUrl], ["draft", 3500, "BS 49", true], "a price read from a picture: kept as a draft to check");
+    assert.deepEqual([ks32.status, ks32.price], ["draft", 0], "no price written: a draft at 0");
+    const counted = await STEPS["products.popularity"](org, {});
+    assert.ok(counted.popular >= 2, JSON.stringify(counted));
+    const hot = await get({ name: "IH 18 Nebulizer (Beurer)" }), dryer = await get({ name: "Beurer HC 25 Travel Hair Dryer" });
+    assert.deepEqual([hot.isPopular, hot.popularityTag, hot.popularityReasons], [true, "Most popular", "13 reactions · 3 comments"], "the list post and its own photo both count");
+    assert.deepEqual([dryer.isPopular, dryer.popularityReasons, dryer.popularityScore], [true, "190 views", 9.5]);
+    assert.equal((await get({ name: "Kitchen Scale KS 32" })).isPopular, false, "no engagement, no badge");
+  } finally { scan._deps.fetchImage = require("../src/lib/web").fetchImage; }
+}));

@@ -134,4 +134,24 @@ async function safeFetch(url, options = {}) {
   throw fail(502, "Too many redirects");
 }
 
-module.exports = { safeFetch, isPrivate, fetchPage, textOf, linksOf, metaOf };
+// A product picture from a public address (Meta's CDN): every redirect hop is checked like a website, at most 1.5 MB,
+// only JPG / PNG / WebP. Returns a Buffer or null (a picture never stops what asked for it).
+async function fetchImage(url, maxBytes = 1.5e6) {
+  try {
+    let current = String(url || "");
+    if (!/^https:\/\//i.test(current)) return null;
+    for (let hop = 0; hop < 4; hop++) {
+      await checkAddress(current);
+      const res = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(12000), headers: { "User-Agent": "Mozilla/5.0 (compatible; MarketingFlowBot/1.0)", Accept: "image/jpeg,image/png,image/webp" } });
+      if (res.status >= 300 && res.status < 400 && res.headers.get("location")) { current = new URL(res.headers.get("location"), current).href; if (!/^https:\/\//i.test(current)) return null; continue; }
+      if (!res.ok || !/^image\/(jpeg|png|webp)/i.test(res.headers.get("content-type") || "")) return null;
+      if (Number(res.headers.get("content-length") || 0) > maxBytes) return null;
+      const chunks = []; let size = 0;
+      for await (const chunk of res.body) { size += chunk.length; if (size > maxBytes) return null; chunks.push(chunk); }
+      return Buffer.concat(chunks);
+    }
+  } catch { /* blocked address, timeout, bad answer */ }
+  return null;
+}
+
+module.exports = { safeFetch, isPrivate, checkAddress, fetchImage, fetchPage, textOf, linksOf, metaOf };

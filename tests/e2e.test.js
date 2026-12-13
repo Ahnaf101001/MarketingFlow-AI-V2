@@ -102,6 +102,36 @@ test("product categories: sorted on save, grouped counts, Format / Platform filt
   assert.deepEqual(imported.map((p) => p.subCategory).sort(), ["Sheer Support Stockings", "Thermometers"]);
 });
 
+test("Meta product discovery is asked, never silent; popularity is counted in code", async () => {
+  // no Page in this workspace: nothing to ask, and a made-up answer is refused
+  const st = await A.get("/api/accounts/discovery");
+  assert.equal(st.pending, false);
+  await A.refused("POST", "/api/accounts/discovery", { decision: "everything" }, 400);
+  const before = (await A.get("/api/products")).length;
+  // "Scan & add automatically" starts workflow WF-COM-017 with a one-time approval; with no Page it adds nothing
+  assert.equal((await A.post("/api/accounts/discovery", { decision: "auto" })).started, true);
+  let last = null;
+  for (let i = 0; i < 40 && !last; i++) { await new Promise((r) => setTimeout(r, 1500)); last = (await A.get("/api/accounts/discovery")).lastRun; }
+  assert.ok(last, "the workflow ran the scan");
+  assert.deepEqual([last.mode, last.created], ["auto", 0]);
+  assert.equal((await A.get("/api/products")).length, before);
+  assert.equal((await A.post("/api/accounts/discovery", { decision: "later" })).ok, true);
+  // popularity: one order of 3 pieces = 10 + 3 × 2 = 16 points, the counts are written out
+  const p = await A.post("/api/products", { name: `Popular Polo ${run}`, price: 650, stock: 20 });
+  const o = await A.post("/api/orders", { customerName: "Pop", phone: "01711998877", address: "House 3, Road 4, Mirpur, Dhaka", items: [{ productId: p._id, qty: 3 }] });
+  await A.post(`/api/orders/${o._id}/status`, { status: "confirmed" });
+  const r = await A.post("/api/products/popularity/refresh", {});
+  assert.ok(r.popular >= 1, JSON.stringify(r));
+  const hot = (await A.get("/api/products?popular=1")).find((x) => x._id === p._id);
+  assert.ok(hot, "in the Most popular filter");
+  assert.deepEqual([hot.popularityTag, hot.popularityScore, hot.popularityReasons], ["Most popular", 16, "1 order · 3 sold"]);
+  // another workspace never sees or counts it
+  assert.ok(!(await B.get("/api/products?popular=1")).some((x) => x._id === p._id));
+  await A.post(`/api/orders/${o._id}/status`, { status: "cancelled", note: "customer changed their mind" });
+  await A.post("/api/products/popularity/refresh", {});
+  assert.equal((await A.get("/api/products?popular=1")).some((x) => x._id === p._id), false, "a cancelled order is not counted");
+});
+
 test("dynamic catalogue: variants, filters, regulated products", async () => {
   S.p = await A.post("/api/products", { name: `Cotton Panjabi ${run}`, nameBn: `পাঞ্জাবি${run}`, price: 1250, sku: "PJ", costPrice: 700, attributes: { brand: "Alpha", fabric_material: "Cotton", size: ["M", "L"], colour: ["White", "Red"] }, stockPerVariant: 10 });
   assert.equal(S.p.variants.length, 4);

@@ -28,6 +28,9 @@ export async function render(root, params) {
   onAction(root, {
     add: () => productForm(null, () => draw(root)),
     offerAll: () => offerForAll(() => draw(root)),
+    // popularity is counted in code from orders, chats and post engagement (services/productPopularity.js)
+    popWhy: (el) => toast(el.dataset.why),
+    popularity: async () => { const r = await post("/api/products/popularity/refresh", {}); toast(`Popularity counted: ${r.popular} most popular${r.trending ? `, ${r.trending} trending` : ""} (last ${r.settings.days} days)`); draw(root); },
     bulkImport: () => openBulkImport(() => draw(root)),
     edit: (el) => productForm(find(el), () => draw(root)),
     adjust: (el) => adjustForm(find(el), () => draw(root)),
@@ -56,7 +59,7 @@ async function draw(root) {
   const archived = filters.show === "archived";
   const q = filters.q ? `q=${encodeURIComponent(filters.q)}` : "";
   const all = await get(`/api/products?${q}${archived ? "&archived=1" : ""}`);
-  const show = { low: (p) => p.lowStock, offer: (p) => p.offerOn };
+  const show = { popular: (p) => p.isPopular, low: (p) => p.lowStock, offer: (p) => p.offerOn };
   const listed = show[filters.show] ? all.filter(show[filters.show]) : all; // search + All / Low stock / On offer / Archived
   const count = (k) => (archived ? null : all.filter(show[k]).length || null);
   const nothingYet = !all.length && !filters.q && !archived;
@@ -70,10 +73,10 @@ async function draw(root) {
   products = inMain.filter((p) => (!filters.sub || (p.subCategory || "Other") === filters.sub) && facetOk(p));
   root.innerHTML = `
     <div class="page-head"><div><h1>Products</h1><p>Add what you sell, in your own words. The AI answers customers from here.</p></div>
-      <div class="row"><button class="btn light" data-action="offerAll">🏷️ Offer for all</button><button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button><button class="btn" data-action="add">+ Add product</button></div></div>
+      <div class="row"><button class="btn light" data-action="popularity" title="Count orders, chats and post engagement again">⭐ Refresh popularity</button><button class="btn light" data-action="offerAll">🏷️ Offer for all</button><button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button><button class="btn" data-action="add">+ Add product</button></div></div>
     <div class="card">
       <div class="filters"><input data-filter="q" placeholder="Search products…" value="${esc(filters.q)}">
-        ${chips([["", "All", archived ? null : all.length || null], ["low", "Low stock", count("low")], ["offer", "On offer", count("offer")], ["archived", "Archived"]], filters.show, "filter")}</div>
+        ${chips([["", "All", archived ? null : all.length || null], ["popular", "⭐ Most popular", count("popular")], ["low", "Low stock", count("low")], ["offer", "On offer", count("offer")], ["archived", "Archived"]], filters.show, "filter")}</div>
       ${nothingYet ? "" : categoryBar(listed, inMain, main)}
       ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button> <button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button>`)
         : groups(products, archived)}
@@ -128,7 +131,7 @@ function groups(list, archived) {
 }
 
 const columns = (archived) => [
-  ["Product", (p) => `<div class="prod-cell">${thumb(p.imageUrl, p.name)}<div><b>${esc(p.name)}</b>${detailsLine(p) ? `<div class="small muted">${esc(detailsLine(p))}</div>` : ""}${!filters.main && p.subCategory ? `<div class="small muted">${esc(p.subCategory)}</div>` : ""}</div></div>`],
+  ["Product", (p) => `<div class="prod-cell">${thumb(p.imageUrl, p.name)}<div><b>${esc(p.name)}</b>${popBadge(p)}${detailsLine(p) ? `<div class="small muted">${esc(detailsLine(p))}</div>` : ""}${!filters.main && p.subCategory ? `<div class="small muted">${esc(p.subCategory)}</div>` : ""}</div></div>`],
   ["Price", (p) => (p.offerOn
     ? `<b>${taka(p.salePrice)}</b> <s class="small muted">${taka(p.price)}</s><div>${pill(offerText(p.offer), "pink")}</div>${p.offer.until ? `<div class="small muted">until ${untilText(p.offer.until)}</div>` : ""}`
     : taka(p.price) + (p.offerEnded ? `<div class="small muted">offer ended</div>` : ""))],
@@ -458,4 +461,11 @@ async function showHistory(p) {
       ["Reserved", (m) => signed(m.reservedChange)], ["Why", (m) => esc(reason[m.reason] || m.reason)], ["Order / note", (m) => esc([m.orderNo, m.note].filter(Boolean).join(" · "))],
     ], rows, { emptyText: "No changes yet" }),
   });
+}
+
+// "Most popular" / "Trending" with the exact counts behind it (hover, or tap on a phone)
+function popBadge(p) {
+  if (!p.isPopular || !p.popularityTag) return "";
+  const why = `${p.popularityReasons || ""}${p.popularityScore ? ` · score ${p.popularityScore}` : ""}`;
+  return `<span class="pop-badge ${p.popularityTag === "Trending" ? "trending" : ""}" data-action="popWhy" data-why="${esc(`${p.popularityTag}: ${why}`)}" title="${esc(why)}" tabindex="0" aria-label="${esc(`${p.popularityTag}: ${why}`)}">${p.popularityTag === "Trending" ? "📈" : "⭐"} ${esc(p.popularityTag)}</span>`;
 }

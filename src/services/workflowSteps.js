@@ -170,6 +170,11 @@ const STEPS = {
     return { sent, segments: per };
   },
 
+  // Products on the shop's own Meta assets (services/metaProductScan.js): only with the approval a person made just now
+  "products.discover_meta": async (org, s) => S("metaProductScan").addApproved(org, { approvalId: s.approvalId, accountIds: Array.isArray(s.accountIds) ? s.accountIds : null }),
+  // Popularity counted in code (services/productPopularity.js): the same counts with n8n and with BullMQ
+  "products.popularity": async (org) => { const r = await S("productPopularity").refresh(org, { by: { id: null, name: "workflow" } }); return { popular: r.popular, trending: r.trending, products: r.products }; },
+
   /* ----- AI support (n8n AI Agent) ----- */
   "support.context": async (org, s) => {
     const conv = await Conversation.findOne({ _id: s.conversationId, organizationId: org }).lean();

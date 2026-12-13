@@ -44,7 +44,7 @@ test("wrong, old and missing signatures are refused", async () => {
 
 test("every workflow without AI finishes through n8n with real data", async () => {
   const plain = WORKFLOWS.filter((w) => !w.ai), payload = await s.payload(), started = [], bad = [];
-  assert.equal(plain.length, 32);
+  assert.equal(plain.length, 34);
   for (const w of plain) started.push([w, (await call("POST", `/api/automation/run/${w.key}`, { payload }))._id]);
   for (const [w, id] of started) {
     const r = await finished(id, 420000);

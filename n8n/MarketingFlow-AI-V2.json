@@ -147,7 +147,7 @@
         -140
       ],
       "parameters": {
-        "content": "## 2 · Step engine (all 36 workflows of SRS 12.2)\nThe order of the steps is only in `src/data/workflows.js`. The backend answers with `next`: a step, an AI lane, `done` (also after an early `stop`) or `unknown`.\nA step that is done is not done twice; 3 tries.",
+        "content": "## 2 · Step engine (all 38 workflows of SRS 12.2)\nThe order of the steps is only in `src/data/workflows.js`. The backend answers with `next`: a step, an AI lane, `done` (also after an early `stop`) or `unknown`.\nA step that is done is not done twice; 3 tries.",
         "width": 720,
         "height": 520,
         "color": 4

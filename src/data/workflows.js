@@ -36,6 +36,9 @@ const WORKFLOWS = [
   { key: "WF-COM-013", name: "Unanswered Message", event: "message.unanswered", steps: ["support.alert"] },
   { key: "WF-COM-014", name: "Abandoned Cart", schedule: "1h", steps: ["cart.followup"] },
   { key: "WF-COM-015", name: "Customer Re-engagement", schedule: "daily", steps: ["retention.run"] },
+  // a person pressed "Scan & add automatically": the step adds nothing without that one-time approval
+  { key: "WF-COM-017", name: "Meta Product Discovery", event: "meta.products_scan", steps: ["products.discover_meta", "products.popularity"] },
+  { key: "WF-COM-018", name: "Product Popularity", event: "products.popularity_refresh", schedule: "daily", steps: ["products.popularity"] },
   { key: "WF-COM-016", name: "AI Support Reply", event: "message.needs_reply", steps: ["support.context", "support.answer"], ai: { before: "support.answer", task: "agent.chat", agent: true } },
   { key: "WF-SYS-001", name: "Webhook Recovery", schedule: "15m", steps: ["webhooks.recover"] },
   { key: "WF-SYS-002", name: "Knowledge Sync", schedule: "6h", steps: ["knowledge.sync"] },
