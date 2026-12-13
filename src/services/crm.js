@@ -45,8 +45,13 @@ async function upsert(org, data) {
   if (!c && email) c = await Customer.findOne({ organizationId: org, email, mergedInto: null });
   // the same name in the same district without any contact: only a hint, never merged by itself
   const isNew = !c;
+  let created = false; // made just now with everything in it: nothing to update
   if (!c) {
-    try { c = await Customer.create({ organizationId: org, name: data.name || "", phone, email, stage: data.stage || "lead", source: data.source || "" }); } catch (e) {
+    // everything known goes into the one insert (a new chat waited for an insert and then an update)
+    const extra = {};
+    for (const k of ["address", "district", "language"]) if (data[k]) extra[k] = data[k];
+    if (data.touch) extra.touches = [{ ...data.touch, at: new Date() }];
+    try { c = await Customer.create({ organizationId: org, name: String(data.name || "").slice(0, 100), phone, email, stage: data.stage || "lead", source: data.source || "", ...extra }); created = true; } catch (e) {
       if (e.code !== 11000) throw e;
       c = await Customer.findOne({ organizationId: org, phone }); // made by another request just now
     }
@@ -57,9 +62,12 @@ async function upsert(org, data) {
   if (email && !c.email) set.email = email;
   for (const k of ["address", "district", "language"]) if (data[k] && data[k] !== c[k]) set[k] = data[k];
   const update = { ...(Object.keys(set).length ? { $set: set } : {}), ...(data.touch ? { $push: { touches: { $each: [{ ...data.touch, at: new Date() }], $slice: -20 } } } : {}) };
-  if (Object.keys(update).length) c = await Customer.findOneAndUpdate({ _id: c._id, organizationId: org }, update, { new: true });
-  for (const i of ids) await CustomerIdentity.updateOne({ organizationId: org, kind: i.kind, value: String(i.value) }, { $set: { customerId: c._id } }, { upsert: true });
-  if (isNew) await emit(org, "customer.created", { customerId: c._id, source: data.source }, { id: `customer:${c._id}` });
+  if (!created && Object.keys(update).length) c = await Customer.findOneAndUpdate({ _id: c._id, organizationId: org }, update, { new: true });
+  // the channel ids and the "customer.created" event are independent writes: both at once
+  await Promise.all([
+    ...ids.map((i) => CustomerIdentity.updateOne({ organizationId: org, kind: i.kind, value: String(i.value) }, { $set: { customerId: c._id } }, { upsert: true })),
+    isNew ? emit(org, "customer.created", { customerId: c._id, source: data.source }, { id: `customer:${c._id}` }) : null,
+  ]);
   return c;
 }
 

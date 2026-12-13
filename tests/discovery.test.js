@@ -112,3 +112,25 @@ test("workflows: discovery and popularity are steps of the one step engine (n8n 
   assert.ok(!wf.nodes.some((n) => /openAi$|anthropic|gemini|googlePalm/i.test(n.type) && !/lmChatOpenAi/.test(n.type)));
   assert.equal(wf.nodes.find((n) => n.name === "Next Action").parameters.rules.values.length, 1 + WORKFLOWS.filter((w) => w.ai).length);
 });
+
+test("scanner names (13 Dec live scan): OCR stock words, order instructions, two products in one name, hashtag names", () => {
+  const pt = require("../src/services/pictureText");
+  // OCR read "New Arrival" as "Yew Avrival": not a product name
+  assert.equal(pt._test.stockWords("Yew Avrival"), true);
+  assert.equal(pt._test.stockWords("Mesh Nebulizer"), false);
+  assert.equal(pt.parse("Yew Avrival\nPrice 1500 tk").name, "");
+  // a line of order instructions is not a product
+  assert.equal(scan.goodName("Beurer অর্ডার করতে পণ্যের কোড লিখে ইনবক্স করুন"), false);
+  assert.equal(scan.goodName("Order now inbox us"), false);
+  assert.equal(scan.goodName("Beurer BY 15 Breast Pump"), true);
+  // a model with another product's code as its headline keeps only its own code
+  const f = scan.fieldsOf("Bionime GM300\nমডেলঃ HEM7120\nদামঃ 4,500 টাকা");
+  return scan.fromCaption({}, "Bionime GM300\nমডেলঃ HEM7120\nদামঃ 4,500 টাকা", { ai: { left: 0 }, warnings: [], pages: [] }).then((rows) => {
+    assert.equal(f.model, "HEM7120");
+    assert.equal(rows[0].name, "HEM7120");
+    assert.equal(rows[0].price, 4500);
+    // a product named only in a hashtag
+    assert.equal(scan.hashtagName("নতুন এসেছে 😍\n#Beurer_Illuminated_cosmetics_mirror #YouthExtract"), "Beurer Illuminated cosmetics mirror");
+    assert.equal(scan.hashtagName("#stay_safe_and_healthy"), "");
+  });
+});

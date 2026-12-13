@@ -64,6 +64,20 @@ const PRICE_UNIT = /([\d০-৯][\d০-৯,.]*)\s*(?:৳|tk\b\.?|taka|টাক�
 const CODE = /(?:product|item|model)\s*code\s*[:;.\-#]?\s*([A-Za-z]{1,5}\s?-?\d{1,5}[A-Za-z]?)\b/i;
 const NOT_NAME = /^(new arrival|arrival|sale|order( now)?|call|price|product code|mrp|off|offer|only|hotline|free delivery|cash on delivery|limited|stock|www|http|buy now|shop now|discount|new)\b|%|\d{5,}|(\+?88)?01[3-9]\d{2}/i;
 
+// OCR misreads a banner's stock words ("Yew Avrival" for "New Arrival"): a line within two letters of one is not a name
+const STOCK_WORDS = ["new arrival", "new arrivals", "arrival", "best seller", "hot sale", "big sale", "flash sale", "mega sale", "order now", "buy now", "shop now", "free delivery", "cash on delivery", "coming soon", "limited offer", "special offer", "stock out", "in stock", "sold out"];
+function near(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length] <= 2;
+}
+const stockWords = (l) => { const t = l.toLowerCase().replace(/[^a-z ]/g, "").replace(/\s+/g, " ").trim(); return t.length >= 5 && STOCK_WORDS.some((w) => near(t, w)); };
+
 function parse(text, { exclude = [] } = {}) {
   const lines = String(text || "").split(/\r?\n/).map((s) => s.replace(/[|_~`"“”‘’^*•»«©®™<>{}[\]]+/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
   const joined = lines.join("\n");
@@ -73,11 +87,11 @@ function parse(text, { exclude = [] } = {}) {
   const skip = exclude.map((x) => String(x || "").toLowerCase()).filter(Boolean);
   const names = lines.filter((l) => {
     const letters = (l.match(/\p{L}/gu) || []).length;
-    return l.length >= 4 && l.length <= 50 && letters >= 4 && letters / l.replace(/\s/g, "").length >= 0.6 && !NOT_NAME.test(l) && !CODE.test(l) && !skip.includes(l.toLowerCase());
+    return l.length >= 4 && l.length <= 50 && letters >= 4 && letters / l.replace(/\s/g, "").length >= 0.6 && !NOT_NAME.test(l) && !stockWords(l) && !CODE.test(l) && !skip.includes(l.toLowerCase());
   });
   // a line that names a known kind of product wins ("Mesh Nebulizer"), otherwise the first readable line
   const name = names.find((l) => productCategory.classify({ name: l }).subCategory) || names[0] || "";
   return { name: name.slice(0, 120), code: code.slice(0, 40), price: prices.size === 1 ? [...prices][0] : null, prices: [...prices] };
 }
 
-module.exports = { read, parse, available };
+module.exports = { read, parse, available, _test: { stockWords } };

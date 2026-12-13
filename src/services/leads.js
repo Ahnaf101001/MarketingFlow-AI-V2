@@ -152,7 +152,8 @@ async function fromConversation(org, conv, source) {
   const kind = { Messenger: "psid", Instagram: "igsid", WhatsApp: "whatsapp", Website: "web" }[conv.channel] || "psid";
   const c = await crm.upsert(org, { name: conv.customerName !== "Customer" ? conv.customerName : "", phone: conv.channel === "WhatsApp" ? conv.psid.replace(/^wa_/, "+") : conv.draft?.phone, language: conv.language, source: source || conv.channel.toLowerCase(), identities: [{ kind, value: conv.psid }], touch: { source: conv.channel.toLowerCase(), adId: conv.adContext?.adId || "", title: conv.adContext?.title || "" } });
   conv.customerId = c._id;
-  await Conversation.updateOne({ _id: conv._id, organizationId: org }, { customerId: c._id }, { timestamps: false });
+  // a chat that is not saved yet gets the id with its first save (the caller saves it)
+  if (!conv.isNew) await Conversation.updateOne({ _id: conv._id, organizationId: org }, { customerId: c._id }, { timestamps: false });
   return c;
 }
 

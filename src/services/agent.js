@@ -226,8 +226,8 @@ ${BANGLISH_STYLE}` : `WRITE "reply" IN: ${name}`;
 // How a polite Bangladeshi shop writes Roman Bangla: whole Bangla sentences (no switch to English grammar halfway),
 // "apni" form, English only for words people say in English (size, color, order, delivery, bKash). A shop fact that is
 // already written in Banglish is used as it is.
-const BANGLISH_STYLE = `BANGLISH STYLE: write the way a polite Bangladeshi shop writes on Messenger: whole Bangla sentences in English letters, "apni/apnar" (never "tumi"), English only for words people say in English (size, color, order, delivery, payment, bKash). If a shop fact is written in Banglish, use its words. Examples of the tone:
-"Ji apu, unused ar tag shoho thakle size change kora jabe."
+const BANGLISH_STYLE = `BANGLISH STYLE: write the way a polite Bangladeshi shop writes on Messenger: whole Bangla sentences in English letters, "apni/apnar" (never "tumi"; never call the customer "apu", "bhai", "sir" or "madam" unless they wrote it first), English only for words people say in English (size, color, order, delivery, payment, bKash). If a shop fact is written in Banglish, use its words. Examples of the tone:
+"Ji, unused ar tag shoho thakle size change kora jabe."
 "Apnar jonno kon color ta dekhabo?"
 "Order confirm korte apnar nam ar phone number ta diben please."`;
 
@@ -593,7 +593,10 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     gateway.ruleAnswer(org, "support.reply");
     const intro = !conv.messages.some((m) => m.from === "ai" || m.from === "agent") && settings.ai.introOn !== false;
     const example = intro ? await Product.findOne({ organizationId: org, archived: { $ne: true } }).select("name").sort({ updatedAt: -1 }).lean() : null;
-    const m = await messenger.reply(org, conv, "ai", intro ? fillIntro(introText(settings.ai, greetingLanguage(ownWords), SALAM.test(ownWords)), settings.name, example?.name) : greetingReply(ownWords));
+    const lang = greetingLanguage(ownWords);
+    let introLine = intro ? fillIntro(introText(settings.ai, lang, SALAM.test(ownWords)), settings.name, example?.name) : "";
+    if (intro && smallTalk(ownWords)) introLine = introLine.replace(/^([^!।.]*[!।.])\s*/, (all, a) => `${a} ${WELL[lang] || WELL.en}`);
+    const m = await messenger.reply(org, conv, "ai", intro ? introLine : greetingReply(ownWords));
     m.meta = { via: "greeting", intent: "greeting", confidence: 100 };
     conv.slaDueAt = null;
     return;
@@ -736,16 +739,25 @@ const GREETING_WORDS = new Set(("hi hii hiii hy hey heyy hello helo hellow hlw h
   "হাই হ্যালো হেলো হেই সালাম আসসালামু আস্সালামু আসসালামুয়ালাইকুম আসসালামু আলাইকুম আলাইকুম ওয়ালাইকুম " +
   "শুভ সকাল সন্ধ্যা বিকাল আপু আপা ভাই ভাইয়া স্যার ম্যাডাম").split(/\s+/));
 const SALAM = /salam|slm|alaikum|alaykum|সালাম|আলাইকুম/i;
+// "how are you" after (or instead of) a greeting is small talk, not a question for the model: "assalamu alaikum apni ki obostha"
+// waited 10 s for the model before this
+const SMALL_TALK = /(?:^|\s)(?:apni\s+|apnar\s+)?(?:ki\s+obostha|kemon\s+(?:achen|asen|acen|aso|acho)|kmn\s+(?:achen|asen|acen)|valo\s+achen|bhalo\s+achen|how\s+are\s+(?:you|u)(?:\s+doing)?|how\s+r\s+u|hope\s+you\s+are\s+(?:well|fine)|(?:আপনি\s+)?কেমন\s+আছেন|(?:আপনার\s+)?কি\s+অবস্থা|ভালো\s+আছেন)(?=\s|$)/u;
+const smallTalk = (words) => SMALL_TALK.test(String(words || "").toLowerCase().replace(/[^\p{L}\p{M}\s']/gu, " ").replace(/\s+/g, " "));
 function isGreeting(words) {
-  const t = String(words || "").toLowerCase().replace(/[^\p{L}\p{M}\s']/gu, " ").replace(/\s+/g, " ").trim();
+  let t = String(words || "").toLowerCase().replace(/[^\p{L}\p{M}\s']/gu, " ").replace(/\s+/g, " ").trim();
+  if (SMALL_TALK.test(t)) { t = t.replace(new RegExp(SMALL_TALK.source, "gu"), " ").replace(/\s+/g, " ").trim(); if (!t) return true; }
   if (!t || t.length > 60) return false;
   const parts = t.split(" ");
   return parts.every((w) => GREETING_WORDS.has(w)) && parts.some((w) => !/^(apu|apa|bhai|vai|bhaiya|vaiya|sir|madam|maam|mam|dear|there|আপু|আপা|ভাই|ভাইয়া|স্যার|ম্যাডাম)$/.test(w));
 }
 // "হাই" -> Bangla, "Assalamu alaikum" / "hi apu" -> Banglish, "hi" / "hello" -> English
-const greetingLanguage = (words) => (V.detectLanguage(words) === "bn" ? "bn" : SALAM.test(words) || /\b(apu|apa|bhai|vai|bhaiya|vaiya)\b/i.test(words) ? "banglish" : "en");
+const greetingLanguage = (words) => (V.detectLanguage(words) === "bn" ? "bn" : SALAM.test(words) || /\b(apu|apa|bhai|vai|bhaiya|vaiya|apni|obostha|kemon|achen)\b/i.test(words) ? "banglish" : "en");
+// a greeting that also asked "how are you" gets a short answer to it first
+const WELL = { bn: "আলহামদুলিল্লাহ, ভালো আছি। ", banglish: "Alhamdulillah, bhalo achi. ", en: "I'm doing well, thank you! " };
 function greetingReply(words) {
   const salam = SALAM.test(words), lang = greetingLanguage(words);
+  const plainWords = String(words || "").toLowerCase().replace(/[^\p{L}\p{M}\s']/gu, " ").replace(/\s+/g, " ");
+  if (smallTalk(words)) return greetingReply(plainWords.replace(new RegExp(SMALL_TALK.source, "gu"), " ").trim() || { bn: "হাই", banglish: "hello bhai" }[lang] || "hi").replace(/^([^!]*!)\s*/, (m, a) => `${a} ${WELL[lang] || WELL.en}`);
   if (lang === "bn") return `${salam ? "ওয়ালাইকুম আসসালাম" : "হ্যালো"}! 😊 কীভাবে সাহায্য করতে পারি? দাম, সাইজ, ডেলিভারি বা অর্ডার, যা জানতে চান লিখুন।`;
   if (lang === "banglish" || salam) return `${salam ? "Walaikum assalam" : "Hello"}! 😊 Ki jante chan? Dam, size, delivery ba order, je kono kichu jiggesh korun.`;
   return "Hello! 😊 How can I help you? Ask me about prices, sizes, delivery or ordering.";
@@ -880,6 +892,35 @@ async function saveCart(org, conv, draft) {
   await Cart.findOneAndUpdate({ organizationId: org, conversationId: conv._id, status: "open" }, { customerId: conv.customerId, customerName: draft.name || conv.customerName, phone: draft.phone || "", items: draft.items, subtotal: draftTotal(draft).subtotal, lastActiveAt: new Date() }, { upsert: true }).catch((e) => console.warn("cart:", e.message));
 }
 
+// Which products a message names. The whole name first ("Cotton Panjabi"); otherwise a word that only one product of
+// the shop has, also when written in Bangla ("জামদানি শাড়ির দাম কত?" -> Dhakai Jamdani Saree; it waited 4 s for the model)
+const BN_ROMAN_WORDS = { জামদানি: "jamdani", জামদানী: "jamdani", ঢাকাই: "dhakai", টাঙ্গাইল: "tangail", টাংগাইল: "tangail", শাড়ি: "saree", শাড়ী: "saree",
+  পাঞ্জাবি: "panjabi", পাঞ্জাবী: "panjabi", কটন: "cotton", সুতি: "cotton", এমব্রয়ডারি: "embroidered", ঈদ: "eid", লন: "lawn", থ্রি: "three", পিস: "piece",
+  ড্রপ: "drop", শোল্ডার: "shoulder", টিশার্ট: "t shirt", "টি-শার্ট": "t shirt", শার্ট: "shirt", ফরমাল: "formal", ফুল: "full", স্লিভ: "sleeve",
+  কিডস: "kids", বাচ্চাদের: "kids", ফ্রক: "frock", ফ্যামিলি: "family", কম্বো: "combo", ক্রিম: "cream", বেবি: "baby", আবায়া: "abaya",
+  হিজাব: "hijab", বোরকা: "borka", কুর্তি: "kurti", জুতা: "shoes", জুতো: "shoes", ব্যাগ: "bag", ঘড়ি: "watch", ওয়ালেট: "wallet", বেল্ট: "belt" };
+// keys and endings in the same Unicode form as normalizeText's (NFC writes "য়" as two code points)
+const BN_ROMAN = Object.fromEntries(Object.entries(BN_ROMAN_WORDS).map(([k, v]) => [k.normalize("NFC"), v]));
+const BN_ENDINGS = new RegExp("(গুলোর|গুলো|গুলি|টার|টির|টা|টি|দের|য়ের|ের|এর|র|ে|য়)$".normalize("NFC"), "u");
+function romanOf(said) {
+  const out = [];
+  for (const w of said.trim().split(" ")) { const r = BN_ROMAN[w] || BN_ROMAN[w.replace(BN_ENDINGS, "")]; if (r) out.push(r); }
+  return out.length ? ` ${out.join(" ")} ` : "";
+}
+const NAME_FILLER = new Set("set new pcs piece pieces the and with for of in by men women kids baby full half".split(" "));
+function namedProducts(all, said) {
+  const names = (p) => [p.name, p.nameBn].filter(Boolean).map(normalizeText).filter((n) => n.trim().length > 2);
+  const full = all.filter((p) => names(p).some((n) => said.includes(n)));
+  if (full.length) return full;
+  const both = said + romanOf(said);
+  const roman = all.filter((p) => names(p).some((n) => both.includes(n)));
+  if (roman.length) return roman;
+  // a word of a name that no other product's name has ("jamdani", "tangail", "frock")
+  const owners = new Map();
+  for (const p of all) for (const w of new Set(names(p).join(" ").trim().split(/\s+/))) if (w.length > 3 && !NAME_FILLER.has(w)) owners.set(w, (owners.get(w) || 0) + 1);
+  const hit = all.filter((p) => names(p).join(" ").trim().split(/\s+/).some((w) => owners.get(w) === 1 && both.includes(` ${w} `)));
+  return hit.length === 1 ? hit : [];
+}
 // "X er dam koto?" / "X ache?" with one clear product: answered from the database, without any model
 const ASK_PRICE = /(দাম|কত টাকা|প্রাইস|\bdam\b|\bprices?\b|koto taka|how much)/i;
 const ASK_STOCK = /(স্টক|আছে কি|পাওয়া যাবে|\bstock\b|available|\bache\b|\bachhe\b|\bdo you have\b|\bhave you got\b|\bgot any\b|\bis there\b|\bare there\b|\bpawa jabe\b|\bpaowa jabe\b)/i;
@@ -890,7 +931,7 @@ async function directAnswer(org, settings, words, draft) {
   if (!price && !stockAsk) return null;
   const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean();
   const said = normalizeText(t);
-  let hits = all.filter((p) => [p.name, p.nameBn].filter(Boolean).some((n) => said.includes(normalizeText(n)) && normalizeText(n).trim().length > 2));
+  let hits = namedProducts(all, said);
   const named = hits.length > 0;
   // no product named: a kind of product ("hijab er dam koto?", "আবায়ার দাম?") -> the products of that category
   if (!named) {
@@ -912,7 +953,7 @@ async function photoAnswer(org, conv, words) {
   if (!t || t.length > 80 || !PHOTO_WORDS.test(t)) return null;
   const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean();
   const said = normalizeText(t);
-  const hits = all.filter((p) => [p.name, p.nameBn].filter(Boolean).some((n) => normalizeText(n).trim().length > 2 && said.includes(normalizeText(n))));
+  const hits = namedProducts(all, said);
   if (hits.length !== 1) return null;
   const p = hits[0];
   const prices = [...new Set((p.variants || []).map((v) => priceOf(p, v)))].sort((a, b) => a - b);
@@ -1109,9 +1150,15 @@ async function suggestAnswer(org, conv, words, draft) {
   const r = await recommend.recommend(org, { text: t.replace(/[\d০-৯,]+/g, " "), budget, productId: base, limit: 3 });
   const list = r.matches.slice(0, 3);
   if (!list.length) return null;
-  const en = V.detectLanguage(t) === "en";
+  // the customer's own language: English, Banglish (in English letters) or Bangla
+  const lang = writtenIn(t);
   const rows = list.map((p) => `• ${p.name}: ${taka(p.price)}`).join("\n");
-  return { text: en ? `You may like these${budget ? ` (up to ${taka(budget)})` : ""}:\n${rows}\nWhich one would you like to see?` : `এগুলো দেখতে পারেন${budget ? ` (${taka(budget)} এর মধ্যে)` : ""}:\n${rows}\nকোনটা দেখতে চান? 😊`, intent: "suggestion", productIds: list.map((p) => p._id) };
+  const text = {
+    en: `You may like these${budget ? ` (up to ${taka(budget)})` : ""}:\n${rows}\nWhich one would you like to see?`,
+    banglish: `Egulo dekhte paren${budget ? ` (${taka(budget)} er moddhe)` : ""}:\n${rows}\nKon ta dekhte chan? 😊`,
+    bn: `এগুলো দেখতে পারেন${budget ? ` (${taka(budget)} এর মধ্যে)` : ""}:\n${rows}\nকোনটা দেখতে চান? 😊`,
+  }[lang];
+  return { text, intent: "suggestion", productIds: list.map((p) => p._id) };
 }
 
 // Objections and the budget (SRS 9.4): answered by rules from approved data only. Price -> active promotions the AI may
@@ -1335,4 +1382,4 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };
+module.exports = { namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

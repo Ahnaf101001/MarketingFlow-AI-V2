@@ -41,13 +41,16 @@ const { Mixed } = Schema.Types;
 // Short way to define a collection that belongs to a shop: string id, organizationId, createdBy, timestamps.
 //   define("Brand", { name: req, voice: {} }, { index: [{ name: 1 }], unique: [{ code: 1 }] })
 // Indexes always start with organizationId (SRS FR-DATA-02, NFR-SCALE-05). { global: true } = platform data without a shop.
-function define(name, shape, { index = [], unique = [], global: isGlobal = false, appendOnly = false, setup = null } = {}) {
+// fast: a metrics row (one per AI answer) is written without waiting for the disk journal (w:1). On this kind of server
+// a journaled write costs about 0.1 s, and a chat answer waited for it; such a row can be lost only in a crash within
+// ~0.1 s of being written. Orders, payments, stock and chats keep the journaled default.
+function define(name, shape, { index = [], unique = [], global: isGlobal = false, appendOnly = false, setup = null, fast = false } = {}) {
   const schema = new Schema({
     _id: { type: String, default: newId },
     ...(isGlobal ? {} : { organizationId: { type: String, required: true } }),
     createdBy: { type: String, default: null },
     ...shape,
-  }, { ...options, minimize: false });
+  }, { ...options, minimize: false, ...(fast ? { writeConcern: { w: 1, j: false } } : {}) });
   // no query of the app can change or delete a row
   if (appendOnly) schema.pre(["updateOne", "updateMany", "findOneAndUpdate", "findOneAndReplace", "replaceOne", "deleteOne", "deleteMany", "findOneAndDelete"], { query: true, document: false }, () => { throw new Error(`${name}: rows can't be changed`); });
   // a record about an order belongs to the branch of the order (FR-ROLE-01)

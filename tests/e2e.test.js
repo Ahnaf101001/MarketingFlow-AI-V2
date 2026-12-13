@@ -565,3 +565,20 @@ test("website chat works and keeps visitors apart", async () => {
   const other = await anon.get(`/api/widget/${w.key}/messages?v=otherperson1`);
   assert.equal((other.messages || other).length, 0);
 });
+
+test("dashboard files: kept a year under /v/<build>/, index.html never kept, nothing else served from /v/", async () => {
+  const home = await fetch(`${BASE}/`);
+  assert.equal(home.headers.get("cache-control"), "no-cache");
+  const html = await home.text();
+  const app = html.match(/src="(\/v\/[0-9a-f]{10}\/js\/app\.js)"/)?.[1];
+  assert.ok(app, "index.html points at the build's app.js");
+  assert.ok(/href="\/v\/[0-9a-f]{10}\/css\/app\.css"/.test(html));
+  const js = await fetch(BASE + app);
+  assert.equal(js.status, 200);
+  assert.match(js.headers.get("cache-control"), /max-age=31536000.*immutable/);
+  const old = await fetch(`${BASE}/v/0000000000/js/app.js`);
+  assert.equal(old.status, 200);
+  assert.match(old.headers.get("cache-control"), /no-cache|max-age=0/);
+  for (const p of ["/v/0000000000/index.html", "/v/0000000000/sw.js", `${app.replace("/js/app.js", "")}/widget.js`]) assert.equal((await fetch(BASE + p)).status, 404, p);
+  assert.equal((await fetch(`${BASE}/js/app.js`)).status, 200); // the plain address still works
+});

@@ -845,3 +845,27 @@ test("chat: refund, hours and address questions find the shop's approved fact; B
   for (const q of ["shop koytay khole?", "shop kothay?"]) assert.equal(writtenIn(q), "banglish", q);
   assert.doesNotMatch(replyLanguage("What is your return policy?"), /BANGLISH STYLE/);
 });
+
+test("chat (13 Dec): small talk is a greeting, Bangla product names, suggestions in the customer's language", async () => {
+  const agent = require("../src/services/agent");
+  const { normalizeText } = require("../src/lib/places");
+  // "how are you" with or without a salam: answered at once, in the customer's language, never "apu"/"bhai" by guess
+  for (const g of ["assalamu alaikum apni ki obostha", "hi, how are you?", "আসসালামু আলাইকুম, কেমন আছেন?", "kemon achen?"]) assert.ok(agent.isGreeting(g), g);
+  for (const q of ["ki obostha product er?", "how are you selling this?", "kemon achen, price koto?"]) assert.ok(!agent.isGreeting(q), q);
+  assert.match(agent.greetingReply("assalamu alaikum apni ki obostha"), /^Walaikum assalam! Alhamdulillah, bhalo achi\./);
+  assert.match(agent.greetingReply("hi, how are you?"), /I'm doing well/);
+  assert.match(agent.greetingReply("কেমন আছেন"), /ভালো আছি/);
+  assert.ok(!/\bapu\b|\bbhai\b/i.test(agent.greetingReply("kemon achen?")));
+  // a product named in Bangla, or by a word only it has
+  const all = ["Cotton Panjabi", "Embroidered Eid Panjabi", "Dhakai Jamdani Saree", "Tangail Cotton Saree", "Kids Frock", "Queen Abaya", "Leather Wallet"].map((name) => ({ name }));
+  const named = (t) => agent.namedProducts(all, normalizeText(t)).map((p) => p.name);
+  assert.deepEqual(named("জামদানি শাড়ির দাম কত?"), ["Dhakai Jamdani Saree"]);
+  assert.deepEqual(named("ফ্রকের দাম"), ["Kids Frock"]);
+  assert.deepEqual(named("আবায়ার দাম"), ["Queen Abaya"]);
+  assert.deepEqual(named("ওয়ালেট কত?"), ["Leather Wallet"]);
+  assert.deepEqual(named("price of Cotton Panjabi?"), ["Cotton Panjabi"]);
+  assert.deepEqual(named("cotton er dam koto"), []); // two products have "cotton": not one clear product
+  assert.deepEqual(named("panjabi er dam"), []);
+  // the Banglish style never teaches a guessed "apu"
+  assert.ok(!/Ji apu/.test(require("fs").readFileSync(require("path").join(__dirname, "../src/services/agent.js"), "utf8")));
+});

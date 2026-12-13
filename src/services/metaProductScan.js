@@ -100,7 +100,7 @@ const looksLikeProduct = (text, hasPicture) => !!tidy(text) && (pricesIn(text).l
 
 // A guessed name (the first line of a caption) must read like a product, not like marketing copy
 const PRICE_WORDS_ONLY = /^[\s•*·:ঃ-]*(?:(?:price|mrp|regular|discount|offer|sale|special|only|দাম|মূল্য|ডিসকাউন্ট|অফার|রেগুলার|মাত্র)[\s:ঃ-]*)+$/i;
-const PROMO = /%|\b(all|our|your|we|best|approved|guarantee\w*|discount|offer|free|welcome|stay tuned|lowest|highest)\b|আপনার|আমাদের|আমরা|সেরা|বেস্ট|অফার|ডিসকাউন্ট|ফ্রি|সংগ্রহ করুন|উপলক্ষে|স্বাগতম/i;
+const PROMO = /%|\b(all|our|your|we|best|approved|guarantee\w*|discount|offer|free|welcome|stay tuned|lowest|highest)\b|আপনার|আমাদের|আমরা|সেরা|বেস্ট|অফার|ডিসকাউন্ট|ফ্রি|সংগ্রহ করুন|উপলক্ষে|স্বাগতম|\border(?:ing)?\b|\binbox\b|অর্ডার|ইনবক্স|করতে|করুন|পণ্যের কোড/i;
 // up to 8 words (10 with a model code: "Beurer Style Pro HS30 High End Triple Ionic Hair Straightener"), never the Page's own name
 const goodName = (n, pages = []) => !!n && n.length <= 70 && n.split(/\s+/).length <= (CODE_IN.test(n) ? 10 : 8) && !PROMO.test(n) && !PRICE_WORDS_ONLY.test(n) && !pages.some((p) => p && n.toLowerCase().includes(String(p).toLowerCase()));
 // the name of a caption without labels: its first line, or one of the next two lines when that one carries a model code
@@ -108,6 +108,16 @@ const goodName = (n, pages = []) => !!n && n.length <= 70 && n.split(/\s+/).leng
 function guessName(clean, pages) {
   const lines = clean.split("\n").map((l) => l.replace(PRICE_NEAR, " ").replace(/[:\-–=,.!?]+\s*$/, "").replace(/\s+/g, " ").trim()).filter((l) => /[\p{L}]{2}/u.test(l)).slice(0, 3);
   return lines.find((l, i) => goodName(l, pages) && (i === 0 || (!l.includes(",") && (CODE_IN.test(l) || !!productCategory.classify({ name: l }).subCategory)))) || "";
+}
+
+// A caption that names its product only in a hashtag ("#Beurer_Illuminated_cosmetics_mirror"): three or more words
+// joined by "_", read as a name when they name a known kind of product or carry a model code
+function hashtagName(text, pages) {
+  for (const m of String(text || "").matchAll(/#([\p{L}\p{N}]+(?:_[\p{L}\p{N}]+){2,})/gu)) {
+    const n = m[1].replace(/_/g, " ").trim();
+    if (goodName(n, pages) && (CODE_IN.test(n) || productCategory.classify({ name: n }).subCategory)) return n;
+  }
+  return "";
 }
 
 // Labelled lines of a product post: "✅ ব্রান্ডঃ Beurer", "✅ মডেলঃ KS 59", "✅ ডিসকাউন্ট দামঃ 4,572 টাকা (15% OFF)", "• Price:1750 Taka"
@@ -138,7 +148,10 @@ function fromFields(clean, f, pages) {
   if (f.model) {
     sku = (CODE_IN.exec(f.model) || [])[0] || "";
     const words = f.model.replace(CODE_IN, " ").replace(/[^\p{L}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 1);
-    name = words.length ? f.model : `${sku || f.model}${goodName(headline, pages) && headline.length <= 45 ? ` – ${headline}` : ""}`;
+    // a headline with another model code in it names a second product ("HEM7120" + "Bionime GM300"): not this one's name
+    const other = (CODE_IN.exec(headline) || [])[0];
+    const fits = goodName(headline, pages) && headline.length <= 45 && !(other && other.replace(/[- ]/g, "") !== String(sku).replace(/[- ]/g, ""));
+    name = words.length ? f.model : `${sku || f.model}${fits ? ` – ${headline}` : ""}`;
     if (brand && !name.toLowerCase().includes(brand.toLowerCase())) name = `${brand} ${name}`;
   } else {
     name = headline;
@@ -166,7 +179,7 @@ async function fromCaption(org, text, ctx) {
     if (rows?.length) return rows.filter((r) => !PRICE_WORDS_ONLY.test(r.name)).map((r) => ({ name: r.name, price: r.price, sku: r.sku, category: r.category, brand: r.brand, variants: r.variants, via: "ai" }));
     if (rows === null) ctx.ai.left = 0; // gate closed: patterns only for the rest
   }
-  const name = guessName(clean, pages), prices = [...new Set(pricesIn(clean))];
+  const name = guessName(clean, pages) || hashtagName(text, pages), prices = [...new Set(pricesIn(clean))];
   // a list of 3+ prices we could not read line by line is left out: one product named after the headline is worse
   if (prices.length > 2 || !name) return [];
   return [{ name, price: prices.length === 1 ? prices[0] : null, via: "rules" }];
@@ -420,4 +433,4 @@ async function addApproved(org, { approvalId, accountIds = null, useAI = true, r
   return { found: lastRun.found, created: lastRun.created, drafts: lastRun.drafts, skipped: lastRun.skipped };
 }
 
-module.exports = { ask, state, decide, preview, scan, addRows, addApproved, _deps: deps, _test: { pricesIn, nameFrom, looksLikeProduct, fromCaption, tidy, fieldsOf, goodName } };
+module.exports = { ask, state, decide, preview, scan, addRows, addApproved, _deps: deps, _test: { hashtagName, pricesIn, nameFrom, looksLikeProduct, fromCaption, tidy, fieldsOf, goodName } };

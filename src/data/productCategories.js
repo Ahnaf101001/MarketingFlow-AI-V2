@@ -110,7 +110,7 @@ const RULES = [
   R("baby", "Strollers & Gear", /\b(strollers?|prams?|car seats?|baby carriers?|cribs?|cots?)\b/),
   // Beauty & Personal Care
   R("beauty", "Hair Removal", /\b(hair remov(er|al)|epilators?|wax(ing)?|ipl|shavers?|trimmers?|razors?)\b/),
-  R("beauty", "Beauty Devices", /\b(facial (brush|steamer|cleanser device)|callus remover|beauty (device|care)|skin clear|derma|hair (dryer|straightener|curler)|curling iron)\b/),
+  R("beauty", "Beauty Devices", /\b(facial (brush|steamer|cleanser device)|callus remover|beauty (device|care)|skin clear|derma|hair (dryer|straightener|curler)|curling iron|(illuminated|lighted|led|cosmetics?|makeup|vanity) mirror)\b/),
   R("beauty", "Skincare", /\b(skin ?care|face ?wash|moisturi[sz]er|serum|sunscreen|toner|face cream|cleanser|lotion|cream)\b/),
   R("beauty", "Makeup", /\b(makeup|make-up|lipsticks?|foundation|mascara|eyeliner|kajal|nail polish|compact powder)\b/),
   R("beauty", "Hair Care", /\b(shampoo|conditioner|hair (oil|mask|serum|care))\b/),

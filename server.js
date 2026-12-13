@@ -64,7 +64,25 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.static(path.join(__dirname, "public")));
+// The dashboard's own script and style files are served under /v/<build>/ (a hash of their content): the browser keeps
+// them for a year and asks nothing again, and a new build gets new addresses. Before, every page load asked again
+// for each of the ~40 module files (max-age=0), one round trip each over the internet. index.html itself is never kept.
+const PUBLIC = path.join(__dirname, "public");
+const BUILD = (() => {
+  const h = require("crypto").createHash("sha1");
+  const walk = (d) => { for (const f of require("fs").readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) { const p = path.join(d, f.name); if (f.isDirectory()) walk(p); else h.update(p.slice(PUBLIC.length)).update(require("fs").readFileSync(p)); } };
+  for (const d of ["js", "css"]) walk(path.join(PUBLIC, d));
+  return h.digest("hex").slice(0, 10);
+})();
+const INDEX = require("fs").readFileSync(path.join(PUBLIC, "index.html"), "utf8").replace(/(href|src)="\/(js|css)\//g, `$1="/v/${BUILD}/$2/`);
+app.get(["/", "/index.html"], (req, res) => { res.setHeader("Cache-Control", "no-cache"); res.type("html").send(INDEX); });
+const staticKept = express.static(PUBLIC, { maxAge: "365d", immutable: true }), staticNow = express.static(PUBLIC);
+app.use("/v/:build", (req, res, next) => {
+  if (!/^\/(js|css)\//.test(req.path)) return res.status(404).end();
+  // an old build's address (a tab opened before a deploy) gets today's file, but not for keeps
+  return (req.params.build === BUILD ? staticKept : staticNow)(req, res, next);
+});
+app.use(staticNow);
 app.use("/uploads", (req, res, next) => {
   let p;
   try { p = path.posix.normalize(decodeURIComponent(req.path).replace(/\\/g, "/")); } catch { return res.status(400).end(); }
