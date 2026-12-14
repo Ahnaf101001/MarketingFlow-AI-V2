@@ -53,15 +53,24 @@ async function draw(root) {
     <div class="stack">${rows.map(card).join("") || `<div class="card"><div class="empty"><b>${tab === "needs_you" ? "Nothing needs you" : "Nothing here"}</b>${tab === "needs_you" && data.replied ? `The AI answered ${data.replied} comment${data.replied === 1 ? "" : "s"} by itself. <a href="#" data-action="tab" data-value="replied">See them in Replied</a>.` : "New comments on your Page posts show up within seconds."}</div></div>`}</div>`;
 }
 
+// The posted reply on Facebook: the post, opened at the comment and its reply
+function replyLink(c) {
+  if (c.platform !== "Facebook" || !c.replyId || !c.postId || String(c.commentId).startsWith("sim_")) return "";
+  const [page, post] = String(c.postId).split("_"), comment = String(c.commentId).split("_").pop(), reply = String(c.replyId).split("_").pop();
+  if (!page || !post) return "";
+  return ` <a href="https://www.facebook.com/${encodeURIComponent(page)}/posts/${encodeURIComponent(post)}?comment_id=${encodeURIComponent(comment)}&reply_comment_id=${encodeURIComponent(reply)}" target="_blank" rel="noopener">View on Facebook ↗</a>`;
+}
+
 function card(c) {
   const [label, color] = CATEGORY[c.category] || CATEGORY.other;
   const open = !["replied", "spam", "ignored"].includes(c.status);
   return `<div class="card">
     <div class="row between"><div><b>${esc(c.fromName)}</b> <span class="small muted">${c.platform === "Instagram" ? "Instagram · " : ""}${dateTime(c.createdAt)}${c.commentId.startsWith("sim_") ? " · test" : ""}</span>${c.kind === "mention" ? ` ${pill("Mention", "purple")}` : ""}${c.permalink ? ` <a class="small" target="_blank" rel="noopener" href="${esc(c.permalink)}">Open</a>` : ""}</div>
       <div class="row">${pill(label, color)} ${pill(STATUS[c.status] || c.status, c.status === "needs_human" || c.status === "failed" ? "red" : c.status === "replied" ? "green" : "grey")}</div></div>
+    ${c.postText || c.productName ? `<p class="small muted mt">On the post${c.postText ? ` “${esc(c.postText.slice(0, 120))}${c.postText.length > 120 ? "…" : ""}”` : ""}${c.productName ? ` · product: <b>${esc(c.productName)}</b>` : ""}</p>` : ""}
     <p class="mt">“${esc(c.message)}”</p>
     ${c.note ? `<p class="small muted">${esc(c.note)}</p>` : ""}
-    ${c.reply ? `<div class="box mt small">↳ ${c.status === "replied" ? "Replied" : c.status === "waiting" ? `Will reply at ${dateTime(c.replySendAt)}` : "Suggested reply"}: ${esc(c.reply)}</div>` : ""}
+    ${c.reply ? `<div class="box mt small">↳ ${c.status === "replied" ? "Replied under the comment" : c.status === "waiting" ? `Will reply under the comment at ${dateTime(c.replySendAt)}` : "Suggested reply"}: ${esc(c.reply)}${replyLink(c)}</div>` : ""}
     ${c.dmSent ? `<p class="small mt">✉️ Private message sent. The chat continues in the inbox.</p>` : ""}
     ${c.error ? `<p class="small mt" style="color:var(--red)">${esc(c.error)}</p>` : ""}
     <div class="row mt">

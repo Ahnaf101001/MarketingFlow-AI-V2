@@ -592,3 +592,194 @@ test("product discovery: near-duplicates merge (HM 16 = HM16), existing products
     assert.deepEqual([next.summary.picturesRead, next.summary.picturesRemembered >= 1], [0, true], JSON.stringify(next.summary));
   } finally { scan._deps.fetchImage = require("../src/lib/web").fetchImage; }
 }));
+
+// ---- 14 Dec 2026: comment replies under the comment, and a chat's open order is never hijacked (own workspace) ----
+const shop2 = `chattest-${Date.now().toString(36)}`;
+async function chatShop() {
+  await runSystem(() => M.Organization.create({ _id: shop2, name: "Scale shop", timezone: "Asia/Dhaka" }));
+  return runTenant(shop2, async () => {
+    const page = await M.SocialAccount.create({ organizationId: shop2, platform: "Facebook", accountId: `7${Date.now()}`, accountName: "Scales", accessToken: encrypt("page-token-2") });
+    const mk = (name, price, mainCategory, more = {}) => M.Product.create({ organizationId: shop2, name, price, mainCategory, variants: [{ name: "Default", sku: `${name}-${shop2}`, onHand: 100, available: 100 }], ...more });
+    const ks32 = await mk("KS 32 Kitchen Scale", 1858, "Kitchen & Appliances", { metaSource: { postId: `${page.accountId}_post32` } });
+    const shield = await mk("Medical Face Shield", 792, "Health & Wellness");
+    await mk("GM100 Blood Glucose Monitor", 2650, "Health & Wellness");
+    await mk("BY 80 Baby Weight Scale", 4200, "Baby & Kids");
+    await M.Product.create({ organizationId: shop2, name: "Kids Frock", price: 780, mainCategory: "Fashion & Apparel", variants: [{ name: "Red", sku: `KF-R-${shop2}`, onHand: 5, available: 5 }, { name: "Blue", sku: `KF-B-${shop2}`, onHand: 5, available: 5 }] });
+    return { page, ks32, shield };
+  });
+}
+const dropShop2 = () => runSystem(async () => { for (const m of Object.values(M)) if (m.schema?.path("organizationId") && m.modelName !== "AuditLog") await m.collection.deleteMany({ organizationId: shop2 }); await M.Organization.deleteOne({ _id: shop2 }); });
+const say = async (conv, text) => {
+  const agent = require("../src/services/agent"), messenger = require("../src/services/messenger");
+  messenger.addMessage(conv, "customer", text);
+  const n = conv.messages.length;
+  await agent.handleCustomerMessage(shop2, conv, text);
+  await conv.save();
+  return conv.messages.slice(n).filter((m) => m.from === "ai").map((m) => m.text);
+};
+
+test("comment \"Price koto?\": answered right under the comment with the product, live price and stock; no Messenger message", { timeout: 60000 }, async () => {
+  const s = await chatShop();
+  try {
+    await runTenant(shop2, async () => {
+      const engine = require("../src/services/comments");
+      const cid = `${s.page.accountId}_post32_c${Date.now()}`;
+      calls.length = 0;
+      const c = await engine.handleNewComment(shop2, { pageId: s.page.accountId, commentId: cid, postId: `${s.page.accountId}_post32`, fromName: "Ahnaf Khan", message: "Price koto?" });
+      assert.equal(c.category, "price");
+      assert.equal(c.productName, "KS 32 Kitchen Scale", "the post's own product");
+      assert.match(c.reply, /KS 32 Kitchen Scale er dam ৳1,858, stock e ache/);
+      assert.doesNotMatch(c.reply, /inbox/i, "no private message went out, so the public reply does not point to one");
+      assert.equal(c.dmSent, false);
+      assert.equal(asked("POST", /\/messages$/).length, 0, "a price question gets no Messenger message");
+      assert.equal(await M.Conversation.countDocuments({ organizationId: shop2 }), 0, "and no chat is opened for it");
+      // the reply is due: it is posted under that exact comment, and Meta's id of the reply is kept
+      await M.Comment.updateOne({ _id: c._id }, { $set: { replySendAt: new Date(Date.now() - 1000) } });
+      on("POST", new RegExp(`^/${cid}/comments$`), () => ({ id: `${s.page.accountId}_post32_r1` }));
+      await engine.sendWaitingReplies();
+      const sent = asked("POST", new RegExp(`^/${cid}/comments$`));
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].body.message, c.reply);
+      const after = await M.Comment.findById(c._id).lean();
+      assert.deepEqual([after.status, after.replyId, after.error], ["replied", `${s.page.accountId}_post32_r1`, ""]);
+      // FR-COM-AR-05: a public reply never holds a phone number or an order number
+      await assert.rejects(engine.postPublicReply(shop2, await M.Comment.findById(c._id), "Call 01712345678"), /can't hold a phone number/);
+    });
+  } finally { await dropShop2(); }
+});
+
+test("comment \"inbox e order korbo\": one private reply (shop setting on); an order the customer is building in Messenger stays as it is", { timeout: 60000 }, async () => {
+  const s = await chatShop();
+  try {
+    await runTenant(shop2, async () => {
+      const engine = require("../src/services/comments");
+      const psid = `psid${Date.now()}`;
+      // the customer already has an order waiting for Confirm in Messenger
+      const conv = await M.Conversation.create({ organizationId: shop2, psid, channel: "Messenger", pageId: s.page.accountId, customerName: "Ahnaf", lastCustomerAt: new Date(), lastProductIds: [String(s.shield._id)],
+        draft: { items: [{ productId: String(s.shield._id), variantId: String(s.shield.variants[0]._id), name: "Medical Face Shield", variantName: "", qty: 10, price: 792, available: 100, variantCount: 1 }], status: "awaiting_confirm", version: 3, name: "Ahnaf", phone: "01725315443", address: "233 Model School Rd", district: "Gopalganj", zone: { name: "Outside Dhaka", fee: 130 } } });
+      const cid = `${s.page.accountId}_post32_o${Date.now()}`;
+      calls.length = 0;
+      on("POST", new RegExp(`^/${s.page.accountId}/messages$`), (call) => (call.body?.recipient?.comment_id ? { recipient_id: psid, message_id: "m1" } : { message_id: "m2" }));
+      const c = await engine.handleNewComment(shop2, { pageId: s.page.accountId, commentId: cid, postId: `${s.page.accountId}_post32`, fromName: "Ahnaf Khan", message: "Inbox e order korbo" });
+      assert.equal(c.category, "order");
+      assert.equal(c.dmSent, true);
+      assert.deepEqual(asked("POST", /\/messages$/).map((x) => x.body.recipient), [{ comment_id: cid }], "exactly one private reply, to the comment");
+      assert.match(c.reply, /KS 32 Kitchen Scale er dam ৳1,858/, "the public reply still answers");
+      const after = await M.Conversation.findById(conv._id).lean();
+      assert.deepEqual([after.draft.status, after.draft.items.map((i) => `${i.name} × ${i.qty}`), after.lastProductIds], ["awaiting_confirm", ["Medical Face Shield × 10"], [String(s.shield._id)]], "the comment changed nothing of the open order");
+      // with "Message buyers privately" off: no private reply at all
+      await runSystem(() => M.Organization.updateOne({ _id: shop2 }, { $set: { "comments.sendDm": false } }));
+      calls.length = 0;
+      const c2 = await engine.handleNewComment(shop2, { pageId: s.page.accountId, commentId: `${cid}2`, postId: `${s.page.accountId}_post32`, fromName: "Rina", message: "order korbo" });
+      assert.deepEqual([c2.dmSent, asked("POST", /\/messages$/).length], [false, 0]);
+      assert.match(c2.reply, /Order korte Page e message korun|Page e message korun/);
+      // Meta refuses the reply: the reason and what to do are kept on the comment
+      on("POST", new RegExp(`^/${cid}2/comments$`), () => ({ error: { code: 200, message: "(#200) Permissions error" } }));
+      await M.Comment.updateOne({ _id: c2._id }, { $set: { replySendAt: new Date(Date.now() - 1000) } });
+      await engine.sendWaitingReplies();
+      const failed = await M.Comment.findById(c2._id).lean();
+      assert.equal(failed.status, "failed");
+      assert.match(failed.error, /Reply under the comment failed: \(#200\) Permissions error → .*pages_manage_engagement/);
+    });
+  } finally { await dropShop2(); }
+});
+
+test("chat: an order waiting for Confirm is not looped for \"kiki product ase? Gaming product ase ki na?\"; cancel and another product keep chat and sidebar in step", { timeout: 120000 }, async () => {
+  const s = await chatShop();
+  try {
+    await runTenant(shop2, async () => {
+      // the customer's details are known (as after an earlier order): the item alone completes the order, by rules
+      const conv = new M.Conversation({ organizationId: shop2, psid: `psid${Date.now()}`, channel: "Messenger", pageId: s.page.accountId, customerName: "Ahnaf", lastCustomerAt: new Date(),
+        draft: { items: [], status: "collecting", version: 1, name: "Ahnaf", phone: "01725315443", address: "233, Model School Rd, Gopalganj Sadar", district: "Gopalganj", zone: { name: "Outside Dhaka", fee: 130 } } });
+      await conv.save();
+      const card = await say(conv, "Ami 10 ta Medical Face Shield order korte chai");
+      assert.ok(card.some((t) => /^🧾/u.test(t) && /Medical Face Shield × 10 = ৳7,920/.test(t)), card.join(" | "));
+      assert.equal(conv.draft.status, "awaiting_confirm");
+
+      // the question comes first, from the database: no Gaming product (honest), what the shop has, real prices; one line about the order
+      const a = await say(conv, "R o kiki product ase apnader? Kono Gaming Product ase ki na?");
+      assert.equal(a.length, 1, a.join(" | "));
+      assert.match(a[0], /kono Gaming product nei/i);
+      assert.match(a[0], /Health & Wellness: 2 ta product/);
+      assert.match(a[0], /Kitchen & Appliances: 1 ta product/);
+      assert.match(a[0], /KS 32 Kitchen Scale: ৳1,858/);
+      assert.match(a[0], /Medical Face Shield × 10\) ekhono confirm er opekkhay/);
+      assert.doesNotMatch(a[0], /🧾|Order summary/, "the summary card is not sent again");
+      assert.equal(conv.draft.status, "awaiting_confirm", "the order still waits for Confirm");
+      assert.equal(conv.messages.filter((m) => /^🧾/u.test(m.text || "")).length, 1, "one summary card in the whole chat");
+
+      // the same order again: no second identical card, one line with the buttons
+      const again = await say(conv, "Ami 10 ta Medical Face Shield order korte chai");
+      assert.ok(!again.some((t) => /^🧾/u.test(t)), again.join(" | "));
+      assert.equal(conv.messages.filter((m) => /^🧾/u.test(m.text || "")).length, 1);
+
+      // another product instead: chat card and sidebar (conv.draft) name the same item
+      const sw = await say(conv, "Ami 10 ta KS 32 Kitchen Scale order korte chai");
+      const card2 = sw.find((t) => /^🧾/u.test(t));
+      assert.match(card2 || "", /KS 32 Kitchen Scale × 10 = ৳18,580/);
+      assert.deepEqual(conv.draft.items.map((i) => `${i.name} × ${i.qty}`), ["KS 32 Kitchen Scale × 10"]);
+      assert.doesNotMatch(card2, /Medical Face Shield/);
+      const cart = await M.Cart.findOne({ organizationId: shop2, conversationId: conv._id, status: "open" }).lean();
+      assert.deepEqual(cart.items.map((i) => i.name), ["KS 32 Kitchen Scale"], "the cart follows the chat");
+
+      // cancel: draft, sidebar and cart are empty; the next question is not about the old order
+      const cx = await say(conv, "bad din");
+      assert.match(cx[0], /KS 32 Kitchen Scale × 10\) batil korlam/);
+      assert.deepEqual([conv.draft.items.length, conv.draft.status, conv.draft.phone], [0, "collecting", "01725315443"], "the details stay for a next order");
+      assert.equal(await M.Cart.countDocuments({ organizationId: shop2, conversationId: conv._id, status: "open" }), 0);
+      const q = await say(conv, "Kitchen er ki ki product ase?");
+      assert.match(q[0], /Kitchen & Appliances e 1 ta product stock e ache:\n• KS 32 Kitchen Scale: ৳1,858/);
+      assert.doesNotMatch(q.join(" "), /confirm er opekkhay|🧾/);
+
+      // "notun kore order korbo": dropped (nothing open now) -> which product, with real prices
+      await say(conv, "Ami 2 ta BY 80 Baby Weight Scale nibo");
+      const re = await say(conv, "notun kore order korbo");
+      assert.match(re.join(" | "), /batil korlam/);
+      assert.match(re.join(" | "), /Kon product ta order korte chan\?/);
+      assert.equal(conv.draft.items.length, 0);
+    });
+  } finally { await dropShop2(); }
+});
+
+test("chat: after an order was placed, \"kiki product ase?\" gets the catalogue and the old order is not made again", { timeout: 120000 }, async () => {
+  const s = await chatShop();
+  try {
+    await runTenant(shop2, async () => {
+      const conv = new M.Conversation({ organizationId: shop2, psid: `psid${Date.now()}`, channel: "Messenger", pageId: s.page.accountId, customerName: "Ahnaf", lastCustomerAt: new Date(), lastOrderNo: "ORD-1",
+        draft: { items: [{ productId: String(s.shield._id), variantId: String(s.shield.variants[0]._id), name: "Medical Face Shield", variantName: "", qty: 10, price: 792, available: 100, variantCount: 1 }], status: "placed", orderNo: "ORD-1", version: 5, name: "Ahnaf", phone: "01725315443", address: "233 Model School Rd", district: "Gopalganj", zone: { name: "Outside Dhaka", fee: 130 } } });
+      await conv.save();
+      const a = await say(conv, "Apnader kase kiki product ase? Kono gaming Product ase?");
+      assert.equal(a.length, 1, a.join(" | "));
+      assert.match(a[0], /kono Gaming product nei/i);
+      assert.doesNotMatch(a[0], /🧾|summary/i);
+      assert.deepEqual([conv.draft.status, conv.draft.orderNo], ["placed", "ORD-1"], "the placed order's record is kept as it was");
+      assert.equal(conv.messages.at(-1).meta?.via, "database", "answered from the database, no model");
+    });
+  } finally { await dropShop2(); }
+});
+
+test("chat: the customer's details for an open order are taken by rules (no model), then the summary card once", { timeout: 60000 }, async () => {
+  const s = await chatShop();
+  try {
+    await runTenant(shop2, async () => {
+      const conv = new M.Conversation({ organizationId: shop2, psid: `psid${Date.now()}`, channel: "Messenger", pageId: s.page.accountId, customerName: "Ahnaf", lastCustomerAt: new Date() });
+      await conv.save();
+      const first = await say(conv, "Ami 10 ta Medical Face Shield order korte chai");
+      assert.match(first[0], /Medical Face Shield 10 ta: prottekti ৳792, mot ৳7,920/);
+      const t0 = Date.now();
+      const next = await say(conv, "Amar nam Ahnaf, phone 01725315443, thikana: 233 Model School Rd, Gopalganj Sadar, Gopalganj");
+      assert.ok(Date.now() - t0 < 15000, "no model turn");
+      assert.ok(next.some((t) => /^🧾/u.test(t) && /Medical Face Shield × 10 = ৳7,920/.test(t) && /01725315443/.test(t)), next.join(" | "));
+      assert.deepEqual([conv.draft.status, conv.draft.name, conv.draft.phone, conv.draft.district], ["awaiting_confirm", "Ahnaf", "01725315443", "Gopalganj"]);
+      assert.ok(conv.messages.filter((m) => m.from === "ai").every((m) => m.meta?.via !== "model"));
+      // another product with options while this one waits for Confirm: its option is asked, and the order is no longer
+      // "waiting for Confirm" (a Confirm now must not place an order without the option)
+      const sw = await say(conv, "Ami 1 ta Kids Frock order korte chai");
+      assert.match(sw.join(" | "), /Kids Frock er kon option ta niben\?/);
+      assert.deepEqual([conv.draft.status, conv.draft.items.map((i) => i.name)], ["collecting", ["Kids Frock"]]);
+      const pick = await say(conv, "Blue");
+      assert.ok(pick.some((x) => /^🧾/u.test(x) && /Kids Frock \(Blue\) × 1 = ৳780/.test(x)), pick.join(" | "));
+      assert.equal(conv.draft.status, "awaiting_confirm");
+    });
+  } finally { await dropShop2(); }
+});

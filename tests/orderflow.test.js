@@ -116,14 +116,38 @@ test("Facebook comment \"Price koto kore?\": a price question, answered in Bangl
   const post = { ...scale, metaSource: { postId: "101_507" } };
   const product = comments.productOf({ message: "Price koto kore?", postId: "101_507" }, [post, shield]);
   assert.equal(product?.name, "Kitchen Scale KS 32", "the product the post shows");
-  assert.equal(comments.templateReply("price", product, DEFAULT_ZONES, "banglish"), "Kitchen Scale KS 32 er dam ৳1,750 (ekhon stock e nei). Details inbox e pathiyechi ✅");
-  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "en"), "Medical Face Shield: ৳792. I've sent you the details in Messenger ✅");
-  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "bn"), "Medical Face Shield এর দাম ৳792। বিস্তারিত ইনবক্সে পাঠিয়েছি ✅");
+  // 14 Dec: the answer is public, under the comment (product, live price, stock); "details in your inbox" only when a
+  // private message really went out (a "Price koto?" once got that line in public and its answer in Messenger)
+  assert.equal(comments.templateReply("price", product, DEFAULT_ZONES, "banglish"), "Kitchen Scale KS 32 er dam ৳1,750 (ekhon stock e nei).");
+  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "en"), "Medical Face Shield: ৳792, in stock ✅ Message our Page to order 🙏");
+  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "bn"), "Medical Face Shield এর দাম ৳792, স্টকে আছে ✅ অর্ডার করতে পেজে মেসেজ দিন 🙏");
+  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "banglish", { dm: true }), "Medical Face Shield er dam ৳792, stock e ache ✅ Details inbox e pathiyechi ✅");
+  assert.equal(comments.templateReply("price", null, DEFAULT_ZONES, "banglish"), "Kon product er kotha jante chan? Nam ta comment e likhun, dam janiye dibo 🙏", "no product known: asked in public, no price guessed");
+  // a private message only for an order request, and only with the shop's "Message buyers privately" on
+  assert.deepEqual(["price", "stock", "size", "delivery", "order"].map((c) => comments.dmWanted({ sendDm: true }, c)), [false, false, false, false, true]);
+  assert.equal(comments.dmWanted({ sendDm: false }, "order"), false);
+  assert.equal(comments.openDraft({ draft: { status: "awaiting_confirm", items: [{}] } }), true);
+  assert.equal(comments.openDraft({ draft: { status: "placed", items: [{}] } }), false);
+  assert.match(comments.metaProblem(new Error("(#200) Permissions error")), /pages_manage_engagement/);
+  assert.match(comments.metaProblem(new Error("(#190) Error validating access token")), /reconnect the Page/);
   const ks = [{ name: "KS 32 Kitchen Scale" }, { name: "KS 25 Kitchen Scale" }, { name: "KS 54 Kitchen Scale (Bowl Type)" }];
   assert.equal(comments.productInCaption("Kitchen Scale KS 32\n\n• Origin Germany • Price:1750 Taka", ks)?.name, "KS 32 Kitchen Scale", "the post's own text names the product");
   assert.equal(comments.productInCaption("All our kitchen scales", ks), null);
   assert.match(comments.dmText({ fromName: "Ahnaf Khan" }, shield, "banglish"), /^Assalamu alaikum Ahnaf! 👋 .*Medical Face Shield er dam ৳792, stock e ache ✅ Koyta lagbe/);
   assert.match(comments.dmText({ fromName: "Ahnaf Khan" }, null, "en"), /which product/);
+});
+
+test("order draft (14 Dec): cancel / restart words, the one line about an open order, review", () => {
+  for (const s of ["cancel", "Cancel please", "bad din", "baad din", "batil", "order ta lagbe na", "nibo na", "বাতিল করুন", "notun kore order korbo", "batil, KS 25 2 ta nibo"]) assert.equal(flow.cancelsDraft(s), true, s);
+  for (const s of ["ar kichu lagbe na", "R o kiki product ase apnader? Kono Gaming Product ase ki na?", "delivery charge koto?", "Confirm", "আর কিছু লাগবে না"]) assert.equal(flow.cancelsDraft(s), false, s);
+  assert.equal(flow.wantsToOrder(flow.afterCancel("batil, KS 25 2 ta nibo")), true, "the new order after the cancel words");
+  const d = { status: "awaiting_confirm", items: [{ name: "KS 32 Kitchen Scale", variantName: "", qty: 10 }] };
+  assert.equal(flow.pendingText(d, [], "banglish"), 'Apnar order (KS 32 Kitchen Scale × 10) ekhono confirm er opekkhay: confirm korte "Confirm" likhun, batil korte "cancel" likhun 🙏');
+  assert.equal(flow.pendingText({ ...d, status: "collecting" }, ["phone"], "en"), "Your order so far: KS 32 Kitchen Scale × 10. To confirm the order, please send your phone number.");
+  assert.equal(flow.cancelledText(d, "bn"), "ঠিক আছে, আপনার অর্ডারটি (KS 32 Kitchen Scale × 10) বাতিল করলাম ✅ অন্য কিছু লাগলে জানাবেন 😊");
+  assert.equal(flow.wantsReview("amar order ta dekhan"), true);
+  assert.equal(flow.wantsReview("Kitchen er ki ki product ase?"), false);
+  assert.equal(flow.wantsReview("summary ta abar dekhan"), true);
 });
 
 test("tone (14 Dec): 'apu' / 'bhai' / 'sir' only when the customer wrote it first; product names are kept", () => {

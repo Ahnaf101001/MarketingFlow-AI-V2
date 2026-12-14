@@ -110,7 +110,7 @@ const organizationSchema = new Schema(
     // Facebook comment engine
     comments: {
       autoReply: { type: Boolean, default: true }, // public reply under the comment
-      sendDm: { type: Boolean, default: true }, // private reply (Messenger) for buying questions
+      sendDm: { type: Boolean, default: true }, // one private reply (Messenger) when a commenter wants to order or asks for inbox / DM
       delaySec: { type: Number, default: 30 },
       needApproval: { type: Boolean, default: false }, // replies wait in "Approval" until you send them
       hideSpam: { type: Boolean, default: false },

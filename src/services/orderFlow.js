@@ -195,6 +195,41 @@ function unrepeat(conv, text, { draft = null, missing = [], lang = "bn" } = {}) 
   return `${text}\n${ANOTHER[lng(lang)]}`;
 }
 
+// Dropping the order being put together: "cancel", "bad din", "batil", "order ta lagbe na", "notun kore order korbo".
+// "ar kichu lagbe na" (nothing else) is no cancel. A placed order is never cancelled by words: a person does that.
+const CANCEL_WORDS = /\b(?:cancel|cancle|cansel|cancell?ed|batil|bad din|baad din|bad dao|baad dao|bad den|baad den|bad diye din)\b|বাতিল|ক্যান্সেল|ক্যানসেল|বাদ দিন|বাদ দাও/i;
+const DONT_WANT = /\b(?:order|eta|ota|oita|eita|ta)\s+(?:lagbe na|chai na|korbo na|nibo na|nebo na)\b|\b(?:nibo na|nebo na|order korbo na)\b|অর্ডার লাগবে না|অর্ডার করব না|নেব না|নিব না/i;
+const RESTART = /\b(?:notun kore|new order|start over|abar notun|onno product|onno ta|another product)\b|নতুন করে|নতুন অর্ডার|অন্য পণ্য/i;
+const NOTHING_ELSE = /\b(?:ar kichu|aro kichu|r kichu|anything else|something else|nothing else)\b|আর কিছু/i;
+function cancelsDraft(text) {
+  const s = String(text || "");
+  if (!s.trim() || s.length > 160 || NOTHING_ELSE.test(s)) return false;
+  return CANCEL_WORDS.test(s) || DONT_WANT.test(s) || RESTART.test(s);
+}
+// what is left of "batil, notun kore KS 25 2 ta nibo" once the cancel words are taken out ("KS 25 2 ta nibo")
+const afterCancel = (text) => String(text || "").replace(new RegExp(CANCEL_WORDS.source, "gi"), " ").replace(new RegExp(RESTART.source, "gi"), " order ").replace(/\s+/g, " ").trim();
+const restarts = (text) => RESTART.test(String(text || ""));
+
+const itemsShort = (d) => (d.items || []).map((i) => `${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty}`).join(", ");
+function cancelledText(d, lang, again = false) {
+  lang = lng(lang);
+  const what = itemsShort(d);
+  const next = again ? "" : { en: " Let me know if you'd like anything else 😊", banglish: " Onno kichu lagle janaben 😊", bn: " অন্য কিছু লাগলে জানাবেন 😊" }[lang];
+  return { en: `Okay, I've cancelled that order (${what}) ✅${next}`, banglish: `Thik ache, apnar order (${what}) batil korlam ✅${next}`, bn: `ঠিক আছে, আপনার অর্ডারটি (${what}) বাতিল করলাম ✅${next}` }[lang];
+}
+// One line about the order still open, after the answer to another question (the summary card itself is not sent again)
+function pendingText(d, missing, lang) {
+  lang = lng(lang);
+  const what = itemsShort(d);
+  if (!what) return "";
+  if (d.status === "awaiting_confirm") return { en: `Your order (${what}) is still waiting for you: write "Confirm" to place it or "cancel" to drop it 🙏`, banglish: `Apnar order (${what}) ekhono confirm er opekkhay: confirm korte "Confirm" likhun, batil korte "cancel" likhun 🙏`, bn: `আপনার অর্ডার (${what}) এখনো কনফার্মের অপেক্ষায়: কনফার্ম করতে "Confirm" লিখুন, বাতিল করতে "cancel" লিখুন 🙏` }[lang];
+  const ask = askFor(missing, lang);
+  return [{ en: `Your order so far: ${what}.`, banglish: `Apnar order e ache: ${what}.`, bn: `আপনার অর্ডারে আছে: ${what}।` }[lang], ask].filter(Boolean).join(" ");
+}
+// "summary dekhan", "amar order ta dekhan", "review": the customer wants to see the summary card again
+const REVIEW = /\b(?:summary|summery|review|order ta dekhan|order dekhan|order ta dekhao|show (?:me )?(?:my |the )?order)\b|সামারি|অর্ডারটা দেখান|অর্ডার দেখান/i;
+const wantsReview = (text) => REVIEW.test(String(text || ""));
+
 // Product rows as plain data with string ids (the database returns ObjectIds in some installs)
 const plain = (p) => ({ ...p, _id: String(p._id), variants: (p.variants || []).map((v) => ({ ...v, _id: String(v._id) })) });
 
@@ -212,4 +247,4 @@ function politeAddress(text, conv, current = "") {
     .replace(/ +([!?.,।])/g, "$1").replace(/([!?.,।])\1+/g, "$1").replace(/^[ ,]+/gm, "").replace(/ {2,}/g, " ");
 }
 
-module.exports = { politeAddress, languageOf, wantsToOrder, ADDS, quantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };
+module.exports = { cancelsDraft, afterCancel, restarts, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, quantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };

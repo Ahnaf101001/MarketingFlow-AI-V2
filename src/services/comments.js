@@ -1,8 +1,10 @@
 // Comment engine for Facebook and Instagram posts.
 //
 // New comment -> spam check -> category (price, stock, size, delivery, order, complaint, praise, other)
-//   -> buying question: private Messenger reply (DM), and the chat continues with the AI agent
-//   -> public reply from a fixed template with your real prices, sent after a delay (or after you approve)
+//   -> buying question: a public reply right under the comment (/{comment-id}/comments) with the product, its live
+//      price and stock, from a fixed template, sent after a delay (or after you approve)
+//   -> "I want to order" / "inbox / dm please" (category order): also ONE private Messenger reply, when the shop has
+//      "Message buyers privately" on; it never changes an order the customer is putting together in Messenger
 //   -> complaints and negative comments: nothing is sent, the comment waits for you in "Needs you"
 const { Comment, Conversation, Product, Organization, SocialAccount } = require("../models");
 const { blockedReason } = require("./account");
@@ -27,7 +29,6 @@ const RULES = [
   ["stock", /(available|\bache\b|\base\b|আছে|stock|স্টক|pawa jabe|পাওয়া যাবে)/i],
   ["praise", /(nice|good|great|awesome|wow|love|beautiful|sundor|সুন্দর|ভালো|valo|bhalo|অসাধারণ|দারুণ|darun|❤|😍|👍|🥰)/i],
 ];
-const BUYING = ["price", "stock", "size", "delivery", "order"];
 // "I want to talk to a person", "manager ke den": never answered by a template, a person takes it
 const WANTS_PERSON = /\b(human|real person|manager|owner|call me|talk to (?:someone|a person|you))\b|manush|মানুষ|ম্যানেজার|কারো সাথে কথা|ফোন দিন|কল দিন|kotha bolte/i;
 const SPAM = /(https?:\/\/|www\.|\.com\b|t\.me\/|bit\.ly|wa\.me)/i;
@@ -93,9 +94,14 @@ function mentionedProducts(text, products) {
 // answer in Bangla script before.
 const languageOf = (text) => require("./orderFlow").languageOf(text, require("./agent").writtenIn);
 
-// Public reply templates: only facts from your database (FR-COM-AR-02), in the comment's language
-function templateReply(category, product, zones, lang = "bn") {
+// Public reply templates: only facts from your database (FR-COM-AR-02), in the comment's language. The answer itself is
+// public, under the comment: the product's name, its live price and whether it is in stock. "Details are in your inbox"
+// is written only when a private message really went out (dm = true); a price comment once got only that line in public
+// while its answer went to Messenger. Never personal or order data (FR-COM-AR-05).
+function templateReply(category, product, zones, lang = "bn", { dm = false } = {}) {
   const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  const tail = dm ? { bn: " বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: " Details inbox e pathiyechi ✅", en: " I've sent the details in Messenger ✅" }[L]
+    : { bn: " অর্ডার করতে পেজে মেসেজ দিন 🙏", banglish: " Order korte Page e message korun 🙏", en: " Message our Page to order 🙏" }[L];
   const prices = product ? [...new Set(product.variants.map((v) => priceOf(product, v)))].sort((a, b) => a - b) : [];
   const priceText = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices[prices.length - 1])}` : prices.length ? taka(prices[0]) : "";
   const has = (v) => product.alwaysAvailable || v.available > 0;
@@ -106,20 +112,28 @@ function templateReply(category, product, zones, lang = "bn") {
   const offer = product && activeOffer(product) ? { bn: ` (🏷️ ${offerLabel(activeOffer(product))} অফারে)`, banglish: ` (🏷️ ${offerLabel(activeOffer(product))} offer e)`, en: ` (🏷️ ${offerLabel(activeOffer(product))} offer)` }[L] : "";
   // a price is never given for something that can't be bought now without saying so
   const out = product && !inStock ? { bn: " (এখন স্টকে নেই)", banglish: " (ekhon stock e nei)", en: " (out of stock right now)" }[L] : "";
+  // "KS 32 Kitchen Scale er dam ৳1,858, stock e ache ✅": price and stock in one line (the stock words only when in stock;
+  // out of stock is already said by `out`)
+  const has1 = { bn: ", স্টকে আছে ✅", banglish: ", stock e ache ✅", en: ", in stock ✅" }[L];
+  const priceLine = product ? (inStock ? { bn: `${product.name} এর দাম ${priceText}${offer}${has1}`, banglish: `${product.name} er dam ${priceText}${offer}${has1}`, en: `${product.name}: ${priceText}${offer}${has1}` }
+    : { bn: `${product.name} এর দাম ${priceText}${offer}${out}।`, banglish: `${product.name} er dam ${priceText}${offer}${out}.`, en: `${product.name}: ${priceText}${offer}${out}.` })[L] : "";
+  // no product could be told from the comment or the post: ask which one, in public (never a guessed price)
+  const which = { bn: "কোন পণ্যের কথা জানতে চান? নামটি কমেন্টে লিখুন, দাম জানিয়ে দেব 🙏", banglish: "Kon product er kotha jante chan? Nam ta comment e likhun, dam janiye dibo 🙏", en: "Which product would you like to know about? Write its name here and I'll tell you the price 🙏" }[L];
   const T = {
-    price: product
-      ? { bn: `${product.name} এর দাম ${priceText}${offer}${out}। বিস্তারিত ইনবক্সে পাঠিয়েছি ✅`, banglish: `${product.name} er dam ${priceText}${offer}${out}. Details inbox e pathiyechi ✅`, en: `${product.name}: ${priceText}${offer}${out}. I've sent you the details in Messenger ✅` }
-      : { bn: "দাম ও বিস্তারিত ইনবক্সে পাঠিয়েছি, চেক করুন ✅", banglish: "Dam ar details inbox e pathiyechi, check korun please ✅", en: "I've sent the price and details to your inbox, please check ✅" },
+    price: product ? { [L]: `${priceLine}${inStock || dm ? tail : ""}` } : { [L]: dm ? { bn: "দাম ও বিস্তারিত ইনবক্সে পাঠিয়েছি, চেক করুন ✅", banglish: "Dam ar details inbox e pathiyechi, check korun please ✅", en: "I've sent the price and details to your inbox, please check ✅" }[L] : which },
     stock: !product
-      ? { bn: "বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Details inbox e pathiyechi ✅", en: "I've sent the details to your inbox ✅" }
+      ? { [L]: dm ? { bn: "বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Details inbox e pathiyechi ✅", en: "I've sent the details to your inbox ✅" }[L] : which }
       : inStock
-        ? { bn: `জি, ${product.name} স্টকে আছে ✅${sizes ? ` (${sizes})` : ""} অর্ডার করতে ইনবক্স চেক করুন।`, banglish: `Ji, ${product.name} stock e ache ✅${sizes ? ` (${sizes})` : ""} Order korte inbox check korun.`, en: `Yes, ${product.name} is in stock ✅${sizes ? ` (${sizes})` : ""} Please check your inbox to order.` }
-        : { bn: `দুঃখিত, ${product.name} এখন স্টকে নেই। ইনবক্সে অন্য অপশন জানাচ্ছি 🙏`, banglish: `Dukkhito, ${product.name} ekhon stock e nei. Inbox e onno option janacchi 🙏`, en: `Sorry, ${product.name} is out of stock right now. I've sent other options to your inbox 🙏` },
+        ? { bn: `জি, ${product.name} স্টকে আছে ✅${sizes ? ` (${sizes})` : ""} দাম ${priceText}${offer}।${tail}`, banglish: `Ji, ${product.name} stock e ache ✅${sizes ? ` (${sizes})` : ""} Dam ${priceText}${offer}.${tail}`, en: `Yes, ${product.name} is in stock ✅${sizes ? ` (${sizes})` : ""} Price: ${priceText}${offer}.${tail}` }
+        : { bn: `দুঃখিত, ${product.name} এখন স্টকে নেই 🙏${dm ? " ইনবক্সে অন্য অপশন জানাচ্ছি।" : " অন্য পণ্যের জন্য পেজে মেসেজ দিন।"}`, banglish: `Dukkhito, ${product.name} ekhon stock e nei 🙏${dm ? " Inbox e onno option janacchi." : " Onno product er jonno Page e message korun."}`, en: `Sorry, ${product.name} is out of stock right now 🙏${dm ? " I've sent other options to your inbox." : " Message our Page for other options."}` },
     size: product && sizes
-      ? { bn: `${product.name} পাওয়া যাচ্ছে: ${sizes}। ইনবক্সে বিস্তারিত পাঠিয়েছি ✅`, banglish: `${product.name} pawa jacche: ${sizes}. Details inbox e pathiyechi ✅`, en: `${product.name} is available in: ${sizes}. Details are in your inbox ✅` }
-      : { bn: "সাইজ/কালারের বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Size/color er details inbox e pathiyechi ✅", en: "I've sent the size and colour details to your inbox ✅" },
+      ? { bn: `${product.name} পাওয়া যাচ্ছে: ${sizes}। দাম ${priceText}${offer}।${tail}`, banglish: `${product.name} pawa jacche: ${sizes}. Dam ${priceText}${offer}.${tail}`, en: `${product.name} is available in: ${sizes}. Price: ${priceText}${offer}.${tail}` }
+      : product ? { [L]: `${priceLine}${inStock || dm ? tail : ""}` }
+        : { [L]: dm ? { bn: "সাইজ/কালারের বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Size/color er details inbox e pathiyechi ✅", en: "I've sent the size and colour details to your inbox ✅" }[L] : which },
     delivery: { bn: `ডেলিভারি চার্জ: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}। ক্যাশ অন ডেলিভারি ✅`, banglish: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅`, en: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅` },
-    order: { bn: "ধন্যবাদ! ইনবক্সে মেসেজ পাঠিয়েছি, সেখানে অর্ডারটি কনফার্ম করুন ✅", banglish: "Dhonnobad! Inbox e message pathiyechi, okhane order ta confirm korun ✅", en: "Thank you! I've messaged you in your inbox, please confirm the order there ✅" },
+    order: dm
+      ? { bn: `ধন্যবাদ!${product ? ` ${priceLine}` : ""} ইনবক্সে মেসেজ পাঠিয়েছি, সেখানে অর্ডারটি কনফার্ম করুন ✅`, banglish: `Dhonnobad!${product ? ` ${priceLine}` : ""} Inbox e message pathiyechi, okhane order ta confirm korun ✅`, en: `Thank you!${product ? ` ${priceLine}` : ""} I've messaged you in your inbox, please confirm the order there ✅` }
+      : { bn: `ধন্যবাদ!${product ? ` ${priceLine}` : ""} অর্ডার করতে পেজে মেসেজ দিন, সেখানেই নিয়ে নেব ✅`, banglish: `Dhonnobad!${product ? ` ${priceLine}` : ""} Order korte Page e message korun, okhanei niye nibo ✅`, en: `Thank you!${product ? ` ${priceLine}` : ""} Message our Page and we'll take your order there ✅` },
     praise: { bn: "ধন্যবাদ ❤️", banglish: "Dhonnobad ❤️", en: "Thank you ❤️" },
   };
   return T[category]?.[L] || "";
@@ -170,11 +184,26 @@ async function sendDmNow(org, comment, product) {
     if (!conv) conv = new Conversation({ organizationId: org, psid, channel: isSimulated(comment) ? "Simulator" : comment.platform === "Instagram" ? "Instagram" : "Messenger", pageId: comment.pageId, customerName: comment.fromName });
     messenger.addMessage(conv, "customer", `(Comment on your post) ${comment.message}`);
     messenger.addMessage(conv, "ai", text);
-    if (product) conv.lastProductIds = [String(product._id)]; // "10 ta nibo" next is about this product
+    // "10 ta nibo" next is about this product, unless an order is being put together in this chat: a comment never
+    // changes that order (the chat's draft and the inbox sidebar stay as the customer left them)
+    if (product && !openDraft(conv)) conv.lastProductIds = [String(product._id)];
     conv.unread = (conv.unread || 0) + 1;
     await conv.save();
   });
   comment.dmSent = true;
+}
+
+// An order the customer is putting together in Messenger (not yet placed)
+const openDraft = (conv) => (conv?.draft?.items || []).length > 0 && ["collecting", "awaiting_confirm"].includes(conv.draft.status);
+
+// Meta's answer in words a shop can act on, kept on the comment (#comments shows it)
+function metaProblem(e) {
+  const m = String(e?.message || e || "");
+  const hint = /\(#200\)|\(#10\)|permission|pages_manage_engagement|pages_read_engagement/i.test(m) ? " → the Page's connection may not post comments: reconnect the Page in Connections and allow \"Manage and publish comments\" (pages_manage_engagement)."
+    : /\(#190\)|access token|session has expired|Error validating/i.test(m) ? " → the Page's login has expired: reconnect the Page in Connections."
+      : /\(#100\)|does not exist|Unsupported post request/i.test(m) ? " → the comment was deleted or can no longer be answered on Facebook."
+        : /\(#368\)|blocked|spam/i.test(m) ? " → Facebook blocked this action for now (spam protection); try again later or reply by hand." : "";
+  return `${m}${hint}`.slice(0, 500);
 }
 
 async function postPublicReply(org, comment, text) {
@@ -184,7 +213,10 @@ async function postPublicReply(org, comment, text) {
     // a mention in somebody else's Instagram post has its own address
     if (comment.kind === "mention" && comment.platform === "Instagram") await graph(`/${comment.accountId}/mentions`, { token, method: "POST", body: { media_id: comment.mediaId, ...(comment.commentId !== comment.mediaId ? { comment_id: comment.commentId } : {}), message: text } });
     // Instagram: /{comment}/replies, Facebook: /{comment}/comments
-    else await graph(`/${comment.commentId}/${comment.platform === "Instagram" ? "replies" : "comments"}`, { token, method: "POST", body: { message: text } });
+    else {
+      const r = await graph(`/${comment.commentId}/${comment.platform === "Instagram" ? "replies" : "comments"}`, { token, method: "POST", body: { message: text } });
+      comment.replyId = String(r?.id || ""); // the reply under the comment (#comments links to it)
+    }
   }
   comment.reply = text;
   comment.replySentAt = new Date();
@@ -208,6 +240,11 @@ const handleMention = (org, m) => runTenant(org, async () => {
   if (row.status !== "spam") { await notify(org, `${row.fromName} mentioned you on ${row.platform}`, row.message.slice(0, 140), "comments"); await emit(org, "mention.received", { commentId: row._id, platform: row.platform }, { id: `mention:${row._id}` }); }
   return row;
 });
+
+// A private Messenger reply only when the shop has "Message buyers privately" on AND the commenter wants to order or
+// talk in private ("order korbo", "inbox please", "dm"). A price, stock, size or delivery question is answered in public,
+// under the comment: its private reply once landed in the customer's Messenger chat instead.
+const dmWanted = (settings, category) => settings.sendDm === true && category === "order";
 
 // Called for every new comment (from the webhook or the simulator)
 const handleNewComment = (org, input) => runTenant(org, () => newComment(org, input));
@@ -240,10 +277,12 @@ async function newComment(org, { platform = "Facebook", pageId, commentId, postI
     return comment.save();
   }
 
-  // the product first (the private message names its price), then the private message
+  // the product first (the reply names its price), then the post's text for #comments, then the private message
   const product = await findProduct(org, comment, await productsFor(org));
-  if (settings.sendDm && BUYING.includes(category)) await sendDm(org, comment, product).catch((e) => (comment.error = `DM failed: ${e.message}`));
-  const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message)) : "";
+  comment.productName = product?.name || "";
+  if (!isSimulated(comment)) comment.postText = (await postCaption(org, comment).catch(() => "")).slice(0, 300);
+  if (dmWanted(settings, category)) await sendDm(org, comment, product).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
+  const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm: comment.dmSent }) : "";
   if (!text) {
     comment.status = comment.dmSent ? "replied" : category === "other" ? "needs_human" : "ignored";
     if (category === "other") {
@@ -275,14 +314,16 @@ async function applyModel(org, comment, d) {
   const o = await Organization.findById(org).select("comments zones").lean();
   const products = await productsFor(org);
   const product = await findProduct(org, comment, products);
-  const text = category ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message)) : "";
+  comment.productName = product?.name || comment.productName || "";
+  const dm = (o?.comments?.sendDm ?? true) === true && category === "order";
+  const text = category ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm }) : "";
   comment.category = category || "other";
   comment.suggestion = text;
   const mode = await require("./support").replyMode(org, `${comment.platform} comment`, d.intent);
   const need = mode.threshold ?? 75;
   if (!text || confidence < need || mode.mode === "off") { comment.status = "needs_human"; await comment.save(); return { outcome: "needs_human", suggestion: text }; }
-  if (o?.comments?.sendDm !== false && BUYING.includes(category)) await sendDm(org, comment, product).catch((e) => (comment.error = `DM failed: ${e.message}`));
-  comment.reply = text;
+  if (dm) await sendDm(org, comment, product).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
+  comment.reply = dm && !comment.dmSent ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm: false }) : text;
   if (mode.mode === "suggest" || o?.comments?.needApproval) comment.status = "approval";
   else { comment.status = "waiting"; comment.replySendAt = new Date(Date.now() + Math.max(0, Math.min(600, o?.comments?.delaySec ?? 30)) * 1000); }
   await comment.save();
@@ -309,7 +350,7 @@ async function sendWaitingReplies() {
     const c = await Comment.findOneAndUpdate({ _id: d._id, status: d.status }, { $set: { status: "sending" } }, { new: true });
     if (!c) continue; // another worker took it
     try { await postPublicReply(c.organizationId, c, c.reply); }
-    catch (e) { c.status = "failed"; c.error = e.message; }
+    catch (e) { c.status = "failed"; c.error = `Reply under the comment failed: ${metaProblem(e)}`; }
     await c.save();
   }
 }
@@ -364,4 +405,4 @@ async function report(org, comment, by, reason) {
   return comment.save();
 }
 
-module.exports = { productInCaption, syncRecent, dmText, languageOf, productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };
+module.exports = { metaProblem, dmWanted, openDraft, productInCaption, syncRecent, dmText, languageOf, productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };

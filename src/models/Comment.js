@@ -26,7 +26,11 @@ const commentSchema = new Schema(
     status: { type: String, default: "new" },
     note: { type: String, default: "" }, // why the engine did what it did
 
+    postText: { type: String, default: "" }, // the start of the post's own text, shown with the comment
+    productName: { type: String, default: "" }, // the product the reply is about (from the comment, the post or its text)
+
     reply: { type: String, default: "" }, // public reply text
+    replyId: { type: String, default: "" }, // Meta's id of the posted reply (under the comment: /{comment-id}/comments)
     replySendAt: { type: Date, default: null },
     replySentAt: { type: Date, default: null },
     dmSent: { type: Boolean, default: false },

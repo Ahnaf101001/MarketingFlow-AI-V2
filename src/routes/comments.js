@@ -37,7 +37,9 @@ router.post("/:id/reply", handle(async (req, res) => {
   const c = await findComment(req);
   const text = String(req.body.text || c.reply || "").trim();
   if (!text) throw fail(400, "Write a reply");
-  await engine.postPublicReply(req.org, c, text);
+  // Meta's refusal stays on the comment (shown in #comments) as well as in the answer
+  try { await engine.postPublicReply(req.org, c, text); }
+  catch (e) { c.error = `Reply under the comment failed: ${engine.metaProblem(e)}`; c.status = "failed"; await c.save(); throw e; }
   await c.save();
   res.json(c);
 }));
@@ -45,7 +47,8 @@ router.post("/:id/reply", handle(async (req, res) => {
 router.post("/:id/dm", handle(async (req, res) => {
   const c = await findComment(req);
   if (c.dmSent) throw fail(400, "A message was already sent for this comment (Facebook allows one)");
-  await engine.sendDm(req.org, c);
+  try { await engine.sendDm(req.org, c); }
+  catch (e) { c.error = `Private message failed: ${engine.metaProblem(e)}`; await c.save(); throw e; }
   await c.save();
   res.json(c);
 }));

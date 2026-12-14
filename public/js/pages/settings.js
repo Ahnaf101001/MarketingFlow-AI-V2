@@ -69,8 +69,8 @@ async function draw(root) {
       ${advanced(`<div class="f2"><div><label>How the AI talks</label><select name="tone">${options([["friendly", "Friendly"], ["professional", "Professional"], ["formal", "Formal"]], s.ai.tone)}</select></div>
         <div><label>Hand the chat to you when the AI is less sure than (%)</label><input type="number" name="handoffBelow" min="0" max="100" value="${s.ai.handoffBelow}"></div></div>
         <div><label>Message when the AI hands the chat to you</label><input name="handoffMessage" value="${esc(s.ai.handoffMessage)}"></div>`)}`,
-    comments: `<div>${toggle("sendDm", s.comments.sendDm, "Message buyers privately", "People who ask about price, stock or ordering get a Messenger message")}
-      ${toggle("autoReply", s.comments.autoReply, "Reply under the comment", "A short public reply with your real prices")}
+    comments: `<div>${toggle("sendDm", s.comments.sendDm, "Message buyers privately", "One Messenger message when a commenter wants to order or asks for inbox / DM. Price and stock questions are answered under the comment")}
+      ${toggle("autoReply", s.comments.autoReply, "Reply under the comment", "A short public reply right under the comment: the product, its real price and stock")}
       ${toggle("needApproval", s.comments.needApproval, "Let me approve public replies first", "Replies wait in Comments until you press Approve")}
       ${toggle("hideSpam", s.comments.hideSpam, "Hide spam", "Comments with links or blocked words are hidden on Facebook")}</div>
       <p class="small muted">Complaints ("fake", "refund", "পাইনি"…) are never answered by the AI. They wait for you in Comments.</p>

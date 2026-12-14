@@ -43,6 +43,7 @@ const recommend = require("./recommend");
 const flow = require("./orderFlow");
 const shortCache = require("../lib/shortCache");
 const { sha256 } = require("../lib/crypto");
+const { CATEGORIES: MAIN_CATEGORIES } = require("../data/productCategories");
 
 const CONFIRM_WORDS = /^(confirm(ed)?|yes|yeah|yep|ok(ay)?|done|sure|হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|কনফার্ম|ওকে|ji|hae|ha)$/i;
 const CHANGE_WORDS = /^(change|edit|বদল|পরিবর্তন)/i;
@@ -508,16 +509,30 @@ async function sendOrderText(org, conv, text, meta, buttons = []) {
 // The draft is complete: Confirm / Change. An item that needs an option or more stock is asked about first.
 // Returns true when it sent something.
 // via "model": the item and the details came from the model's draft this turn (the words still come from the rules)
-async function askNext(org, conv, settings, products, draft, lang, { started = false, got = false, remind = false, via = "rules" } = {}) {
+async function askNext(org, conv, settings, products, draft, lang, { started = false, got = false, remind = false, via = "rules", review = false } = {}) {
   const missing = draftMissing(draft);
   const option = (draft.items || []).find((i) => !i.variantId && i.variantCount > 1);
-  if (option) { await sendOrderText(org, conv, flow.unrepeat(conv, flow.optionText(option, lang), { lang }), { intent: "order", via }, optionButtons(draft, products)); return true; }
+  // anything still open (an option, more stock, a detail): the order is not waiting for Confirm any more. Another product
+  // chosen while one waited for Confirm kept "waiting for Confirm" in the sidebar while its option was still asked.
+  if (conv.draft?.status === "awaiting_confirm" && (missing.length || option || (draft.items || []).some((i) => (i.available ?? 0) < i.qty))) {
+    conv.draft = { ...conv.draft, status: "collecting" }; conv.markModified("draft");
+  }
+  // details that just came in are thanked for first ("Dhonnobad, peyechi ✅"), then the option is asked
+  if (option) { await sendOrderText(org, conv, flow.unrepeat(conv, [got ? flow.progressText([], lang, true) : "", flow.optionText(option, lang)].filter(Boolean).join(" "), { lang }), { intent: "order", via }, optionButtons(draft, products)); return true; }
   const short = (draft.items || []).find((i) => (i.available ?? 0) < i.qty);
   if (short) { await sendOrderText(org, conv, flow.unrepeat(conv, flow.stockText(short, lang), { lang }), { intent: "order", via }); return true; }
   if (!missing.length) {
     conv.draft = { ...draft, status: "awaiting_confirm" }; conv.markModified("draft");
+    const card = flow.summaryText(draft, draftTotal(draft), lang);
+    // the same card as the last one sent (nothing changed since): one line instead, with the buttons (a chat once got the
+    // same summary card three times for three different questions)
+    const lastCard = [...(conv.messages || [])].reverse().find((m) => m.from === "ai" && /^🧾/u.test(String(m.text || "")));
+    if (!review && lastCard && lastCard.text === card) {
+      await sendOrderText(org, conv, flow.unrepeat(conv, flow.pendingText(conv.draft, [], lang), { lang }), { intent: "order", via }, BUTTONS);
+      return true;
+    }
     await sendOrderText(org, conv, flow.summaryLead(lang), { intent: "order", via });
-    await messenger.reply(org, conv, "ai", flow.summaryText(draft, draftTotal(draft), lang), BUTTONS);
+    await messenger.reply(org, conv, "ai", card, BUTTONS);
     return true;
   }
   const text = started ? flow.startedText(draft, settings.zones, missing, lang) : remind ? flow.reminderText(draft, missing, lang) : flow.progressText(missing, lang, got);
@@ -601,6 +616,63 @@ async function orderTurn(org, settings, conv, words, d, history) {
   return askNext(org, conv, settings, all, draft, lang, { started: true });
 }
 
+// The order being put together is dropped: the items go, the customer's details stay (for a next order), its cart is
+// closed so no "you left something in your cart" message follows, and the inbox sidebar shows no order any more
+async function dropDraft(org, conv, d) {
+  conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: (d.version || 0) + 1, items: [], status: "collecting" };
+  conv.markModified("draft");
+  messenger.addMessage(conv, "system", `Order draft cancelled by the customer (${flow.itemsShort(d)})`);
+  await Cart.updateMany({ organizationId: org, conversationId: conv._id, status: "open" }, { status: "cancelled", lastActiveAt: new Date() });
+}
+
+// A message while an order is being put together (collecting, or waiting for Confirm). Returns true when it answered.
+//   - "cancel" / "bad din" / "order ta lagbe na" -> the draft is dropped; "notun kore order korbo" / "batil, KS 25 2 ta
+//     nibo" -> dropped, and the new order starts at once
+//   - waiting for Confirm and "Ami 10 ta KS 32 Kitchen Scale order korte chai" -> the order by rules (that item instead)
+//   - a question about products, a category, a price or stock ("R o kiki product ase? Gaming product ase ki na?") -> the
+//     answer from the database first, then ONE line about the open order (never the whole summary card again)
+// Anything else goes on as before (the details they send, a question the rules can't answer: the model).
+async function draftTurn(org, settings, conv, words, d, adFresh) {
+  const t = String(words || "").trim();
+  if (!t) return false;
+  const lang = flow.chatLanguage(conv, t, writtenIn);
+  if (flow.cancelsDraft(t)) {
+    const again = flow.restarts(t) || flow.wantsToOrder(flow.afterCancel(t));
+    await dropDraft(org, conv, d);
+    await sendOrderText(org, conv, flow.cancelledText(d, lang, again), { intent: "cancel" });
+    if (again) {
+      const rest = flow.afterCancel(t);
+      if (!(await orderTurn(org, settings, conv, flow.wantsToOrder(rest) ? rest : `${rest} order`, conv.draft, null))) await sendOrderText(org, conv, flow.whichProductText((await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).map(flow.plain), lang, null, []), { intent: "order" });
+    }
+    return true;
+  }
+  // a new order while one waits for Confirm: the rules take it (that product instead, or the same one again)
+  if (d.status === "awaiting_confirm" && !adFresh && flow.wantsToOrder(t) && (await orderTurn(org, settings, conv, t, d, null))) return true;
+  // the details for the order ("Amar nam …, phone 017…, thikana: …"): kept by rules, then what comes next. The model took
+  // 18 s for this and then asked the open option again without a word about the details.
+  if (d.status === "collecting" && !/[?？]/.test(t) && !flow.wantsToOrder(t)) {
+    const all = (await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).map(flow.plain);
+    const got = flow.detailsIn(t, all.flatMap((x) => [x.name, x.nameBn]));
+    if (got.phone || (got.name && got.address)) {
+      const draft = updateDraft(conv, settings, all, got);
+      await saveCart(org, conv, draft);
+      return askNext(org, conv, settings, all, draft, lang, { got: true });
+    }
+  }
+  // an order, a quantity, details or a yes/no: not a question for the rules below
+  if (flow.wantsToOrder(t) || flow.quantityIn(t) !== null || /^\s*[\d০-৯]{1,3}\s*$/.test(t) || flow.detailsIn(t).phone) return false;
+  const q = (await mainCategoryAnswer(org, t)) || (await catalogAnswer(org, t)) || (await directAnswer(org, settings, t, { items: [] }));
+  if (!q || q.partial) return false;
+  // a product question that also asks about delivery / payment / returns: the model answers the whole of it
+  if (q.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(t))) return false;
+  gateway.ruleAnswer(org, "support.reply");
+  const pending = flow.pendingText(d, draftMissing(d), lang);
+  const m = await messenger.reply(org, conv, "ai", pending ? `${q.text}\n\n${pending}` : q.text, d.status === "awaiting_confirm" ? BUTTONS : []);
+  m.meta = { via: "database", intent: q.intent, confidence: 100 };
+  conv.slaDueAt = null;
+  return true;
+}
+
 // Main entry: the customer's message is already added to conv.messages. Caller saves conv.
 // options = { images: [photo links / data URLs] } when the customer sent photos
 async function handleCustomerMessage(org, conv, text, options = {}) {
@@ -627,7 +699,11 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   }
   if (!settings.ai.enabled || conv.aiPaused || settings.blocked) return support.watchUnanswered(org, conv); // blocked = suspended / plan ended
 
-  const d = conv.draft || { items: [], status: "collecting" };
+  // A placed order keeps its items in conv.draft for the record, but nothing is in progress any more: its items counted as
+  // "an order in progress", so "kiki product ase?" skipped every rule answer and the model re-sent the old summary card
+  // (three times, in a real chat). Only a draft that is still collecting or waiting for Confirm is an order in progress.
+  const kept = conv.draft || { items: [], status: "collecting" };
+  const d = kept.status === "placed" ? { ...kept, items: [] } : kept;
   const plain = String(text || "").replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim(); // drop emoji and dots
   let ownWords = ATTACHMENT_ONLY.test(String(text || "").trim()) ? "" : String(text || ""); // what the customer said (not our note about an attachment)
 
@@ -680,6 +756,8 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   // The customer came from an ad (in the last day): find the product it shows, so "Price?" gets a real answer
   const ad = conv.adContext;
   const adFresh = ad && !ad.used && Date.now() - new Date(ad.at).getTime() < 24 * 3600e3;
+  // An order being put together (collecting, or waiting for Confirm): the customer's own question comes first
+  if ((d.items || []).length && ["collecting", "awaiting_confirm"].includes(d.status) && (await draftTurn(org, settings, conv, ownWords, d, adFresh))) return;
   // Only a greeting ("hi", "Assalamu Alaikum", "হাই"): answered at once, without a model (a shop's own quick answer wins)
   if (!adFresh && d.status !== "awaiting_confirm" && isGreeting(ownWords) && !(await support.cannedAnswer(org, ownWords))) {
     gateway.ruleAnswer(org, "support.reply");
@@ -707,7 +785,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     if (!adFresh && (await orderTurn(org, settings, conv, ownWords, d, null))) return;
     const empty = !(d.items || []).length;
     if (empty && (await photoAnswer(org, conv, ownWords))) return;
-    const direct =(empty && (await priceListAnswer(org, conv, ownWords))) || (await directAnswer(org, settings, ownWords, d)) || (empty && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
+    const direct =(empty && (await priceListAnswer(org, conv, ownWords))) || (empty && (await mainCategoryAnswer(org, ownWords))) || (await directAnswer(org, settings, ownWords, d)) || (empty && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
     // "Queen Abaya er size ki ki ache ar Dhaka er baire delivery charge koto?": the product part from the database, the
     // delivery / payment / returns part from the shop's approved fact. No fact for that part: the model answers it all.
     if (direct?.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(ownWords))) {
@@ -781,14 +859,25 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (d.status === "awaiting_confirm" && answer.intent === "confirm" && !draftMissing(d).length) return confirmOrder(org, conv, settings);
 
   // A new order after one was already placed starts from an empty item list (customer details are kept)
+  const wasWaiting = d.status === "awaiting_confirm";
   if (d.status === "placed") conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" };
-  else if (d.status === "awaiting_confirm") conv.draft = { ...d, status: "collecting" };
+  else if (wasWaiting) conv.draft = { ...d, status: "collecting" };
   const before = { ...(conv.draft || {}) }, keptItems = (before.items || []).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty }));
   // the details the customer wrote count even when the model missed them (a valid phone, a district, "nam: …")
   let draft = updateDraft(conv, settings, products, { ...(answer.draft || {}), ...flow.detailsIn(ownWords, products.flatMap((x) => [x.name, x.nameBn])) });
-  // the model may not change the items when the customer named no product and no quantity this turn
-  if (keptItems.length && !namedProducts(products.map(flow.plain), normalizeText(ownWords)).length && flow.quantityIn(ownWords) === null) draft = updateDraft(conv, settings, products, { items: keptItems });
+  // The model may only change the items when the customer asked for something this turn: a product name, a quantity
+  // ("10 ta", or only "2" after "koyta?"), or order words. After an order was placed the model re-created it from the chat
+  // history for "kiki product ase? Gaming product ase?" (its summary card came three times).
+  const asksItems = namedProducts(products.map(flow.plain), normalizeText(ownWords)).length > 0 || flow.wantsToOrder(ownWords) || flow.quantityIn(ownWords) !== null || /^\s*[\d০-৯]{1,3}\s*$/.test(ownWords);
+  if (!asksItems) {
+    if (keptItems.length) draft = updateDraft(conv, settings, products, { items: keptItems });
+    else if ((draft.items || []).length) { draft = { ...draft, items: [] }; conv.draft = draft; conv.markModified("draft"); }
+  }
   const gotDetails = flow.CUSTOMER_FIELDS.some((f) => draft[f] && draft[f] !== before[f]);
+  // Waiting for Confirm and nothing changed this turn: it stays waiting, the answer gets one line about it (the same
+  // summary card is never sent again, unless the customer asks to see it)
+  const sameItems = (x) => JSON.stringify((x.items || []).map((i) => [String(i.productId), String(i.variantId || ""), i.qty]));
+  const stillWaiting = wasWaiting && sameItems(draft) === sameItems(before) && flow.CUSTOMER_FIELDS.every((f) => (draft[f] || "") === (before[f] || "")) && !flow.wantsReview(ownWords);
   // Returning customer: once they want something, fill in the details from their last order
   if (history.known && draft.items?.length && (!draft.name || !draft.phone || !draft.address)) {
     const k = history.known;
@@ -816,18 +905,23 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   // Face Shield order kore dekha?" four times and never asked for the name, phone and address). Complete -> the summary
   // with Confirm / Change. A real question in the middle of an order keeps the model's answer, then the ask.
   const lang = flow.chatLanguage(conv, ownWords, writtenIn);
-  if ((draft.items || []).length && conv.draft.status === "collecting") {
+  if (stillWaiting) {
+    conv.draft = { ...draft, status: "awaiting_confirm" }; conv.markModified("draft");
+    const pending = flow.pendingText(conv.draft, [], lang);
+    // the model's "here is your summary 👇" without a card would be wrong: then only the line about the order
+    answer.reply = ["order", "confirm", "change"].includes(answer.intent) || /summary|summery|সামারি|niche dilam|নিচে দিলাম|below/i.test(answer.reply || "") ? pending : `${answer.reply}\n\n${pending}`;
+  } else if ((draft.items || []).length && conv.draft.status === "collecting") {
     const missing = draftMissing(draft);
     const customerOnly = missing.every((m) => flow.CUSTOMER_FIELDS.includes(m));
     const question = !gotDetails && answer.intent === "question" && /\?|কি|কী|কত|কবে|কোথায়|\b(?:koto|ki|kobe|kothay|keno|how|what|when|where|which|why|can|do you|is it|are)\b/i.test(ownWords);
     if (!missing.length || !customerOnly || !question) {
-      if (await askNext(org, conv, settings, products.map(flow.plain), draft, lang, { got: gotDetails, via: "model" })) return;
+      if (await askNext(org, conv, settings, products.map(flow.plain), draft, lang, { got: gotDetails, via: "model", review: flow.wantsReview(ownWords) })) return;
     }
     const ask = flow.askFor(missing, lang);
     if (ask && answer.reply && !answer.reply.includes(ask)) answer.reply = `${answer.reply}\n\n${ask}`;
   }
   answer.reply = flow.unrepeat(conv, flow.politeAddress(namePrice(answer.reply, ownWords, products), conv, ownWords), { draft, missing: draftMissing(draft), lang });
-  const sent = await messenger.reply(org, conv, "ai", answer.reply || settings.ai.handoffMessage, optionButtons(draft, products));
+  const sent = await messenger.reply(org, conv, "ai", answer.reply || settings.ai.handoffMessage, stillWaiting ? BUTTONS : optionButtons(draft, products));
   sent.meta = { intent: answer.intent, confidence: answer.confidence, sources: answer.sourceIds || [], via: "model" };
   conv.slaDueAt = null;
   if (cacheKey && answer.intent === "question" && Number(answer.confidence) >= 80 && !draft.items?.length && !history.orders.length && !history.known && !(answer.photos || []).length && answer.reply && !PHOTO_PROMISE.test(answer.reply)) await gateway.cacheSet(org, cacheKey, { reply: answer.reply, intent: answer.intent, confidence: answer.confidence, sources: answer.sourceIds || [] }, 6 * 3600, ["support", "products", "knowledge"]);
@@ -1243,6 +1337,88 @@ async function catalogAnswer(org, words, prices = false) {
   const more = rest > 0 ? `\n${{ en: `…and ${rest} more.`, banglish: `…aro ${rest} ta ache.`, bn: `…আরও ${rest}টি আছে।` }[lang]}` : "";
   const text = `${hello}${head[lang]}\n${lines.join("\n")}${more}\n${ask[lang]}`;
   return { text, intent: prices ? "price" : "catalogue", productIds: shown.map((p) => p._id) };
+}
+
+/* ---------- "Gaming product ase ki na?": one of the 20 main categories ---------- */
+// The words customers use for a main category (src/data/productCategories.js), besides its own name. Only clear words:
+// "phone" or "bag" alone would also be "phone number" or a part of a product name.
+const MAIN_CATEGORY_WORDS = {
+  electronics: ["electronics", "electronic", "gadget", "gadgets", "ইলেকট্রনিক্স", "গ্যাজেট"],
+  fashion: ["fashion", "clothing", "clothes", "dress", "dresses", "kapor", "jama", "পোশাক", "জামা", "কাপড়"],
+  home: ["furniture", "home decor", "ফার্নিচার"],
+  kitchen: ["kitchen", "kichen", "রান্নাঘর", "কিচেন"],
+  beauty: ["beauty", "cosmetics", "cosmetic", "makeup", "skincare", "বিউটি", "কসমেটিক্স"],
+  health: ["health", "medical", "healthcare", "হেলথ", "মেডিকেল", "স্বাস্থ্য"],
+  groceries: ["grocery", "groceries", "food", "খাবার", "মুদি"],
+  baby: ["baby", "kids", "children", "বেবি", "শিশু", "বাচ্চা", "বাচ্চাদের"],
+  sports: ["sports", "sport", "fitness", "gym", "স্পোর্টস", "খেলাধুলা"],
+  automotive: ["automotive", "car accessories", "bike accessories", "hardware"],
+  gaming: ["gaming", "game", "games", "gamer", "console", "consoles", "playstation", "ps5", "ps4", "xbox", "nintendo", "গেমিং", "গেম"],
+  books: ["book", "books", "boi", "বই"],
+  office: ["stationery", "stationary", "office", "স্টেশনারি"],
+  pets: ["pet", "pets", "পোষা প্রাণী"],
+  jewelry: ["jewelry", "jewellery", "gohona", "watch", "watches", "গহনা", "ঘড়ি"],
+  luggage: ["luggage", "travel", "লাগেজ"],
+  crafts: ["craft", "crafts", "art supplies"],
+  music: ["music", "musical", "instrument", "instruments", "guitar", "মিউজিক"],
+  digital: ["software", "digital", "online course"],
+  b2b: ["b2b", "industrial", "laboratory", "lab supplies", "ল্যাব"],
+};
+// "ase / ache / available / kono / any / ki na / do you have": asks if they have some
+const HAVE_ASK = /\b(?:ase|ashe|ache|achhe|available|have|has|sell|sells|pawa|paowa|kono|any|kina|ki ki|kiki|kon kon)\b|\bki na\b|আছে|পাওয়া|পাওয়া|কোনো|কোন|কি কি|কী কী|বিক্রি/i;
+const pad = (s) => ` ${normalizeText(s).trim()} `;
+function askedMainCategories(t) {
+  const said = pad(t);
+  return MAIN_CATEGORIES.filter((c) => [c.name, ...(MAIN_CATEGORY_WORDS[c.key] || [])].some((w) => { const n = normalizeText(w).trim(); return n.length > 1 && said.includes(` ${n} `); }));
+}
+const inStockNow = (p) => p.alwaysAvailable || (p.variants || []).some((v) => (v.available ?? 0) > 0);
+async function mainCategoryAnswer(org, words) {
+  const t = String(words || "").trim();
+  if (!t || t.length > 160) return null;
+  const asked = askedMainCategories(t), browse = CATALOG_ASK.test(t);
+  if (!asked.length && !browse) return null;
+  if (asked.length && !HAVE_ASK.test(t) && !browse) return null; // "kitchen scale er dam?" is about a product
+  const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).select("name nameBn price variants offer alwaysAvailable mainCategory updatedAt").sort({ updatedAt: -1 }).lean();
+  const open = all.filter((p) => inStockNow(p) && flow.priceText(p));
+  // nothing to show, or a product's full name is written ("KS 32 Kitchen Scale ase?"): that product's own answer. Only the
+  // full name: in a small shop "kitchen" alone is a word of one product's name, yet "Kitchen er ki ki product?" asks the category
+  if (!open.length || all.some((p) => [p.name, p.nameBn].filter(Boolean).some((n) => normalizeText(n).trim().length > 2 && pad(t).includes(pad(n))))) return null;
+  const lang = flow.languageOf(t, writtenIn);
+  const L = ["en", "banglish", "bn"].includes(lang) ? lang : "bn";
+  const counts = new Map();
+  for (const p of open) if (p.mainCategory) counts.set(p.mainCategory, (counts.get(p.mainCategory) || 0) + 1);
+  const unsorted = open.filter((p) => !p.mainCategory).length;
+  const row = (p) => `• ${p.name}: ${flow.priceText(p)}`;
+  const ask = { en: "Which category or product would you like? Write its name and I'll send the price and details 😊", banglish: "Kon category ba product dekhte chan? Nam likhlei dam ar details janiye dibo 😊", bn: "কোন ক্যাটাগরি বা পণ্য দেখতে চান? নাম লিখলেই দাম আর বিস্তারিত জানিয়ে দেব 😊" }[L];
+  // the shop's own categories with how many products are in stock, and one product of each of the biggest (real prices)
+  const overview = () => {
+    const cats = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 8);
+    const n = (k) => ({ en: `${k} product${k === 1 ? "" : "s"}`, banglish: `${k} ta product`, bn: `${k}টি পণ্য` }[L]);
+    const picks = cats.slice(0, 5).map(([c]) => open.find((p) => p.mainCategory === c)).filter(Boolean);
+    const text = [{ en: "What we do have in stock:", banglish: "Amader kache ja ache (stock e):", bn: "আমাদের কাছে যা আছে (স্টকে):" }[L], ...cats.map(([c, k]) => `• ${c}: ${n(k)}`),
+      picks.length ? `\n${{ en: "A few of them:", banglish: "Kichu product:", bn: "কিছু পণ্য:" }[L]}` : "", ...picks.map(row)].filter(Boolean).join("\n");
+    return { text, ids: picks.map((p) => String(p._id)) };
+  };
+  if (asked.length) {
+    const label = asked.map((c) => c.name).join(" / ");
+    const words = asked.flatMap((c) => [c.name, ...(MAIN_CATEGORY_WORDS[c.key] || [])]).map((w) => normalizeText(w).trim()).filter((w) => w.length > 2);
+    // sorted into that category, or not sorted yet and named like it ("Gaming Mouse")
+    const hits = open.filter((p) => asked.some((c) => c.name === p.mainCategory) || (!p.mainCategory && words.some((w) => pad(p.name).includes(` ${w} `))));
+    if (hits.length) {
+      const head = { en: `Yes, we have ${hits.length} ${label} product${hits.length === 1 ? "" : "s"} in stock:`, banglish: `Ji, amader ${label} e ${hits.length} ta product stock e ache:`, bn: `জি, আমাদের ${label} ক্যাটাগরিতে ${hits.length}টি পণ্য স্টকে আছে:` }[L];
+      const more = hits.length > 8 ? { en: `…and ${hits.length - 8} more.`, banglish: `…aro ${hits.length - 8} ta ache.`, bn: `…আরও ${hits.length - 8}টি আছে।` }[L] : "";
+      return { text: [head, ...hits.slice(0, 8).map(row), more, ask].filter(Boolean).join("\n"), intent: "catalogue", productIds: hits.slice(0, 8).map((p) => String(p._id)) };
+    }
+    // "none" only when we can be sure: products not sorted into categories yet might be of that kind
+    if (unsorted > open.length * 0.1) return null;
+    const none = { en: `Sorry, we don't have any ${label} products right now 🙏`, banglish: `Dukkhito, amader kache ekhon kono ${label} product nei 🙏`, bn: `দুঃখিত, আমাদের কাছে এখন কোনো ${label} পণ্য নেই 🙏` }[L];
+    const o = overview();
+    return { text: [none, "", o.text, "", ask].join("\n"), intent: "catalogue", productIds: o.ids };
+  }
+  // "kiki product ase?" in a big shop (more than a list holds, in several categories): the categories, not 40 rows
+  if (open.length <= LIST_MAX || counts.size < 2 || CATALOG_NOT.test(t)) return null; // a small shop: catalogAnswer lists them all
+  const o = overview();
+  return { text: [o.text, "", ask].join("\n"), intent: "catalogue", productIds: o.ids };
 }
 
 // "৩০০০ টাকার মধ্যে কী আছে?": the rule-based recommendations, word for word from the catalogue (FR-COM-SA-01)
