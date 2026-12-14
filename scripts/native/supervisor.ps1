@@ -4,6 +4,7 @@
 #   2. every service whose launcher is not running is started (redis, n8n, web, worker, ngrok; launch.js restarts a
 #      crashed service by itself within seconds)
 #   3. a service that runs but fails its health check 3 runs in a row (after its start-up grace time) is restarted
+#   4. the daily encrypted backup starts (scripts\native\backup.js) when the newest is older than a day
 # Runtime\run\pause (made by native-restart.ps1 -Pause) = do nothing. Log: Runtime\logs\supervisor.log
 . "$PSScriptRoot\common.ps1"
 
@@ -35,4 +36,14 @@ try {
     }
   }
   $fails | ConvertTo-Json | Set-Content -Path $stateFile -Encoding utf8
+
+  # 4. the daily encrypted backup (scripts\native\backup.js): when the newest is older than a day and none runs
+  $bdir = Get-MfBackupDir
+  $newest = Get-ChildItem -Path $bdir -Filter "db-*" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  $running = Test-Path (Join-Path $bdir ".backup.lock")
+  if (-not $running -and (-not $newest -or ((Get-Date) - $newest.LastWriteTime).TotalHours -ge 24)) {
+    $log = Join-Path $MfLogs "backup.log"
+    $id = Start-MfHidden "cmd.exe /c `"`"$MfNode`" `"$(Join-Path $MfRepo 'scripts\native\backup.js')`" due >> `"$log`" 2>&1`"" $MfRepo
+    Write-MfLog "backup: started (process $id)" -Quiet
+  }
 } finally { Remove-Item -Force -ErrorAction SilentlyContinue $lock }

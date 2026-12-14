@@ -120,4 +120,6 @@ const organizationSchema = new Schema(
   options
 );
 
+// the AI settings read on each chat message are kept a few seconds (lib/shortCache): a write clears them at once
+require("../lib/shortCache").clearOnWrite(organizationSchema, "org", (x) => { const id = x.getFilter ? x.getFilter()._id : x._id; return typeof id === "string" ? id : undefined; });
 module.exports = mongoose.model("Organization", organizationSchema);

@@ -1,5 +1,6 @@
 // Human handoff and support (SRS 9.5): who takes over, how fast, and what happens when nobody answers.
 // Everything here is rules; the AI only writes the summary the person reads.
+const shortCache = require("../lib/shortCache");
 const { Conversation, AgentAssignment, Membership, SlaPolicy, SupportTicket, Organization, CannedReply, AutoReplyRule, User } = require("../models");
 const { fail } = require("../lib/errors");
 const { notify } = require("../lib/notify");
@@ -148,9 +149,10 @@ function keywordHit(t, keywords = []) {
 async function cannedAnswer(org, text) {
   const t = normalizeText(text);
   if (t.length < 4) return null;
-  const rows = await CannedReply.find({ organizationId: org, active: true }).lean();
+  const rows = await shortCache.memo("canned", org, 15000, () => CannedReply.find({ organizationId: org, active: true }).lean());
   const hit = rows.find((r) => r.question && normalizeText(r.question) === t) || rows.find((r) => keywordHit(t, r.keywords));
-  if (hit) await CannedReply.updateOne({ _id: hit._id, organizationId: org }, { $inc: { uses: 1 } });
+  // the use count is not waited for (it is not part of the answer), and it does not clear the cache (no hook on $inc)
+  if (hit) CannedReply.collection.updateOne({ _id: hit._id, organizationId: org }, { $inc: { uses: 1 } }).catch(() => {});
   return hit || null;
 }
 

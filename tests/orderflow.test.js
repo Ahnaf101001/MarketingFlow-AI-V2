@@ -125,3 +125,41 @@ test("Facebook comment \"Price koto kore?\": a price question, answered in Bangl
   assert.match(comments.dmText({ fromName: "Ahnaf Khan" }, shield, "banglish"), /^Assalamu alaikum Ahnaf! 👋 .*Medical Face Shield er dam ৳792, stock e ache ✅ Koyta lagbe/);
   assert.match(comments.dmText({ fromName: "Ahnaf Khan" }, null, "en"), /which product/);
 });
+
+test("tone (14 Dec): 'apu' / 'bhai' / 'sir' only when the customer wrote it first; product names are kept", () => {
+  const conv = { messages: [{ from: "customer", text: "price koto?" }] };
+  assert.equal(flow.politeAddress("Ji apu, dam ৳1,485 😊", conv), "Ji, dam ৳1,485 😊");
+  assert.equal(flow.politeAddress("Hello bhai! Ki jante chan?", conv), "Hello! Ki jante chan?");
+  assert.equal(flow.politeAddress("আপু, দাম ৳৯০০।", conv), "দাম ৳৯০০।");
+  assert.equal(flow.politeAddress("Thank you, sir.", conv), "Thank you.");
+  assert.equal(flow.politeAddress("Ji apu, dam ৳1,485", { messages: [] }, "apu dam koto"), "Ji apu, dam ৳1,485");
+  assert.equal(flow.politeAddress("Apurbo Saree, Shirt size L", conv), "Apurbo Saree, Shirt size L");
+});
+
+test("speed (14 Dec): settings / quick answers kept a few seconds; a Mongoose query (thenable) runs once; copies are private", async () => {
+  const cache = require("../src/lib/shortCache");
+  let runs = 0;
+  const query = () => ({ then: (ok) => { runs++; if (runs > 1) throw new Error("Query was already executed"); ok({ ai: { enabled: true } }); } });
+  const a = await cache.memo("t-org", "o1", 1000, () => query());
+  a.ai.enabled = false; // a caller changes its copy
+  const b = await cache.memo("t-org", "o1", 1000, () => query());
+  assert.equal(runs, 1); assert.equal(b.ai.enabled, true);
+  cache.forget("t-org", "o1"); runs = 0;
+  assert.equal((await cache.memo("t-org", "o1", 1000, () => query())).ai.enabled, true);
+  await assert.rejects(cache.memo("t-org", "bad", 1000, () => Promise.reject(new Error("down"))));
+  assert.equal(await cache.memo("t-org", "bad", 1000, async () => 7), 7, "a failed read is not kept");
+});
+
+test("security (14 Dec): the try limit slides; 12 wrong codes before a window edge and more right after are not all allowed", async () => {
+  const { rateLimit } = require("../src/platform/queue");
+  const real = Date.now, edge = Math.ceil(real() / 900000) * 900000;
+  try {
+    Date.now = () => edge - 2000; // 2 s before a 15-minute edge (as in the 07:30:02 UTC regression run)
+    for (let i = 0; i < 12; i++) assert.equal((await rateLimit("t:mfa:u1", 12, 900)).ok, true, `try ${i + 1}`);
+    assert.equal((await rateLimit("t:mfa:u1", 12, 900)).ok, false, "13th try in the same window");
+    Date.now = () => edge + 2000; // a new window: the 12 earlier tries still count
+    assert.equal((await rateLimit("t:mfa:u1", 12, 900)).ok, false, "right after the edge, still locked");
+    Date.now = () => edge + 900000 + 2000; // a whole window later: free again
+    assert.equal((await rateLimit("t:mfa:u1", 12, 900)).ok, true);
+  } finally { Date.now = real; }
+});

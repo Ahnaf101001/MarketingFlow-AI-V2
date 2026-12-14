@@ -13,8 +13,10 @@ const SUBSCRIPTIONS = [
 ];
 
 async function registerWebhooks() {
-  if (!META.APP_ID || !META.APP_SECRET || !META.VERIFY_TOKEN) {
-    return console.log("ℹ️  Webhook auto-setup skipped: FB_APP_ID / FB_APP_SECRET / META_WEBHOOK_VERIFY_TOKEN missing");
+  const missing = [["FB_APP_ID", META.APP_ID], ["FB_APP_SECRET", META.APP_SECRET], ["META_WEBHOOK_VERIFY_TOKEN", META.VERIFY_TOKEN]].filter(([, v]) => !v).map(([k]) => k);
+  if (missing.length) {
+    // a shop that connects its own Meta app (Settings → Meta app) subscribes its Page itself; this is the shared app only
+    return console.log(`ℹ️  Webhook auto-setup of the shared Meta app skipped: ${missing.join(" / ")} not set (shops with their own Meta app are subscribed when they connect)`);
   }
   if (!PUBLIC_BASE_URL.startsWith("https://")) {
     return console.log("ℹ️  Webhook auto-setup skipped: PUBLIC_BASE_URL must be a public https address (tunnel or domain)");

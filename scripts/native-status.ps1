@@ -38,5 +38,9 @@ try {
   Show-Row "App checks" ([bool]$ready.ok) $parts
 } catch { Show-Row "App checks" $false "/api/ready did not answer" }
 
+$bk = Get-ChildItem -Path (Get-MfBackupDir) -Filter "db-*" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($bk) { $h = [math]::Round(((Get-Date) - $bk.LastWriteTime).TotalHours, 1); Show-Row "Backup" ($h -lt 36) "$($bk.Name)  ($h h ago, $([math]::Round($bk.Length / 1MB, 1)) MB)" }
+else { Show-Row "Backup" $false "none yet: node scripts\native\backup.js now" }
+
 Write-Host "`nLogs: $MfLogs   Restart: scripts\native-restart.ps1 [service|-All|-Stop|-Pause|-Resume]`n"
 exit 0

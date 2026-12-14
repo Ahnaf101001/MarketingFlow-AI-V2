@@ -41,6 +41,7 @@ const time = require("../lib/time");
 const gateway = require("../ai/gateway");
 const recommend = require("./recommend");
 const flow = require("./orderFlow");
+const shortCache = require("../lib/shortCache");
 const { sha256 } = require("../lib/crypto");
 
 const CONFIRM_WORDS = /^(confirm(ed)?|yes|yeah|yep|ok(ay)?|done|sure|হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|কনফার্ম|ওকে|ji|hae|ha)$/i;
@@ -85,7 +86,7 @@ function attachmentText(text, captions = [], products = []) {
 }
 
 async function aiSettings(org) {
-  const o = await Organization.findById(org).select("ai zones name suspended expiresAt graceDays support commerce returnPolicy").lean();
+  const o = await shortCache.memo("org", org, 15000, () => Organization.findById(org).select("ai zones name suspended expiresAt graceDays support commerce returnPolicy").lean());
   return { ...o, blocked: !!blockedReason(o), ai: { enabled: true, autoConfirm: true, tone: "friendly", handoffBelow: 60, knowledge: "", deliveryTime: "", handoffMessage: "", ...(o?.ai || {}) } };
 }
 
@@ -683,7 +684,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (!adFresh && d.status !== "awaiting_confirm" && isGreeting(ownWords) && !(await support.cannedAnswer(org, ownWords))) {
     gateway.ruleAnswer(org, "support.reply");
     const intro = !conv.messages.some((m) => m.from === "ai" || m.from === "agent") && settings.ai.introOn !== false;
-    const example = intro ? await Product.findOne({ organizationId: org, archived: { $ne: true } }).select("name").sort({ updatedAt: -1 }).lean() : null;
+    const example = intro ? await shortCache.memo("example", org, 60000, () => Product.findOne({ organizationId: org, archived: { $ne: true } }).select("name").sort({ updatedAt: -1 }).lean()) : null;
     const lang = greetingLanguage(ownWords);
     let introLine = intro ? fillIntro(introText(settings.ai, lang, SALAM.test(ownWords)), settings.name, example?.name) : "";
     if (intro && smallTalk(ownWords)) introLine = introLine.replace(/^([^!।.]*[!।.])\s*/, (all, a) => `${a} ${WELL[lang] || WELL.en}`);
@@ -809,7 +810,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (answer.parroted && (await answerFromKnowledge(org, conv, ownWords))) return;
   if (answer.needsHuman || (weak && (conv.failedAnswers || 0) === 0) || (conv.failedAnswers || 0) >= (settings.support?.failedAnswers ?? 2)) {
     conv.failedAnswers = 0;
-    return handToHuman(org, conv, answer.handoffReason || `AI was not sure (${answer.confidence ?? 0}%)`, answer.reply || settings.ai.handoffMessage);
+    return handToHuman(org, conv, answer.handoffReason || `AI was not sure (${answer.confidence ?? 0}%)`, flow.politeAddress(answer.reply, conv, ownWords) || settings.ai.handoffMessage);
   }
   // An order in progress: the rules say what comes next, in the customer's language (the model once wrote "10 ta Medical
   // Face Shield order kore dekha?" four times and never asked for the name, phone and address). Complete -> the summary
@@ -825,7 +826,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     const ask = flow.askFor(missing, lang);
     if (ask && answer.reply && !answer.reply.includes(ask)) answer.reply = `${answer.reply}\n\n${ask}`;
   }
-  answer.reply = flow.unrepeat(conv, namePrice(answer.reply, ownWords, products), { draft, missing: draftMissing(draft), lang });
+  answer.reply = flow.unrepeat(conv, flow.politeAddress(namePrice(answer.reply, ownWords, products), conv, ownWords), { draft, missing: draftMissing(draft), lang });
   const sent = await messenger.reply(org, conv, "ai", answer.reply || settings.ai.handoffMessage, optionButtons(draft, products));
   sent.meta = { intent: answer.intent, confidence: answer.confidence, sources: answer.sourceIds || [], via: "model" };
   conv.slaDueAt = null;

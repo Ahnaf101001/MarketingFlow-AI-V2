@@ -198,4 +198,18 @@ function unrepeat(conv, text, { draft = null, missing = [], lang = "bn" } = {}) 
 // Product rows as plain data with string ids (the database returns ObjectIds in some installs)
 const plain = (p) => ({ ...p, _id: String(p._id), variants: (p.variants || []).map((v) => ({ ...v, _id: String(v._id) })) });
 
-module.exports = { languageOf, wantsToOrder, ADDS, quantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };
+
+// "apu", "bhai", "sir" ... only when the customer wrote that word first (SRS tone rule: polite "apni", no guessing who
+// they are). The small model sometimes adds them anyway; this takes them out of a model reply, keeping the sentence.
+const ADDRESS = { apu: /apu|apa|আপু|আপা/, bhai: /bhai|vai|bhaiya|vaiya|ভাই|ভাইয়া/, sir: /sir|স্যার/, madam: /madam|maam|ma'am|ম্যাডাম/ };
+const ADDRESS_WORD = /(?<![\p{L}\p{M}])(?:apu|apa|bhai|vai|bhaiya|vaiya|sir|madam|maam|ma'am|আপু|আপা|ভাইয়া|ভাই|স্যার|ম্যাডাম)(?![\p{L}\p{M}])/giu;
+function politeAddress(text, conv, current = "") {
+  if (!text) return text;
+  const said = [current, ...(conv?.messages || []).filter((m) => m.from === "customer").map((m) => m.text)].join(" ").toLowerCase();
+  const allowed = (w) => Object.values(ADDRESS).some((re) => re.test(w.toLowerCase()) && new RegExp(`(?<![\\p{L}\\p{M}])(?:${re.source})(?![\\p{L}\\p{M}])`, "iu").test(said));
+  return String(text)
+    .replace(new RegExp(`[ ,]*${ADDRESS_WORD.source}`, "giu"), (m) => (allowed(m.replace(/^[ ,]+/, "")) ? m : ""))
+    .replace(/ +([!?.,।])/g, "$1").replace(/([!?.,।])\1+/g, "$1").replace(/^[ ,]+/gm, "").replace(/ {2,}/g, " ");
+}
+
+module.exports = { politeAddress, languageOf, wantsToOrder, ADDS, quantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };

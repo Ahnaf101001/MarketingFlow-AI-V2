@@ -25,6 +25,12 @@ $MfServices = [ordered]@{
   ngrok  = @{ Port = 4040; Health = "ngrok";                                 Grace = 60 }
 }
 
+function Get-MfBackupDir {
+  $d = "./backups"
+  if (Test-Path $envFile) { $v = (Select-String -Path $envFile -Pattern '^BACKUP_DIR=(.+)$' | Select-Object -Last 1).Matches.Groups[1].Value; if ($v) { $d = $v.Trim() } }
+  if ([System.IO.Path]::IsPathRooted($d)) { return $d } else { return [System.IO.Path]::GetFullPath((Join-Path $MfRepo $d)) }
+}
+
 function Write-MfLog([string]$Text, [switch]$Quiet) {
   $log = Join-Path $MfLogs "supervisor.log"
   if ((Test-Path $log) -and (Get-Item $log).Length -gt 2MB) { Move-Item -Force $log "$log.1" }

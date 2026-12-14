@@ -6,7 +6,7 @@ module.exports = {
   /* ---------- support ---------- */
   SlaPolicy: define("SlaPolicy", { name: req, priority: str("normal"), firstResponseMin: num(30), resolutionMin: num(1440), active: bool(true) }),
   AgentAssignment: define("AgentAssignment", { conversationId: req, userId: str(null), reason: str(), department: str(), priority: str("normal"), assignedAt: date, firstReplyAt: date, releasedAt: date, resolvedAt: date, slaDueAt: date, breached: bool(), escalatedTo: str(null), csat: num(null) }, { index: [{ conversationId: 1 }, { userId: 1, releasedAt: 1 }] }),
-  CannedReply: define("CannedReply", { title: req, keywords: list, question: str(), answer: req, intent: str(), active: bool(true), uses: num() }),
+  CannedReply: define("CannedReply", { title: req, keywords: list, question: str(), answer: req, intent: str(), active: bool(true), uses: num() }, { setup: (s) => require("../../lib/shortCache").clearOnWrite(s, "canned") }),
   AutoReplyRule: define("AutoReplyRule", { channel: str("*"), intent: str("*"), mode: str("auto"), threshold: num(60) }, { unique: [{ channel: 1, intent: 1 }] }),
 
   /* ---------- knowledge ---------- */

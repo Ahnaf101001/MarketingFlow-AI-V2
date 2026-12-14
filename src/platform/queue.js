@@ -88,22 +88,27 @@ async function schedule(queueName, job, repeat, data = {}) {
   setInterval(() => runJob(queueName, job, data).catch((e) => console.error(`job ${job}:`, e.message)), ms).unref?.();
 }
 
-// Counts calls in a time window. Returns { ok, left }
+// Counts calls in a sliding time window. Returns { ok, left }
+// Sliding, not fixed: with fixed 15-minute windows 12 wrong two-step codes just before :30 and 12 more just after were all
+// allowed (24 in a few seconds; the regression test hit it at 07:30:02 UTC). The count is this window's calls plus the
+// previous window's, weighted by how much of it still lies inside the last `seconds`.
+const slide = (now, n, prev, seconds) => ({ used: n + prev * (1 - ((now / 1000) % seconds) / seconds) });
 async function rateLimit(key, limit, seconds) {
   if (!limit) return { ok: true, left: Infinity };
   if (!redis) return memoryLimit(key, limit, seconds);
-  const k = `mf2:rl:${key}:${Math.floor(Date.now() / 1000 / seconds)}`;
-  const n = await redis.incr(k);
-  if (n === 1) await redis.expire(k, seconds + 5);
-  return { ok: n <= limit, left: Math.max(0, limit - n) };
+  const now = Date.now(), w = Math.floor(now / 1000 / seconds), k = `mf2:rl:${key}:${w}`;
+  const [[, n], , [, prev]] = await redis.multi().incr(k).expire(k, 2 * seconds + 5).get(`mf2:rl:${key}:${w - 1}`).exec();
+  const { used } = slide(now, Number(n), Number(prev) || 0, seconds);
+  return { ok: used <= limit, left: Math.max(0, Math.floor(limit - used)) };
 }
 const memory = new Map();
 function memoryLimit(key, limit, seconds) {
-  const k = `${key}:${Math.floor(Date.now() / 1000 / seconds)}`;
+  const now = Date.now(), w = Math.floor(now / 1000 / seconds), k = `${key}:${w}`;
   if (memory.size > 20000) memory.clear();
   const n = (memory.get(k) || 0) + 1;
   memory.set(k, n);
-  return { ok: n <= limit, left: Math.max(0, limit - n) };
+  const { used } = slide(now, n, memory.get(`${key}:${w - 1}`) || 0, seconds);
+  return { ok: used <= limit, left: Math.max(0, Math.floor(limit - used)) };
 }
 
 // Only one process runs fn for this key at a time. Returns null when another one is busy with it. The lock is renewed while

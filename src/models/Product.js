@@ -84,4 +84,5 @@ productSchema.pre("validate", function sortIntoCategory() {
   Object.assign(this, require("../services/productCategory").classify(this), { categorySource: "auto" });
 });
 
+require("../lib/shortCache").clearOnWrite(productSchema, "example"); // the intro's example product (agent.js)
 module.exports = mongoose.model("Product", productSchema);
