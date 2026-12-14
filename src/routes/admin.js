@@ -116,7 +116,7 @@ router.delete("/customers/:org", handle(async (req, res) => {
   for (const page of await SocialAccount.find({ organizationId: org._id }).select("+accessToken")) await disconnectPage(page);
   const users = await User.find({ organizationId: org._id }).select("_id").lean();
   await Session.deleteMany({ userId: { $in: users.map((u) => u._id) } });
-  const uploads = path.join(__dirname, "..", "..", "uploads");
+  const uploads = require("../config").UPLOADS_DIR;
   for (const m of await MediaAsset.find({ organizationId: org._id }).select("file").lean()) if (m.file) fs.promises.unlink(path.join(uploads, m.file)).catch(() => {});
   // every collection that has organizationId (products, orders, chats, comments, posts, media, users...)
   // …but not the audit log and the platform's own books (payments and invoices keep the customer's name)

@@ -11,11 +11,19 @@ const TABS = { needs_you: ["needs_human", "approval", "failed"], waiting: ["wait
 router.get("/", handle(async (req, res) => {
   const statuses = TABS[req.query.tab || "needs_you"];
   const q = { organizationId: req.org, ...(["comment", "mention"].includes(req.query.kind) ? { kind: req.query.kind === "mention" ? "mention" : { $ne: "mention" } } : {}), ...(statuses ? { status: { $in: statuses } } : {}) };
-  const [rows, needsYou] = await Promise.all([
+  const [rows, needsYou, replied] = await Promise.all([
     Comment.find(q).sort({ createdAt: -1 }).limit(200).lean(),
     Comment.countDocuments({ organizationId: req.org, status: { $in: TABS.needs_you } }),
+    Comment.countDocuments({ organizationId: req.org, status: "replied" }),
   ]);
-  res.json({ rows, needsYou });
+  res.json({ rows, needsYou, replied });
+}));
+
+// "Sync recent comments": comments on the Page's recent posts that the webhook did not bring (see services/comments.js)
+router.post("/sync", handle(async (req, res) => {
+  const r = await engine.syncRecent(req.org, { posts: Number(req.body.posts) || 10, hours: Number(req.body.hours) || 48 });
+  await audit(req.org, "comments.synced", { entity: "Comment", actor: req.user, summary: `${r.added} added, ${r.answered} answered, ${r.posts} posts` });
+  res.json(r);
 }));
 
 async function findComment(req) {

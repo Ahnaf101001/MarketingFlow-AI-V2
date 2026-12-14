@@ -4,7 +4,7 @@
 //   -> buying question: private Messenger reply (DM), and the chat continues with the AI agent
 //   -> public reply from a fixed template with your real prices, sent after a delay (or after you approve)
 //   -> complaints and negative comments: nothing is sent, the comment waits for you in "Needs you"
-const { Comment, Conversation, Product, Organization } = require("../models");
+const { Comment, Conversation, Product, Organization, SocialAccount } = require("../models");
 const { blockedReason } = require("./account");
 const { graph } = require("../lib/graph");
 const { decrypt } = require("../lib/crypto");
@@ -56,14 +56,46 @@ function productOf(comment, products) {
   return onPost.length === 1 ? onPost[0] : null; // a post with several products: the reply names none (the DM asks)
 }
 
+// No product named and none linked to the post: the post's own text ("Kitchen Scale KS 32 …" under a re-imported
+// "KS 32 Kitchen Scale"). Every word of one product's name must be in the start of the caption, the longest name wins,
+// a tie names none. The price always comes from the catalogue, never from the caption (FR-COM-AR-02).
+function productInCaption(caption, products) {
+  const words = new Set(normalizeText(String(caption || "").slice(0, 300)).split(" ").filter(Boolean));
+  const fits = products.map((p) => ({ p, n: normalizeText(p.name).split(" ").filter(Boolean) })).filter((x) => x.n.length && x.n.every((w) => words.has(w)));
+  if (!fits.length) return null;
+  const best = Math.max(...fits.map((x) => x.n.length)), top = fits.filter((x) => x.n.length === best);
+  return top.length === 1 ? top[0].p : null;
+}
+const captions = new Map(); // post id -> { text, until }: one Graph call per post per 10 minutes
+async function postCaption(org, comment) {
+  const id = String(comment.postId || "");
+  if (!id || /^sim/.test(id)) return "";
+  const hit = captions.get(id);
+  if (hit && hit.until > Date.now()) return hit.text;
+  const { token } = await pageToken(org, comment.pageId);
+  const r = await graph(`/${id}?fields=${comment.platform === "Instagram" ? "caption" : "message"}`, { token }).catch(() => ({}));
+  const text = String(r.message || r.caption || "");
+  if (captions.size > 500) captions.clear();
+  captions.set(id, { text, until: Date.now() + 600e3 });
+  return text;
+}
+async function findProduct(org, comment, products) {
+  return productOf(comment, products) || productInCaption(await postCaption(org, comment).catch(() => ""), products);
+}
+
 // Products whose name appears in the comment
 function mentionedProducts(text, products) {
   const t = normalizeText(text);
   return products.filter((p) => [p.name, p.nameBn].filter(Boolean).some((n) => normalizeText(n).split(" ").filter((w) => w.length > 2).some((w) => t.includes(` ${w} `))));
 }
 
-// Public reply templates: only facts from your database
-function templateReply(category, product, zones) {
+// The comment's own language: Bangla script, Banglish (Bangla in English letters) or English. "Price koto kore?" got an
+// answer in Bangla script before.
+const languageOf = (text) => require("./orderFlow").languageOf(text, require("./agent").writtenIn);
+
+// Public reply templates: only facts from your database (FR-COM-AR-02), in the comment's language
+function templateReply(category, product, zones, lang = "bn") {
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
   const prices = product ? [...new Set(product.variants.map((v) => priceOf(product, v)))].sort((a, b) => a - b) : [];
   const priceText = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices[prices.length - 1])}` : prices.length ? taka(prices[0]) : "";
   const has = (v) => product.alwaysAvailable || v.available > 0;
@@ -71,15 +103,40 @@ function templateReply(category, product, zones) {
   const inStock = product && product.variants.some(has);
   const inside = zones.find((z) => (z.districts || []).includes("Dhaka")) || zones[0];
   const outside = zones.find((z) => z.isDefault) || zones[zones.length - 1];
-  switch (category) {
-    case "price": return product ? `${product.name} এর দাম ${priceText}${activeOffer(product) ? ` (🏷️ ${offerLabel(activeOffer(product))} অফারে)` : ""}। বিস্তারিত ইনবক্সে পাঠিয়েছি ✅` : "দাম ও বিস্তারিত ইনবক্সে পাঠিয়েছি, চেক করুন ✅";
-    case "stock": return !product ? "বিস্তারিত ইনবক্সে পাঠিয়েছি ✅" : inStock ? `জি, ${product.name} স্টকে আছে ✅${sizes ? ` (${sizes})` : ""} অর্ডার করতে ইনবক্স চেক করুন।` : `দুঃখিত, ${product.name} এখন স্টকে নেই। ইনবক্সে অন্য অপশন জানাচ্ছি 🙏`;
-    case "size": return product && sizes ? `${product.name} পাওয়া যাচ্ছে: ${sizes}। ইনবক্সে বিস্তারিত পাঠিয়েছি ✅` : "সাইজ/কালারের বিস্তারিত ইনবক্সে পাঠিয়েছি ✅";
-    case "delivery": return `ডেলিভারি চার্জ: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}। ক্যাশ অন ডেলিভারি ✅`;
-    case "order": return "ধন্যবাদ! ইনবক্সে মেসেজ পাঠিয়েছি, সেখানে অর্ডারটি কনফার্ম করুন ✅";
-    case "praise": return "ধন্যবাদ ❤️";
-    default: return "";
-  }
+  const offer = product && activeOffer(product) ? { bn: ` (🏷️ ${offerLabel(activeOffer(product))} অফারে)`, banglish: ` (🏷️ ${offerLabel(activeOffer(product))} offer e)`, en: ` (🏷️ ${offerLabel(activeOffer(product))} offer)` }[L] : "";
+  // a price is never given for something that can't be bought now without saying so
+  const out = product && !inStock ? { bn: " (এখন স্টকে নেই)", banglish: " (ekhon stock e nei)", en: " (out of stock right now)" }[L] : "";
+  const T = {
+    price: product
+      ? { bn: `${product.name} এর দাম ${priceText}${offer}${out}। বিস্তারিত ইনবক্সে পাঠিয়েছি ✅`, banglish: `${product.name} er dam ${priceText}${offer}${out}. Details inbox e pathiyechi ✅`, en: `${product.name}: ${priceText}${offer}${out}. I've sent you the details in Messenger ✅` }
+      : { bn: "দাম ও বিস্তারিত ইনবক্সে পাঠিয়েছি, চেক করুন ✅", banglish: "Dam ar details inbox e pathiyechi, check korun please ✅", en: "I've sent the price and details to your inbox, please check ✅" },
+    stock: !product
+      ? { bn: "বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Details inbox e pathiyechi ✅", en: "I've sent the details to your inbox ✅" }
+      : inStock
+        ? { bn: `জি, ${product.name} স্টকে আছে ✅${sizes ? ` (${sizes})` : ""} অর্ডার করতে ইনবক্স চেক করুন।`, banglish: `Ji, ${product.name} stock e ache ✅${sizes ? ` (${sizes})` : ""} Order korte inbox check korun.`, en: `Yes, ${product.name} is in stock ✅${sizes ? ` (${sizes})` : ""} Please check your inbox to order.` }
+        : { bn: `দুঃখিত, ${product.name} এখন স্টকে নেই। ইনবক্সে অন্য অপশন জানাচ্ছি 🙏`, banglish: `Dukkhito, ${product.name} ekhon stock e nei. Inbox e onno option janacchi 🙏`, en: `Sorry, ${product.name} is out of stock right now. I've sent other options to your inbox 🙏` },
+    size: product && sizes
+      ? { bn: `${product.name} পাওয়া যাচ্ছে: ${sizes}। ইনবক্সে বিস্তারিত পাঠিয়েছি ✅`, banglish: `${product.name} pawa jacche: ${sizes}. Details inbox e pathiyechi ✅`, en: `${product.name} is available in: ${sizes}. Details are in your inbox ✅` }
+      : { bn: "সাইজ/কালারের বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Size/color er details inbox e pathiyechi ✅", en: "I've sent the size and colour details to your inbox ✅" },
+    delivery: { bn: `ডেলিভারি চার্জ: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}। ক্যাশ অন ডেলিভারি ✅`, banglish: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅`, en: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅` },
+    order: { bn: "ধন্যবাদ! ইনবক্সে মেসেজ পাঠিয়েছি, সেখানে অর্ডারটি কনফার্ম করুন ✅", banglish: "Dhonnobad! Inbox e message pathiyechi, okhane order ta confirm korun ✅", en: "Thank you! I've messaged you in your inbox, please confirm the order there ✅" },
+    praise: { bn: "ধন্যবাদ ❤️", banglish: "Dhonnobad ❤️", en: "Thank you ❤️" },
+  };
+  return T[category]?.[L] || "";
+}
+
+// The private message after a buying comment: the product's real price and stock when the post or the comment names
+// one, then how to order, in the comment's language
+function dmText(comment, product, lang = "bn") {
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  const first = String(comment.fromName || "").replace(/^@/, "").split(" ")[0];
+  const hello = { bn: `আসসালামু আলাইকুম${first ? ` ${first}` : ""}! 👋 আপনার কমেন্টের জন্য ধন্যবাদ।`, banglish: `Assalamu alaikum${first ? ` ${first}` : ""}! 👋 Comment er jonno dhonnobad.`, en: `Hi${first ? ` ${first}` : ""}! 👋 Thank you for your comment.` }[L];
+  if (!product) return `${hello} ${{ bn: "কোন পণ্য, সাইজ/কালার আর কয়টা লাগবে জানালে এখানেই অর্ডার রেডি করে দিচ্ছি।", banglish: "Kon product, size/color ar koyta lagbe janale ekhanei order ready kore dicchi.", en: "Tell me which product, size/colour and how many you'd like, and I'll get your order ready right here." }[L]}`;
+  const prices = [...new Set(product.variants.map((v) => priceOf(product, v)))].sort((a, b) => a - b);
+  const price = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices[prices.length - 1])}` : taka(prices[0] || 0);
+  const open = product.alwaysAvailable || product.variants.some((v) => v.available > 0);
+  if (!open) return `${hello} ${{ bn: `দুঃখিত, ${product.name} (${price}) এখন স্টকে নেই। অন্য কোনো পণ্য দেখাব?`, banglish: `Dukkhito, ${product.name} (${price}) ekhon stock e nei. Onno kono product dekhabo?`, en: `Sorry, ${product.name} (${price}) is out of stock right now. Shall I show you something else?` }[L]}`;
+  return `${hello} ${{ bn: `${product.name} এর দাম ${price}, স্টকে আছে ✅ কয়টি লাগবে জানালে এখানেই অর্ডার নিয়ে নিচ্ছি।`, banglish: `${product.name} er dam ${price}, stock e ache ✅ Koyta lagbe janale ekhanei order niye nicchi.`, en: `${product.name} is ${price} and in stock ✅ Tell me how many you'd like and I'll take your order right here.` }[L]}`;
 }
 
 const isSimulated = (c) => String(c.commentId).startsWith("sim_");
@@ -90,17 +147,18 @@ async function pageToken(org, pageId) {
 }
 
 // Private reply: Meta allows exactly one Messenger message per comment. It opens a chat in the inbox.
-async function sendDm(org, comment) {
+async function sendDm(org, comment, product) {
   if (comment.dmSent) return;
+  if (product === undefined) product = await findProduct(org, comment, await productsFor(org));
   // Meta allows ONE private reply per comment: a saved comment is claimed first, so a retried workflow step or a second
   // worker never sends it twice (released again when sending fails)
   const saved = comment._id && !comment.isNew;
   if (saved && !(await Comment.updateOne({ _id: comment._id, organizationId: org, dmSent: { $ne: true } }, { $set: { dmSent: true } })).modifiedCount) { comment.dmSent = true; return; }
-  try { await sendDmNow(org, comment); }
+  try { await sendDmNow(org, comment, product); }
   catch (e) { if (saved) await Comment.updateOne({ _id: comment._id, organizationId: org }, { $set: { dmSent: false } }).catch(() => {}); throw e; }
 }
-async function sendDmNow(org, comment) {
-  const text = `আসসালামু আলাইকুম ${String(comment.fromName).replace(/^@/, "").split(" ")[0]}! 👋 আপনার কমেন্টের জন্য ধন্যবাদ। কোন পণ্য, সাইজ/কালার আর কয়টা লাগবে জানালে এখানেই অর্ডার রেডি করে দিচ্ছি।`;
+async function sendDmNow(org, comment, product) {
+  const text = dmText(comment, product, languageOf(comment.message));
   let psid = `sim_comment_${comment.commentId}`;
   if (!isSimulated(comment)) {
     const { page, token } = await pageToken(org, comment.pageId);
@@ -112,6 +170,7 @@ async function sendDmNow(org, comment) {
     if (!conv) conv = new Conversation({ organizationId: org, psid, channel: isSimulated(comment) ? "Simulator" : comment.platform === "Instagram" ? "Instagram" : "Messenger", pageId: comment.pageId, customerName: comment.fromName });
     messenger.addMessage(conv, "customer", `(Comment on your post) ${comment.message}`);
     messenger.addMessage(conv, "ai", text);
+    if (product) conv.lastProductIds = [String(product._id)]; // "10 ta nibo" next is about this product
     conv.unread = (conv.unread || 0) + 1;
     await conv.save();
   });
@@ -181,13 +240,10 @@ async function newComment(org, { platform = "Facebook", pageId, commentId, postI
     return comment.save();
   }
 
-  // the private message and the product lookup at the same time
-  const [, products] = await Promise.all([
-    settings.sendDm && BUYING.includes(category) ? sendDm(org, comment).catch((e) => (comment.error = `DM failed: ${e.message}`)) : null,
-    productsFor(org),
-  ]);
-  const product = productOf(comment, products);
-  const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES) : "";
+  // the product first (the private message names its price), then the private message
+  const product = await findProduct(org, comment, await productsFor(org));
+  if (settings.sendDm && BUYING.includes(category)) await sendDm(org, comment, product).catch((e) => (comment.error = `DM failed: ${e.message}`));
+  const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message)) : "";
   if (!text) {
     comment.status = comment.dmSent ? "replied" : category === "other" ? "needs_human" : "ignored";
     if (category === "other") {
@@ -218,13 +274,14 @@ async function applyModel(org, comment, d) {
   const category = SAFE[d.intent];
   const o = await Organization.findById(org).select("comments zones").lean();
   const products = await productsFor(org);
-  const text = category ? templateReply(category, productOf(comment, products), o?.zones?.length ? o.zones : DEFAULT_ZONES) : "";
+  const product = await findProduct(org, comment, products);
+  const text = category ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message)) : "";
   comment.category = category || "other";
   comment.suggestion = text;
   const mode = await require("./support").replyMode(org, `${comment.platform} comment`, d.intent);
   const need = mode.threshold ?? 75;
   if (!text || confidence < need || mode.mode === "off") { comment.status = "needs_human"; await comment.save(); return { outcome: "needs_human", suggestion: text }; }
-  if (o?.comments?.sendDm !== false && BUYING.includes(category)) await sendDm(org, comment).catch((e) => (comment.error = `DM failed: ${e.message}`));
+  if (o?.comments?.sendDm !== false && BUYING.includes(category)) await sendDm(org, comment, product).catch((e) => (comment.error = `DM failed: ${e.message}`));
   comment.reply = text;
   if (mode.mode === "suggest" || o?.comments?.needApproval) comment.status = "approval";
   else { comment.status = "waiting"; comment.replySendAt = new Date(Date.now() + Math.max(0, Math.min(600, o?.comments?.delaySec ?? 30)) * 1000); }
@@ -257,6 +314,47 @@ async function sendWaitingReplies() {
   }
 }
 
+// "Sync recent comments": a comment Meta's webhook did not deliver (the app was off, the Page was not subscribed yet)
+// is fetched from the Page's recent posts. The Page is subscribed to its webhooks again on the way (messages, feed,
+// mention). A comment of the last `hours` that the Page has not answered goes through the engine like a new one;
+// one the Page already answered is saved as replied; older ones are left alone (no reply to a year-old comment).
+const SYNC_FIELDS = "messages,messaging_postbacks,message_echoes,messaging_referrals,feed,mention";
+const syncRecent = (org, options) => runTenant(org, () => syncRecentNow(org, options));
+async function syncRecentNow(org, { posts = 10, hours = 48 } = {}) {
+  const pages = await SocialAccount.find({ organizationId: org, platform: "Facebook" }).select("+accessToken").lean();
+  const out = { pages: 0, posts: 0, seen: 0, added: 0, answered: 0, alreadyAnswered: 0, tooOld: 0, known: 0, errors: [] };
+  for (const page of pages) {
+    if (!page.accessToken) continue;
+    const token = decrypt(page.accessToken);
+    out.pages++;
+    await graph(`/${page.accountId}/subscribed_apps`, { token, method: "POST", body: { subscribed_fields: SYNC_FIELDS } }).catch((e) => out.errors.push(`${page.accountName}: webhooks: ${e.message}`));
+    let list;
+    try { list = await graph(`/${page.accountId}/posts?fields=id&limit=${Math.min(25, posts)}`, { token }); }
+    catch (e) { out.errors.push(`${page.accountName}: ${e.message}`); continue; }
+    for (const post of list.data || []) {
+      out.posts++;
+      let rows;
+      try { rows = await graph(`/${post.id}/comments?filter=toplevel&order=reverse_chronological&limit=25&fields=id,message,from{id,name},created_time,comments.limit(25){from{id}}`, { token }); }
+      catch (e) { out.errors.push(`post ${post.id}: ${e.message}`); continue; }
+      for (const c of rows.data || []) {
+        if (!c.message || String(c.from?.id) === String(page.accountId)) continue; // the Page's own comment
+        out.seen++;
+        if (await Comment.exists({ organizationId: org, commentId: c.id })) { out.known++; continue; }
+        if (Date.now() - new Date(c.created_time).getTime() > hours * 3600e3) { out.tooOld++; continue; }
+        const input = { pageId: page.accountId, commentId: c.id, postId: post.id, fromName: c.from?.name, message: c.message };
+        if ((c.comments?.data || []).some((r) => String(r.from?.id) === String(page.accountId))) {
+          await Comment.create({ organizationId: org, platform: "Facebook", ...input, fromName: input.fromName || "Someone", message: String(c.message).slice(0, 2000), category: categorize(c.message).category, status: "replied", note: "already answered on Facebook (found by sync)" })
+            .then(() => { out.added++; out.alreadyAnswered++; }).catch((e) => { if (e.code !== 11000) throw e; });
+          continue;
+        }
+        const row = await newComment(org, input);
+        if (row) { out.added++; if (["waiting", "replied", "approval"].includes(row.status)) out.answered++; }
+      }
+    }
+  }
+  return out;
+}
+
 // Tell Facebook about a bad comment. Instagram has no such address: the person does it in the app.
 async function report(org, comment, by, reason) {
   if (!isSimulated(comment) && comment.platform === "Facebook") await graph(`/${comment.commentId}`, { token: (await pageToken(org, comment.pageId)).token, method: "POST", body: { is_hidden: true } }).catch((e) => (comment.error = e.message));
@@ -266,4 +364,4 @@ async function report(org, comment, by, reason) {
   return comment.save();
 }
 
-module.exports = { productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };
+module.exports = { productInCaption, syncRecent, dmText, languageOf, productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };

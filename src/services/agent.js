@@ -40,6 +40,7 @@ const { decrypt } = require("../lib/crypto");
 const time = require("../lib/time");
 const gateway = require("../ai/gateway");
 const recommend = require("./recommend");
+const flow = require("./orderFlow");
 const { sha256 } = require("../lib/crypto");
 
 const CONFIRM_WORDS = /^(confirm(ed)?|yes|yeah|yep|ok(ay)?|done|sure|হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|কনফার্ম|ওকে|ji|hae|ha)$/i;
@@ -400,22 +401,6 @@ function draftMissing(d) {
   return missing;
 }
 
-function summary(d) {
-  const t = draftTotal(d);
-  return [
-    "🧾 অর্ডার সামারি",
-    ...d.items.map((i) => `• ${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty} = ${taka(i.price * i.qty)}${i.fullPrice > i.price ? ` 🏷️ (অফার, আগে ${taka(i.fullPrice * i.qty)})` : ""}`),
-    "",
-    `পণ্যের দাম: ${taka(t.subtotal)}`,
-    `ডেলিভারি (${d.zone?.name || "-"}): ${taka(t.fee)}`,
-    `মোট (ক্যাশ অন ডেলিভারি): ${taka(t.total)}`,
-    "",
-    `👤 ${d.name}`, `📞 ${d.phone}`, `📍 ${d.address}, ${d.district}`,
-    "",
-    'সব ঠিক থাকলে "Confirm" লিখুন বা নিচের বাটনে চাপুন।',
-  ].join("\n");
-}
-
 /* ---------- actions ---------- */
 // No model may answer (benchmark gate closed, or the AI is down): an APPROVED fact that clearly matches the question is sent
 // word for word as the shop wrote it: nothing is generated, so nothing can be invented (FR-COM-KB-03, AI-BENCH-04 rules).
@@ -508,6 +493,111 @@ async function confirmOrder(org, conv, settings) {
   } catch (e) {
     await handToHuman(org, conv, `Couldn't place the order: ${e.message}`, "দুঃখিত, অর্ডারটি এখনই নিতে পারিনি। আমাদের টিম শীঘ্রই আপনাকে সাহায্য করবে 🙏");
   }
+}
+
+/* ---------- the order, by rules (services/orderFlow.js) ---------- */
+// Sends one AI text (never the same text twice in a row) and marks how it was made
+async function sendOrderText(org, conv, text, meta, buttons = []) {
+  if (meta.via !== "model") gateway.ruleAnswer(org, "support.reply"); // the model's turn was counted when it answered
+  const m = await messenger.reply(org, conv, "ai", text, buttons);
+  m.meta = { via: "rules", confidence: 100, ...meta };
+  conv.slaDueAt = null;
+  return m;
+}
+// The draft is complete: Confirm / Change. An item that needs an option or more stock is asked about first.
+// Returns true when it sent something.
+// via "model": the item and the details came from the model's draft this turn (the words still come from the rules)
+async function askNext(org, conv, settings, products, draft, lang, { started = false, got = false, remind = false, via = "rules" } = {}) {
+  const missing = draftMissing(draft);
+  const option = (draft.items || []).find((i) => !i.variantId && i.variantCount > 1);
+  if (option) { await sendOrderText(org, conv, flow.unrepeat(conv, flow.optionText(option, lang), { lang }), { intent: "order", via }, optionButtons(draft, products)); return true; }
+  const short = (draft.items || []).find((i) => (i.available ?? 0) < i.qty);
+  if (short) { await sendOrderText(org, conv, flow.unrepeat(conv, flow.stockText(short, lang), { lang }), { intent: "order", via }); return true; }
+  if (!missing.length) {
+    conv.draft = { ...draft, status: "awaiting_confirm" }; conv.markModified("draft");
+    await sendOrderText(org, conv, flow.summaryLead(lang), { intent: "order", via });
+    await messenger.reply(org, conv, "ai", flow.summaryText(draft, draftTotal(draft), lang), BUTTONS);
+    return true;
+  }
+  const text = started ? flow.startedText(draft, settings.zones, missing, lang) : remind ? flow.reminderText(draft, missing, lang) : flow.progressText(missing, lang, got);
+  await sendOrderText(org, conv, flow.unrepeat(conv, text, { draft, missing, lang }), { intent: "order", via });
+  return true;
+}
+
+// An order turn the rules can answer without a model (fast, and nothing can be invented):
+//   - "Ami 10 ta product order dbo?" names no product -> which product, with the real prices (none is picked for them)
+//   - "Ami 10 ta Medical Face Shield order korte chai" -> that item, its price × quantity, the delivery fees, the details
+//   - "Ami 10 ta product order korte chai" again while the draft has it -> what is still missing, in other words
+// Anything else (an address, a question in the middle of an order) goes to the model, and its answer is checked below.
+async function orderTurn(org, settings, conv, words, d, history) {
+  const t = String(words || "").trim();
+  if (!t || t.length > 300) return false;
+  const placed = d.status === "placed", items = placed ? [] : d.items || [];
+  const want = flow.wantsToOrder(t);
+  const all = (await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).map(flow.plain);
+  let named = namedProducts(all, normalizeText(t));
+  if (!named.length && THIS_ONE.test(t) && (conv.lastProductIds || []).length === 1) named = all.filter((p) => p._id === String(conv.lastProductIds[0]));
+  const qty = flow.quantityIn(t);
+  // the option they tapped or wrote after "which option?" ("Blue", "M / Black"): exactly one option of that item
+  const open = items.find((i) => !i.variantId && i.variantCount > 1);
+  const openProduct = open && all.find((p) => p._id === String(open.productId));
+  if (openProduct && !named.length) {
+    const said = ` ${normalizeText(t).trim()} `;
+    const hits = openProduct.variants.filter((v) => v.name !== "Default" && said.includes(` ${normalizeText(v.name).trim()} `));
+    const exact = hits.filter((v) => normalizeText(v.name).trim() === normalizeText(t).trim());
+    const pick = exact.length === 1 ? exact[0] : hits.length === 1 ? hits[0] : null;
+    if (pick) {
+      const lang = flow.chatLanguage(conv, t, writtenIn);
+      const draft = updateDraft(conv, settings, all, { items: items.map((i) => (i === open ? { productId: i.productId, variantId: pick._id, qty: qty || i.qty } : { productId: i.productId, variantId: i.variantId, qty: i.qty })) });
+      await saveCart(org, conv, draft);
+      return askNext(org, conv, settings, all, draft, lang, { started: true });
+    }
+  }
+  // the product they name after "which product?" (its quantity was kept)
+  const picking = !items.length && d.pendingQty && named.length === 1;
+  if (!want && !picking && !(items.length && named.length === 1 && qty)) return false;
+  const lang = flow.chatLanguage(conv, t, writtenIn);
+
+  if (!items.length && named.length !== 1) {
+    const choices = named.length > 1 ? named : all;
+    conv.draft = { ...(placed ? { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version } : d), items: [], status: "collecting", pendingQty: qty || d.pendingQty || null };
+    conv.markModified("draft");
+    await sendOrderText(org, conv, flow.unrepeat(conv, flow.whichProductText(choices, lang, qty, conv.lastProductIds || []), { lang }), { intent: "order" });
+    if (named.length > 1) conv.lastProductIds = named.map((p) => p._id);
+    return true;
+  }
+  if (items.length && !named.length) {
+    // the quantity of the one item changes ("na, 5 ta dibo"), or they only said again that they want to order
+    if (qty && items.length === 1 && qty !== items[0].qty) {
+      const draft = updateDraft(conv, settings, all, { items: [{ productId: items[0].productId, variantId: items[0].variantId, qty }] });
+      await saveCart(org, conv, draft);
+      return askNext(org, conv, settings, all, draft, lang, { started: true });
+    }
+    return askNext(org, conv, settings, all, conv.draft, lang, { remind: true });
+  }
+
+  // one product named: that item (another one when they say "aro / also / sathe"), the quantity they wrote or kept
+  const p = named[0];
+  const colour = askedColour(normalizeText(t)), size = askedSize(t);
+  const fits = p.variants.filter((v) => (!colour || colour.words.some((w) => normalizeText(v.name).includes(w))) && (!size || ` ${normalizeText(v.name)} `.includes(` ${String(size).toLowerCase()} `)));
+  const variant = p.variants.length === 1 ? p.variants[0] : fits.length === 1 && (colour || size) ? fits[0] : null;
+  const same = items.find((i) => i.productId === p._id);
+  const line = { productId: p._id, variantId: variant?._id || same?.variantId || null, qty: qty || d.pendingQty || same?.qty || 1 };
+  const keep = items.length && flow.ADDS.test(t) ? items.filter((i) => i.productId !== p._id).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })) : [];
+  if (placed) conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" };
+  const names = all.flatMap((x) => [x.name, x.nameBn]);
+  let draft = updateDraft(conv, settings, all, { items: [...keep, line], ...flow.detailsIn(t, names) });
+  delete draft.pendingQty;
+  history = history || (await customerHistory(org, conv));
+  if (history.known &&(!draft.name || !draft.phone || !draft.address)) {
+    const k = history.known;
+    draft = updateDraft(conv, settings, all, { name: draft.name || k.name, phone: draft.phone || k.phone, address: draft.address || k.address, district: draft.district || k.district });
+  }
+  conv.lastProductIds = [p._id];
+  await saveCart(org, conv, draft);
+  const regulated = await taxonomy.orderBlocks(org, draft.items.map((i) => i.productId), draft.phone || "").catch(() => []);
+  if (regulated.length) { await handToHuman(org, conv, `Regulated product: ${regulated.map((r) => r.name).join(", ")}`, settings.ai.handoffMessage); return true; }
+  return askNext(org, conv, settings, all, draft, lang, { started: true });
 }
 
 // Main entry: the customer's message is already added to conv.messages. Caller saves conv.
@@ -612,6 +702,8 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (d.status !== "awaiting_confirm") {
     const canned = await support.cannedAnswer(org, ownWords);
     if (canned) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", canned.answer); m.meta = { via: "quick answer", id: canned._id }; return; }
+    // "10 ta order korbo" / "Medical Face Shield nibo": the order by rules (which product, price × quantity, details)
+    if (!adFresh && (await orderTurn(org, settings, conv, ownWords, d, null))) return;
     const empty = !(d.items || []).length;
     if (empty && (await photoAnswer(org, conv, ownWords))) return;
     const direct =(empty && (await priceListAnswer(org, conv, ownWords))) || (await directAnswer(org, settings, ownWords, d)) || (empty && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
@@ -690,7 +782,12 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   // A new order after one was already placed starts from an empty item list (customer details are kept)
   if (d.status === "placed") conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" };
   else if (d.status === "awaiting_confirm") conv.draft = { ...d, status: "collecting" };
-  let draft = updateDraft(conv, settings, products, answer.draft || {});
+  const before = { ...(conv.draft || {}) }, keptItems = (before.items || []).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty }));
+  // the details the customer wrote count even when the model missed them (a valid phone, a district, "nam: …")
+  let draft = updateDraft(conv, settings, products, { ...(answer.draft || {}), ...flow.detailsIn(ownWords, products.flatMap((x) => [x.name, x.nameBn])) });
+  // the model may not change the items when the customer named no product and no quantity this turn
+  if (keptItems.length && !namedProducts(products.map(flow.plain), normalizeText(ownWords)).length && flow.quantityIn(ownWords) === null) draft = updateDraft(conv, settings, products, { items: keptItems });
+  const gotDetails = flow.CUSTOMER_FIELDS.some((f) => draft[f] && draft[f] !== before[f]);
   // Returning customer: once they want something, fill in the details from their last order
   if (history.known && draft.items?.length && (!draft.name || !draft.phone || !draft.address)) {
     const k = history.known;
@@ -714,17 +811,21 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     conv.failedAnswers = 0;
     return handToHuman(org, conv, answer.handoffReason || `AI was not sure (${answer.confidence ?? 0}%)`, answer.reply || settings.ai.handoffMessage);
   }
-  if (answer.readyToConfirm) {
+  // An order in progress: the rules say what comes next, in the customer's language (the model once wrote "10 ta Medical
+  // Face Shield order kore dekha?" four times and never asked for the name, phone and address). Complete -> the summary
+  // with Confirm / Change. A real question in the middle of an order keeps the model's answer, then the ask.
+  const lang = flow.chatLanguage(conv, ownWords, writtenIn);
+  if ((draft.items || []).length && conv.draft.status === "collecting") {
     const missing = draftMissing(draft);
-    if (!missing.length) {
-      conv.draft = { ...draft, status: "awaiting_confirm" }; conv.markModified("draft");
-      if (answer.reply) await messenger.reply(org, conv, "ai", answer.reply);
-      return messenger.reply(org, conv, "ai", summary(draft), BUTTONS);
+    const customerOnly = missing.every((m) => flow.CUSTOMER_FIELDS.includes(m));
+    const question = !gotDetails && answer.intent === "question" && /\?|কি|কী|কত|কবে|কোথায়|\b(?:koto|ki|kobe|kothay|keno|how|what|when|where|which|why|can|do you|is it|are)\b/i.test(ownWords);
+    if (!missing.length || !customerOnly || !question) {
+      if (await askNext(org, conv, settings, products.map(flow.plain), draft, lang, { got: gotDetails, via: "model" })) return;
     }
-    const noStock = missing.find((m) => m.startsWith("stock for "));
-    if (noStock) return messenger.reply(org, conv, "ai", `দুঃখিত, ${noStock.replace("stock for ", "")} এখন যথেষ্ট স্টকে নেই। অন্য কোনোটা দেখাব?`);
+    const ask = flow.askFor(missing, lang);
+    if (ask && answer.reply && !answer.reply.includes(ask)) answer.reply = `${answer.reply}\n\n${ask}`;
   }
-  answer.reply = namePrice(answer.reply, ownWords, products);
+  answer.reply = flow.unrepeat(conv, namePrice(answer.reply, ownWords, products), { draft, missing: draftMissing(draft), lang });
   const sent = await messenger.reply(org, conv, "ai", answer.reply || settings.ai.handoffMessage, optionButtons(draft, products));
   sent.meta = { intent: answer.intent, confidence: answer.confidence, sources: answer.sourceIds || [], via: "model" };
   conv.slaDueAt = null;

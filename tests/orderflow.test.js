@@ -1,0 +1,127 @@
+// The chat order by rules and the comment replies (no database, no network).   npm run test:unit
+// Found live on 14 Dec: "Ami 10 ta product order dbo?" got a product picked for the customer, then "10 ta Medical Face
+// Shield order kore dekha? Price: ৳792 each. In stock!" four times; "Price koto kore?" was answered in Bangla script.
+process.env.TOKEN_ENC_KEY ||= "a".repeat(64);
+process.env.N8N_TRIGGER_SECRET ||= "t".repeat(32);
+process.env.N8N_CALLBACK_SECRET ||= "c".repeat(32);
+delete process.env.REDIS_URL;
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const flow = require("../src/services/orderFlow");
+const agent = require("../src/services/agent");
+const comments = require("../src/services/comments");
+const { DEFAULT_ZONES } = require("../src/lib/places");
+
+const shield = { _id: "p1", name: "Medical Face Shield", price: 792, variants: [{ _id: "v1", name: "Default", price: 792, available: 100 }] };
+const scale = { _id: "p2", name: "Kitchen Scale KS 32", price: 1750, variants: [{ _id: "v2", name: "Default", price: 1750, available: 0 }] };
+const mirror = { _id: "p3", name: "Illuminated Mirror", price: 1100, variants: [{ _id: "v3", name: "Default", price: 1100, available: 4 }] };
+const products = [shield, scale, mirror];
+const settings = { zones: [] };
+const chat = () => ({ messages: [], draft: { items: [], status: "collecting" }, customerName: "Ahnaf Khan", markModified() {} });
+const say = (conv, from, text) => conv.messages.push({ from, text });
+
+test("an order that names no product: asks which one, with real prices, and picks none", () => {
+  for (const t of ["Ami 10 ta product order dbo?", "Order korte chai", "অর্ডার করতে চাই", "I want to buy 2"]) assert.ok(flow.wantsToOrder(t), t);
+  for (const t of ["amar order kothay?", "How do I order?", "delivery charge koto lagbe?", "Medical Face Shield er chobi pathan", "dam koto?"]) assert.ok(!flow.wantsToOrder(t), t);
+  assert.ok(flow.wantsToOrder("2 ta lagbe"));
+  assert.equal(agent.namedProducts(products, " ami 10 ta product order dbo ").length, 0, "no product is named");
+  const text = flow.whichProductText(products, "banglish", 10, ["p1"]);
+  assert.match(text, /Kon product ta 10 ta order korte chan\?/);
+  assert.match(text, /• Medical Face Shield: ৳792\n• Illuminated Mirror: ৳1,100/, "the product of the chat first, then the others in stock");
+  assert.doesNotMatch(text, /Kitchen Scale/, "an out-of-stock product is not offered");
+  assert.match(flow.whichProductText(products, "bn"), /কোন প্রোডাক্টটি অর্ডার করতে চান\?/);
+  assert.match(flow.whichProductText(products, "en", 3), /Which product would you like to order \(3 pcs\)\?/);
+});
+
+test("the reply language: Banglish written with English words is still Banglish", () => {
+  const l = (t) => flow.languageOf(t, agent.writtenIn);
+  assert.equal(l("Ami 10 ta product order dbo?"), "banglish");
+  assert.equal(l("amar nam Test Customer, thikana: House 12, Road 5, Agrabad"), "banglish");
+  assert.equal(l("How much is Medical Face Shield and how many in stock?"), "en");
+  assert.equal(l("দাম কত?"), "bn");
+});
+
+test("quantities and details are read from the customer's words", () => {
+  assert.equal(flow.quantityIn("Ami 10 ta Medical Face Shield order korte chai"), 10);
+  assert.equal(flow.quantityIn("১০টা নিব"), 10);
+  assert.equal(flow.quantityIn("duita nibo"), 2);
+  assert.equal(flow.quantityIn("amar number 01712345678"), null, "a phone number is no quantity");
+  assert.equal(flow.quantityIn("House 5, Road 2, Mirpur"), null);
+  assert.deepEqual(flow.detailsIn("amar nam Ahnaf Khan, phone 01712-345678, Mirpur 10, Dhaka"), { name: "Ahnaf Khan", phone: "01712345678", district: "Dhaka" });
+  assert.equal(flow.detailsIn("০১৭১২৩৪৫৬৭৮").phone, "01712345678");
+  assert.equal(flow.detailsIn("thikana: House 12, Road 5, Agrabad, Chattogram").address, "House 12, Road 5, Agrabad, Chattogram");
+});
+
+test("multi-turn order: ৳7,920 confirmed, details asked progressively, never the same reply twice, then the summary", () => {
+  const conv = chat();
+  say(conv, "customer", "Ami 10 ta Medical Face Shield order korte chai");
+  const lang = flow.chatLanguage(conv, "Ami 10 ta Medical Face Shield order korte chai", agent.writtenIn);
+  assert.equal(lang, "banglish");
+  let d = agent.updateDraft(conv, settings, products, { items: [{ productId: "p1", qty: flow.quantityIn("Ami 10 ta Medical Face Shield order korte chai") }] });
+  assert.equal(agent.draftTotal(d).subtotal, 7920);
+  let missing = agent.draftMissing(d);
+  assert.deepEqual(missing, ["name", "phone", "address", "district"]);
+  const first = flow.startedText(d, settings.zones, missing, lang);
+  assert.match(first, /Medical Face Shield 10 ta: prottekti ৳792, mot ৳7,920/);
+  assert.match(first, /Delivery charge: Dhakar moddhe ৳80, Dhakar ashepashe ৳100, Dhakar baire ৳130\./);
+  assert.match(first, /apnar nam, phone number, delivery thikana ar jela \(district\) diben please/);
+  assert.doesNotMatch(first, /kore dekha/);
+  say(conv, "ai", first);
+
+  // the same words again: what is missing, said another way (not the same text)
+  say(conv, "customer", "Ami 10 ta product order korte chai");
+  const again = flow.unrepeat(conv, flow.startedText(d, settings.zones, missing, lang), { draft: d, missing, lang });
+  assert.notEqual(again, first);
+  assert.match(again, /Apnar order ekhon porjonto:/);
+  say(conv, "ai", again);
+  assert.notEqual(flow.unrepeat(conv, again, { draft: d, missing, lang }), again, "a third time differs again");
+
+  // phone + district: only the name and the address are asked
+  say(conv, "customer", "01712345678, Chattogram");
+  d = agent.updateDraft(conv, settings, products, flow.detailsIn("01712345678, Chattogram"));
+  missing = agent.draftMissing(d);
+  assert.deepEqual(missing, ["name", "address"]);
+  const progress = flow.progressText(missing, flow.chatLanguage(conv, "01712345678, Chattogram", agent.writtenIn), true);
+  assert.equal(progress, "Dhonnobad, peyechi ✅ Order confirm korte apnar nam ar delivery thikana diben please 🙏");
+
+  // the rest: complete -> the summary with the delivery fee of their zone and the grand total
+  d = agent.updateDraft(conv, settings, products, { name: "Ahnaf Khan", address: "House 12, Road 5, Agrabad" });
+  assert.deepEqual(agent.draftMissing(d), []);
+  const t = agent.draftTotal(d);
+  assert.deepEqual([t.subtotal, t.fee, t.total], [7920, 130, 8050]);
+  const s = flow.summaryText(d, t, "banglish");
+  assert.match(s, /Medical Face Shield × 10 = ৳7,920/);
+  assert.match(s, /Delivery \(Outside Dhaka\): ৳130/);
+  assert.match(s, /Mot \(cash on delivery\): ৳8,050/);
+  assert.match(flow.summaryText(d, t, "bn"), /🧾 অর্ডার সামারি[\s\S]*মোট \(ক্যাশ অন ডেলিভারি\): ৳8,050/);
+});
+
+test("an item that needs an option or more stock is asked about first", () => {
+  assert.match(flow.stockText({ name: "Illuminated Mirror", available: 4 }, "banglish"), /shudhu 4 ta stock e ache/);
+  assert.match(flow.stockText({ name: "Kitchen Scale KS 32", available: 0 }, "en"), /out of stock/);
+  assert.match(flow.optionText({ name: "Queen Abaya" }, "bn"), /Queen Abaya-এর কোন অপশনটি নেবেন/);
+});
+
+test("any reply: never the same text twice in a row", () => {
+  const conv = chat();
+  say(conv, "ai", "Medical Face Shield: ৳792.");
+  assert.equal(flow.unrepeat(conv, "Medical Face Shield: ৳792.", { lang: "en" }), "Medical Face Shield: ৳792.\nAnything else I can help with? 😊");
+  assert.equal(flow.unrepeat(conv, "Something new", { lang: "en" }), "Something new");
+});
+
+test("Facebook comment \"Price koto kore?\": a price question, answered in Banglish with the post's product price", () => {
+  assert.equal(comments.categorize("Price koto kore?").category, "price");
+  assert.equal(comments.languageOf("Price koto kore?"), "banglish");
+  assert.equal(comments.languageOf("দাম কত?"), "bn");
+  const post = { ...scale, metaSource: { postId: "101_507" } };
+  const product = comments.productOf({ message: "Price koto kore?", postId: "101_507" }, [post, shield]);
+  assert.equal(product?.name, "Kitchen Scale KS 32", "the product the post shows");
+  assert.equal(comments.templateReply("price", product, DEFAULT_ZONES, "banglish"), "Kitchen Scale KS 32 er dam ৳1,750 (ekhon stock e nei). Details inbox e pathiyechi ✅");
+  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "en"), "Medical Face Shield: ৳792. I've sent you the details in Messenger ✅");
+  assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "bn"), "Medical Face Shield এর দাম ৳792। বিস্তারিত ইনবক্সে পাঠিয়েছি ✅");
+  const ks = [{ name: "KS 32 Kitchen Scale" }, { name: "KS 25 Kitchen Scale" }, { name: "KS 54 Kitchen Scale (Bowl Type)" }];
+  assert.equal(comments.productInCaption("Kitchen Scale KS 32\n\n• Origin Germany • Price:1750 Taka", ks)?.name, "KS 32 Kitchen Scale", "the post's own text names the product");
+  assert.equal(comments.productInCaption("All our kitchen scales", ks), null);
+  assert.match(comments.dmText({ fromName: "Ahnaf Khan" }, shield, "banglish"), /^Assalamu alaikum Ahnaf! 👋 .*Medical Face Shield er dam ৳792, stock e ache ✅ Koyta lagbe/);
+  assert.match(comments.dmText({ fromName: "Ahnaf Khan" }, null, "en"), /which product/);
+});

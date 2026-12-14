@@ -23,7 +23,7 @@ const { emit } = require("../platform/events");
 const { releasePostMedia, sweepOldMedia } = require("./tempMedia");
 
 const MAX_TRIES = 3;
-const UPLOAD_DIR = path.join(__dirname, "..", "..", "uploads");
+const UPLOAD_DIR = require("../config").UPLOADS_DIR;
 const isPublicServer = () => /^https:\/\//.test(PUBLIC_BASE_URL) && !/localhost|127\.0\.0\.1/.test(PUBLIC_BASE_URL);
 const publicUrl = (media) => (/^https?:\/\//.test(media.url) ? media.url : isPublicServer() ? PUBLIC_BASE_URL + media.url : null);
 

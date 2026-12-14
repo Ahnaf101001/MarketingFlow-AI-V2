@@ -8,7 +8,7 @@ const fs = require("fs");
 const path = require("path");
 const { MediaAsset, ContentItem } = require("../models");
 
-const UPLOAD_DIR = path.join(__dirname, "..", "..", "uploads");
+const UPLOAD_DIR = require("../config").UPLOADS_DIR;
 
 async function removeMedia(org, ids = []) {
   if (!ids.length) return;

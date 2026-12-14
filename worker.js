@@ -17,7 +17,7 @@ connectDB()
       const ok = await health.check();
       res.writeHead(ok.ok ? 200 : 503, { "Content-Type": "application/json" });
       res.end(JSON.stringify(ok));
-    }).listen(config.PORT, () => console.log(`⚙️  Worker running (health on ${config.PORT})`));
+    }).listen(config.PORT, config.LISTEN_HOST, () => console.log(`⚙️  Worker running (health on ${config.PORT})`));
     health.started();
   })
   .catch((e) => { console.error("❌ Worker could not start:", e.message); process.exit(1); });

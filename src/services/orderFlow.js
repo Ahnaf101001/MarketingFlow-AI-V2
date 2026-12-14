@@ -1,0 +1,201 @@
+// The chat order, by rules (FR-COM-AR-02: prices, totals and delivery fees come from the database, never from a model).
+// It answers four things for agent.js:
+//   - does this message want to order ("10 ta nibo", "অর্ডার করতে চাই", "I want to buy"), and how many,
+//   - the customer's details written in it (phone, district, "amar nam …", "thikana: …"),
+//   - what to say next in the customer's language: which product (when none was named), the item + price + delivery
+//     fees + the details still missing, or only the details still missing,
+//   - never the same reply twice in a row (a chat once got "10 ta Medical Face Shield order kore dekha?" four times).
+const { taka, normalizePhone, isValidPhone } = require("../lib/utils");
+const { normalizeText, findDistrict, DEFAULT_ZONES } = require("../lib/places");
+const { priceOf } = require("./stock");
+
+// "order korbo", "10 ta nibo", "kinte chai", "অর্ডার করতে চাই", "I want to buy", "2 ta lagbe"
+const ORDER_WORDS = /\b(?:order|odr|ordar|oder|nibo|nebo|nite chai|niteci|kinbo|kinte chai|buy|purchase)\b|অর্ডার|নিব|নেব|নিতে চাই|কিনব|কিনতে চাই/i;
+// "lagbe" alone is also "delivery charge koto lagbe?": an order only with a quantity ("2 ta lagbe")
+const NEED_WORDS = /\blagbe\b|লাগবে/i;
+// About an order that exists or how ordering works: not a new order ("amar order kothay?", "how do I order?")
+const NOT_NEW_ORDER = /\b(?:my order|amar order|order (?:status|kothay|kothai|kobe|ta kothay|cancel)|track(?:ing)?|cancel|kivabe|kibhabe|how (?:to|do|can|long)|koto din|kotodin|kobe pabo|delivery time|minimum)\b|কিভাবে|কীভাবে|কবে পাব|কত দিন|আমার অর্ডার|বাতিল|ক্যানসেল/i;
+const wantsToOrder = (t) => { const s = String(t || ""); return (ORDER_WORDS.test(s) || (NEED_WORDS.test(s) && quantityIn(s) !== null)) && !NOT_NEW_ORDER.test(s); };
+// "o", "aro", "also", "সাথে": one more product, not another instead
+const ADDS = /\b(?:aro|also|plus|sathe|shathe|soho|with)\b|আরও|আরো|সাথে|সহ/i;
+
+const enDigits = (s) => String(s || "").replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
+const NUMBER_WORDS = Object.fromEntries(Object.entries({
+  ek: 1, ekta: 1, akta: 1, one: 1, dui: 2, duita: 2, duto: 2, duti: 2, two: 2, tin: 3, tinta: 3, three: 3, char: 4, charta: 4, four: 4,
+  pach: 5, pachta: 5, five: 5, একটা: 1, একটি: 1, দুইটা: 2, দুটো: 2, দুইটি: 2, দুটি: 2, তিনটা: 3, তিনটি: 3, চারটা: 4, চারটি: 4, পাঁচটা: 5, পাঁচটি: 5,
+}).map(([k, v]) => [k.normalize("NFC"), v]));
+// "10 ta", "১০টা", "5 pcs", "x3", "qty 2", "duita": the quantity, or null (a phone number or a house number is no quantity)
+function quantityIn(text) {
+  const t = enDigits(text);
+  const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:ta|ti|to|pcs?|piece|pieces|pis|units?|টা|টি|পিস|খানা)(?![a-z])/i) || t.match(/\b(?:qty|quantity|x)\s*:?\s*(\d{1,3})\b/i);
+  if (m) { const n = parseInt(m[1], 10); return n >= 1 && n <= 999 ? n : null; }
+  for (const w of normalizeText(text).split(" ")) if (NUMBER_WORDS[w.normalize("NFC")]) return NUMBER_WORDS[w.normalize("NFC")];
+  return null;
+}
+
+// The details a customer wrote: a valid phone, a district (from any place name), a labelled name or address
+const PHONE = /(?:\+?88)?0?1[3-9](?:[\s-]?\d){8}/;
+const STOP = /\s+(?:ami|amar|ar|and|phone|mobile|number|address|thikana|district|jela|zilla|ঠিকানা|ফোন|নম্বর|জেলা|এবং)\b.*$/i;
+// Product names are taken out first: "Tangail Cotton Saree" is no district (it set the delivery zone to Tangail).
+function detailsIn(text, productNames = []) {
+  let raw = String(text || "");
+  for (const n of [...productNames].filter((x) => x && x.trim().length > 2).sort((a, b) => b.length - a.length)) raw = raw.split(new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join(" ");
+  const t = enDigits(raw), out = {};
+  const p = t.match(PHONE);
+  if (p) { const n = normalizePhone(p[0]); if (isValidPhone(n)) out.phone = n; }
+  const name = raw.match(/(?:amar nam|amar naam|amar name|my name is|name\s*[:-]|nam\s*[:-]|naam\s*[:-]|আমার নাম|নাম\s*[:-])\s*([^\n,.;:০-৯0-9]{2,40})/i);
+  if (name) { const n = name[1].replace(STOP, "").replace(/\s+(?:hocche|hoche|holo|is)$/i, "").trim(); if (n.length > 1) out.name = n; }
+  const addr = raw.match(/(?:address|thikana|ঠিকানা)\s*(?:holo|hocche|is)?\s*[:-]?\s*([^\n]{6,200})/i);
+  if (addr) out.address = addr[1].replace(/\s+(?:phone|mobile|ফোন)\s*[:-].*$/i, "").trim();
+  const district = findDistrict(raw);
+  if (district) out.district = district;
+  return out;
+}
+
+const CUSTOMER_FIELDS = ["name", "phone", "address", "district"];
+const FIELD = {
+  en: { name: "name", phone: "phone number", address: "delivery address", district: "district" },
+  banglish: { name: "nam", phone: "phone number", address: "delivery thikana", district: "jela (district)" },
+  bn: { name: "নাম", phone: "ফোন নম্বর", address: "ডেলিভারি ঠিকানা", district: "জেলা" },
+};
+const AND = { en: "and", banglish: "ar", bn: "এবং" };
+const listOf = (words, lang) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} ${AND[lang]} ${words.at(-1)}`);
+const lng = (lang) => (["en", "banglish", "bn"].includes(lang) ? lang : "bn");
+
+// "Order confirm korte apnar nam, phone number, delivery thikana ar jela (district) diben please 🙏"
+function askFor(missing, lang) {
+  lang = lng(lang);
+  const f = CUSTOMER_FIELDS.filter((m) => missing.includes(m)).map((m) => FIELD[lang][m]);
+  if (!f.length) return "";
+  return { en: `To confirm the order, please send your ${listOf(f, lang)}.`, banglish: `Order confirm korte apnar ${listOf(f, lang)} diben please 🙏`, bn: `অর্ডার কনফার্ম করতে আপনার ${listOf(f, lang)} জানাবেন 🙏` }[lang];
+}
+
+const ZONE_WORDS = { "inside dhaka": { bn: "ঢাকার ভেতরে", banglish: "Dhakar moddhe" }, "outside dhaka": { bn: "ঢাকার বাইরে", banglish: "Dhakar baire" }, "dhaka suburbs": { bn: "ঢাকার আশেপাশে", banglish: "Dhakar ashepashe" } };
+const zoneName = (z, lang) => ZONE_WORDS[String(z.name).toLowerCase()]?.[lang] || z.name;
+// The delivery fee: the customer's own zone once it is known, else every zone (at most 3), from the shop's settings
+function feeLine(zones, lang, zone = null) {
+  lang = lng(lang);
+  const list = (zones?.length ? zones : DEFAULT_ZONES).slice(0, 3);
+  const head = { en: "Delivery charge", banglish: "Delivery charge", bn: "ডেলিভারি চার্জ" }[lang];
+  const body = zone?.name ? `${zoneName(zone, lang)} ${taka(zone.fee || 0)}` : list.map((z) => `${zoneName(z, lang)} ${taka(z.fee)}`).join(", ");
+  return `${head}: ${body}${lang === "bn" ? "।" : "."}`;
+}
+
+function itemsText(d, lang) {
+  lang = lng(lang);
+  return (d.items || []).map((i) => {
+    const n = `${i.name}${i.variantName ? ` (${i.variantName})` : ""}`, each = taka(i.price), sum = taka(i.price * i.qty);
+    return { en: `${i.qty} × ${n}: ${each} each = ${sum}`, banglish: `${n} ${i.qty} ta: prottekti ${each}, mot ${sum}`, bn: `${n} ${i.qty}টি: প্রতিটি ${each}, মোট ${sum}` }[lang];
+  }).join("\n");
+}
+
+// The first answer once the product and the quantity are known: the item, its exact price and subtotal, the delivery
+// fees, and the details still missing
+function startedText(d, zones, missing, lang) {
+  lang = lng(lang);
+  const head = { en: "Sure! ✅", banglish: "Ji, obosshoi! ✅", bn: "জি, অবশ্যই! ✅" }[lang];
+  return [head, itemsText(d, lang), feeLine(zones, lang, d.zone), askFor(missing, lang)].filter(Boolean).join("\n");
+}
+// Details came in, some are still missing
+function progressText(missing, lang, got = true) {
+  lang = lng(lang);
+  const thanks = got ? { en: "Thank you, got it ✅", banglish: "Dhonnobad, peyechi ✅", bn: "ধন্যবাদ, পেয়েছি ✅" }[lang] : "";
+  return [thanks, askFor(missing, lang)].filter(Boolean).join(" ");
+}
+// The same ask said another way (the repeat guard's second wording)
+function reminderText(d, missing, lang) {
+  lang = lng(lang);
+  const head = { en: "Your order so far:", banglish: "Apnar order ekhon porjonto:", bn: "আপনার অর্ডার এখন পর্যন্ত:" }[lang];
+  const ask = { en: `Only your ${listOf(CUSTOMER_FIELDS.filter((m) => missing.includes(m)).map((m) => FIELD.en[m]), "en")} ${missing.filter((m) => CUSTOMER_FIELDS.includes(m)).length > 1 ? "are" : "is"} missing, then I'll send the summary.`, banglish: `Shudhu apnar ${listOf(CUSTOMER_FIELDS.filter((m) => missing.includes(m)).map((m) => FIELD.banglish[m]), "banglish")} pele summary pathiye dibo 😊`, bn: `শুধু আপনার ${listOf(CUSTOMER_FIELDS.filter((m) => missing.includes(m)).map((m) => FIELD.bn[m]), "bn")} পেলেই সামারি পাঠিয়ে দেব 😊` }[lang];
+  return [head, itemsText(d, lang), CUSTOMER_FIELDS.some((m) => missing.includes(m)) ? ask : ""].filter(Boolean).join("\n");
+}
+function optionText(item, lang) {
+  return { en: `Which option of ${item.name} would you like? Please choose below 👇`, banglish: `${item.name} er kon option ta niben? Niche theke bechhe nin please 👇`, bn: `${item.name}-এর কোন অপশনটি নেবেন? নিচ থেকে বেছে নিন 👇` }[lng(lang)];
+}
+function stockText(item, lang) {
+  const left = Math.max(0, item.available ?? 0);
+  return left
+    ? { en: `Sorry, only ${left} of ${item.name} ${left === 1 ? "is" : "are"} in stock right now. How many would you like?`, banglish: `Dukkhito, ${item.name} ekhon shudhu ${left} ta stock e ache. Koyta niben?`, bn: `দুঃখিত, ${item.name} এখন মাত্র ${left}টি স্টকে আছে। কয়টি নেবেন?` }[lng(lang)]
+    : { en: `Sorry, ${item.name} is out of stock right now. Would you like to see something else?`, banglish: `Dukkhito, ${item.name} ekhon stock e nei. Onno kichu dekhabo?`, bn: `দুঃখিত, ${item.name} এখন স্টকে নেই। অন্য কিছু দেখাব?` }[lng(lang)];
+}
+
+// A product's price as the customer reads it: one amount, or the lowest – highest of its options
+function priceText(p) {
+  const prices = [...new Set((p.variants || []).map((v) => priceOf(p, v)))].sort((a, b) => a - b);
+  return !prices.length ? "" : prices.length > 1 ? `${taka(prices[0])} – ${taka(prices.at(-1))}` : taka(prices[0]);
+}
+const inStock = (p) => p.alwaysAvailable || (p.variants || []).some((v) => (v.available ?? 0) > 0);
+// "Ami 10 ta product order dbo?" names no product: ask which one, with the products the chat was about first, then the
+// ones in stock (at most 5), each with its exact price. No product is ever picked for the customer.
+function whichProductText(products, lang, qty = null, firstIds = []) {
+  lang = lng(lang);
+  const first = firstIds.map(String), order = (p) => (first.includes(String(p._id)) ? first.indexOf(String(p._id)) : 99);
+  const list = products.filter((p) => inStock(p) && priceText(p)).sort((a, b) => order(a) - order(b)).slice(0, 5);
+  const rows = list.map((p) => `• ${p.name}: ${priceText(p)}`).join("\n");
+  const n = qty ? { en: ` (${qty} pcs)`, banglish: ` ${qty} ta`, bn: ` ${qty}টি` }[lang] : "";
+  if (!rows) return { en: `Sure! Which product would you like to order${n}? Please write its name.`, banglish: `Ji, obosshoi! Kon product ta${n} order korte chan? Nam ta likhe din please 😊`, bn: `জি, অবশ্যই! কোন প্রোডাক্টটি${n} অর্ডার করতে চান? নামটি লিখে দিন 😊` }[lang];
+  return {
+    en: `Sure! Which product would you like to order${n}?\n${rows}\nJust write the product name 😊`,
+    banglish: `Ji, obosshoi! Kon product ta${n} order korte chan?\n${rows}\nProduct er nam ta likhe din please 😊`,
+    bn: `জি, অবশ্যই! কোন প্রোডাক্টটি${n} অর্ডার করতে চান?\n${rows}\nপ্রোডাক্টের নামটি লিখে দিন 😊`,
+  }[lang];
+}
+
+function summaryText(d, total, lang) {
+  lang = lng(lang);
+  const lines = (d.items || []).map((i) => `• ${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty} = ${taka(i.price * i.qty)}${i.fullPrice > i.price ? ` 🏷️ (${lang === "bn" ? "অফার, আগে" : "offer, was"} ${taka(i.fullPrice * i.qty)})` : ""}`);
+  const who = [`👤 ${d.name}`, `📞 ${d.phone}`, `📍 ${d.address}, ${d.district}`];
+  const L = {
+    bn: ["🧾 অর্ডার সামারি", "পণ্যের দাম", `ডেলিভারি (${d.zone?.name || "-"})`, "মোট (ক্যাশ অন ডেলিভারি)", 'সব ঠিক থাকলে "Confirm" লিখুন বা নিচের বাটনে চাপুন।'],
+    banglish: ["🧾 Order summary", "Product er dam", `Delivery (${d.zone?.name || "-"})`, "Mot (cash on delivery)", 'Sob thik thakle "Confirm" likhun ba nicher button e chapun.'],
+    en: ["🧾 Order summary", "Products", `Delivery (${d.zone?.name || "-"})`, "Total (cash on delivery)", 'If everything is right, write "Confirm" or tap the button below.'],
+  }[lang];
+  return [L[0], ...lines, "", `${L[1]}: ${taka(total.subtotal)}`, `${L[2]}: ${taka(total.fee)}`, `${L[3]}: ${taka(total.total)}`, "", ...who, "", L[4]].join("\n");
+}
+const summaryLead = (lang) => ({ en: "Here is your order summary 👇", banglish: "Apnar order er summary niche dilam 👇", bn: "অর্ডারের সামারি নিচে দিলাম 👇" }[lng(lang)]);
+
+// One message's language for a reply: Bangla script, Banglish or English. writtenIn() alone read "Ami 10 ta product order
+// dbo?" and "amar nam …, thikana: …" as English (product, order, house, road are English words): a Bangla word written
+// in English letters decides it.
+const BANGLISH_MARK = /\b(?:ami|amar|amake|apni|apnar|apnara|apnader|ta|ti|gula|gulo|korte|korbo|korben|kori|chai|chan|dbo|dibo|diben|nibo|niben|nebo|nam|naam|thikana|koto|kot|ki|kii|hobe|hoy|ache|achhe|ase|lagbe|kobe|kothay|keno|bhai|vai|apu|dam|daam|dhonnobad|ji|jodi|tahole|ekta|duita)\b/i;
+function languageOf(text, writtenIn) {
+  const t = String(text || "");
+  if (/[\u0980-\u09FF]/.test(t) && writtenIn(t) === "bn") return "bn";
+  const w = writtenIn(t);
+  return w === "en" && BANGLISH_MARK.test(t) ? "banglish" : w;
+}
+
+// The language of the chat for an order turn: a message that is only a phone number or an address ("House 5, Mirpur")
+// says little, so the customer's last few messages decide, the newest first on a tie
+function chatLanguage(conv, current, writtenIn) {
+  const own = (t) => String(t || "").replace(/\(Comment on your post\)\s*/, "");
+  const said = [current, ...[...(conv?.messages || [])].reverse().filter((m) => m.from === "customer").map((m) => own(m.text))]
+    .filter((t) => /\p{L}{2,}.*\s+\p{L}{2,}/u.test(String(t || "").replace(/[\d০-৯+()-]/g, " "))).slice(0, 4);
+  if (!said.length) return "bn";
+  const langs = said.map((t) => languageOf(t, writtenIn));
+  if (langs[0] === "bn") return "bn";
+  const count = (l) => langs.filter((x) => x === l).length;
+  return ["banglish", "en", "bn"].reduce((best, l) => (count(l) > count(best) ? l : best), langs[0]);
+}
+
+// Never the same reply twice in a row in one chat
+const sameText = (a, b) => !!a && !!b && normalizeText(a).trim() === normalizeText(b).trim();
+const lastAiText = (conv) => [...(conv?.messages || [])].reverse().find((m) => m.from === "ai" && !m.image)?.text || "";
+const repeats = (conv, text) => sameText(lastAiText(conv), text);
+const ANOTHER = { en: "Anything else I can help with? 😊", banglish: "Ar kichu jante chaile janaben 😊", bn: "আর কিছু জানতে চাইলে জানাবেন 😊" };
+// The model's answer when it is the same as the last one: an order in progress asks for what is missing in other
+// words; any other answer gets one friendly line more (so a customer is never sent the same text twice)
+function unrepeat(conv, text, { draft = null, missing = [], lang = "bn" } = {}) {
+  if (!repeats(conv, text)) return text;
+  if (draft?.items?.length) {
+    const r = reminderText(draft, missing, lang);
+    if (!repeats(conv, r)) return r;
+    return progressText(missing, lang, false) || r;
+  }
+  return `${text}\n${ANOTHER[lng(lang)]}`;
+}
+
+// Product rows as plain data with string ids (the database returns ObjectIds in some installs)
+const plain = (p) => ({ ...p, _id: String(p._id), variants: (p.variants || []).map((v) => ({ ...v, _id: String(v._id) })) });
+
+module.exports = { languageOf, wantsToOrder, ADDS, quantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };

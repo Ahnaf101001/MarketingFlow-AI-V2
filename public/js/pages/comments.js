@@ -26,6 +26,14 @@ export async function render(root) {
     remove: async (el) => { if (!(await confirmBox("Delete this comment for everybody? This can't be undone.", "Delete"))) return; await post(`/api/comments/${el.dataset.id}/delete`); toast("Deleted"); draw(root); updateCounts(); },
     report: (el) => openModal({ title: "Report", buttons: [["ok", "Report", "danger"]], body: `<p class="small muted">It is hidden on Facebook and kept in the spam list with your reason. On Instagram, also report it in the app.</p><label class="mt">Why</label><select name="reason"><option>Spam</option><option>Hate or harassment</option><option>False information</option><option>Scam or fraud</option><option>Something else</option></select>`, onSubmit: async (d) => { await post(`/api/comments/${el.dataset.id}/report`, d); toast("Reported"); draw(root); updateCounts(); } }),
     kind: (el) => { kind = el.dataset.value; return draw(root); },
+    sync: async (el) => {
+      el.disabled = true; el.textContent = "Syncing…";
+      try {
+        const r = await post("/api/comments/sync", {});
+        toast(r.pages ? `Checked ${r.posts} posts: ${r.added} new comment${r.added === 1 ? "" : "s"}, ${r.answered} answered by the AI${r.errors.length ? ` · ${r.errors[0]}` : ""}` : "No Facebook Page is connected");
+        if (r.added) tab = "all";
+      } finally { await draw(root); updateCounts(); }
+    },
     simulate: () => openModal({
       title: "Test a comment", buttons: [["go", "Run"]],
       body: `<p class="small muted">Runs the comment engine without Facebook. Try "dam koto?", "L size ache?", "fake page".</p><div class="f2 mt"><div><label>Name</label><input name="name" value="Test customer"></div><div><label>Comment</label><input name="message" required></div></div>`,
@@ -40,9 +48,9 @@ async function draw(root) {
   rows = data.rows;
   root.innerHTML = `
     <div class="page-head"><div><h1>Comments</h1><p>The AI answers buying questions with your real prices. Complaints wait for you here.</p></div>
-      <button class="btn light" data-action="simulate">✨ Test a comment</button></div>
+      <div class="row"><button class="btn light" data-action="sync">🔄 Sync recent comments</button><button class="btn light" data-action="simulate">✨ Test a comment</button></div></div>
     <div class="mb">${chips(TABS.map(([k, l]) => [k, l, k === "needs_you" && data.needsYou ? data.needsYou : null]), tab, "tab")} ${chips([["", "Comments and mentions"], ["comment", "Comments"], ["mention", "Mentions"]], kind, "kind")}</div>
-    <div class="stack">${rows.map(card).join("") || `<div class="card"><div class="empty"><b>Nothing here</b>New comments on your Page posts show up within seconds.</div></div>`}</div>`;
+    <div class="stack">${rows.map(card).join("") || `<div class="card"><div class="empty"><b>${tab === "needs_you" ? "Nothing needs you" : "Nothing here"}</b>${tab === "needs_you" && data.replied ? `The AI answered ${data.replied} comment${data.replied === 1 ? "" : "s"} by itself. <a href="#" data-action="tab" data-value="replied">See them in Replied</a>.` : "New comments on your Page posts show up within seconds."}</div></div>`}</div>`;
 }
 
 function card(c) {

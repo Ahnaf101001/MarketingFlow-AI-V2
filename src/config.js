@@ -1,5 +1,7 @@
 // Every setting from .env is read here, once. Other files import from this file.
-require("dotenv").config();
+// MF_ENV_FILE picks another file: the native (no Docker) runtime sets it to .env.native (scripts/native/).
+const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, "..", process.env.MF_ENV_FILE || ".env") });
 
 const env = process.env;
 const PORT = Number(env.PORT) || 3000;
@@ -100,4 +102,13 @@ module.exports = {
   },
 
   JOBS_ON: env.JOBS !== "off",
+
+  // Where uploaded files live. Docker: /app/uploads (a volume). Native runtime: a folder outside the repository.
+  UPLOADS_DIR: env.UPLOADS_DIR ? path.resolve(env.UPLOADS_DIR) : path.join(__dirname, "..", "uploads"),
+  // Native runtime only (no Caddy in front): /internal answers only on this computer, never through the tunnel,
+  // and https visitors get HSTS. In Docker, Caddy does both (docker/Caddyfile).
+  // Empty = every address (Docker needs that). The native runtime listens on 127.0.0.1 only: ngrok connects locally.
+  LISTEN_HOST: env.LISTEN_HOST || undefined,
+  INTERNAL_LOCAL_ONLY: env.INTERNAL_LOCAL_ONLY === "on",
+  HSTS: env.HSTS === "on",
 };

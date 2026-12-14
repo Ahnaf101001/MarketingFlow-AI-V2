@@ -10,7 +10,7 @@ const { runSystem } = require("./lib/tenant");
 const MONGO_OPTIONS = {
   maxPoolSize: Number(process.env.MONGO_POOL_MAX) || 30,
   minPoolSize: Number(process.env.MONGO_POOL_MIN) || 4,
-  serverSelectionTimeoutMS: 15000,
+  serverSelectionTimeoutMS: Number(process.env.MONGO_SELECT_MS) || 15000,
   connectTimeoutMS: 10000,
   socketTimeoutMS: 60000,
   heartbeatFrequencyMS: 5000,

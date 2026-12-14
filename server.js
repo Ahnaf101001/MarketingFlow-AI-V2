@@ -32,6 +32,10 @@ app.disable("x-powered-by");
 // believed, so the login and rate limits can't be tricked with made-up addresses.
 app.set("trust proxy", config.TRUST_PROXY);
 app.set("query parser", (s) => Object.fromEntries(new URLSearchParams(s))); // ?a=… is always text, never an object
+// Native runtime (no Caddy): what docker/Caddyfile did. A request through the tunnel carries X-Forwarded-For (ngrok
+// always sets it); n8n on this computer calls 127.0.0.1 directly without it.
+if (config.INTERNAL_LOCAL_ONLY) app.use("/internal", (req, res, next) => (req.headers["x-forwarded-for"] || req.headers["x-forwarded-host"] ? res.status(404).end() : next()));
+if (config.HSTS) app.use((_req, res, next) => { res.setHeader("Strict-Transport-Security", "max-age=31536000"); next(); });
 app.use((req, res, next) => { res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin"); if (!req.path.startsWith("/chat-test")) res.setHeader("X-Frame-Options", "SAMEORIGIN"); next(); });
 // rawBody is needed to check webhook signatures
 app.use(express.json({ limit: "2mb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -90,7 +94,7 @@ app.use("/uploads", (req, res, next) => {
   res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox"); // a file is only a file: nothing in it may run
   next();
 });
-app.use("/uploads", express.static(path.join(__dirname, "uploads"), { maxAge: "7d" }));
+app.use("/uploads", express.static(config.UPLOADS_DIR, { maxAge: "7d" }));
 app.get("/photos/:id", systemRoute, (req, res, next) => require("./src/services/photos").servePhoto(req, res).catch(next)); // product + chat photos (Meta downloads them)
 app.use(systemRouteFor(["/privacy", "/terms", "/data-deletion", "/api/meta/data-deletion", "/api/meta/deauthorize"]), require("./src/routes/legal"));
 app.use(["/webhooks/meta", "/api/webhooks/meta"], systemRoute, require("./src/routes/webhooks")); // both addresses work in the Meta app
@@ -183,7 +187,7 @@ if (require.main === module) {
   connectDB()
     .then(async () => {
       await seedAll();
-      const server = app.listen(config.PORT, () => {
+      const server = app.listen(config.PORT, config.LISTEN_HOST, () => {
         console.log(`🚀 Running on http://localhost:${config.PORT}`);
         runSystem(registerWebhooks); // tells Meta where to send messages/comments (no manual dashboard step)
         health.started();

@@ -11,7 +11,7 @@ const storage = require("../platform/storage");
 const rules = require("../services/mediaRules");
 const creative = require("../services/creative");
 
-const UPLOAD_DIR = path.join(__dirname, "..", "..", "uploads");
+const UPLOAD_DIR = require("../config").UPLOADS_DIR;
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const EXT = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif", "image/heic": ".heic", "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm", "video/3gpp": ".3gp", "video/x-matroska": ".mkv" };

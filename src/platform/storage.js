@@ -3,11 +3,11 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { S3 } = require("../config");
+const { S3, UPLOADS_DIR } = require("../config");
 const { fail } = require("../lib/errors");
 const { currentOrg } = require("../lib/tenant");
 
-const LOCAL = path.join(__dirname, "..", "..", "uploads");
+const LOCAL = UPLOADS_DIR;
 const client = S3.ENDPOINT ? require("../lib/s3") : null;
 
 const MIME_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/svg+xml": "svg", "video/mp4": "mp4", "application/pdf": "pdf", "text/csv": "csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx", "application/json": "json" };
