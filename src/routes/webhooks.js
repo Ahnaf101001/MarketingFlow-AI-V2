@@ -3,7 +3,7 @@
 const router = require("express").Router();
 const crypto = require("crypto");
 const { runSystem, runTenant } = require("../lib/tenant");
-const { SocialAccount, Conversation, ProcessedEvent } = require("../models");
+const { SocialAccount, Conversation, ProcessedEvent, WebhookEvent } = require("../models");
 const { graph } = require("../lib/graph");
 const { decrypt } = require("../lib/crypto");
 const { META } = require("../config");
@@ -186,15 +186,56 @@ async function onMessage(page, event, { channel = "Messenger", ownId = page.acco
 
   const work = () => messenger.oneAtATime(`${org}:${psid}`, async () => {
     let conv = await Conversation.findOne({ organizationId: org, psid });
+    // a picture already answered together with the words sent just before it (see picturesComing below)
+    if (msg?.mid && conv?.messages?.some((m) => m.mid === msg.mid)) return;
     if (!conv) conv = new Conversation({ organizationId: org, psid, channel, pageId: page.accountId });
     if (channel !== "Simulator") await fillProfile(page, conv, channel);
     if (ad) rememberAd(conv, ad);
     messenger.addMessage(conv, "customer", text, { mid: msg?.mid || null, image: images[0] || null });
+    // "And this one?" + a pasted picture are two events: the words come first, the picture ~0.5 s later at Meta (~2 s
+    // here). Answered alone, the words got the PREVIOUS product's summary card and the picture was matched afterwards.
+    // A short question that points at a picture waits a moment for it, and both are answered as one turn.
+    let photos = images;
+    if (!images.length && !audios.length && channel !== "Simulator" && pointsAtPicture(msg?.text)) {
+      const next = await picturesComing(org, psid, event.timestamp, POINTS_AT_PICTURE.test(msg.text) ? 6000 : 4000);
+      if (next.length) {
+        messenger.addMessage(conv, "customer", "[image]", { mid: next[0].mid, image: next[0].url });
+        photos = next.map((x) => x.url);
+      }
+    }
     if (!conv.isNew) require("../aisa/followups").cancelForConversation(org, conv._id, "customer replied").catch((e) => console.warn("followups:", e.message));
-    await agent.handleCustomerMessage(org, conv, text, { images, captions, audios, shared });
+    await agent.handleCustomerMessage(org, conv, text, { images: photos, captions, audios, shared });
     await conv.save();
   });
   await work().catch(async (e) => { await ProcessedEvent.deleteOne({ _id: eventKey }); throw e; });
+}
+
+// Words that point at a picture ("this one", "eta koto?", "এটার দাম"), and short price questions that name nothing
+// ("price?", "dam koto", "how much?"): a picture may be on its way
+const POINTS_AT_PICTURE = /\b(?:this|that|these|those)\s+(?:one|product|item|piece|model|pic|picture|photo|image)\b|\b(?:eta|eita|etar|eitar|etay|eitay|eti|ota|oita|otar|ei\s*(?:product|ta|ti|item|model|pic|chobi|ছবি))\b|এটা|এইটা|এটার|এইটার|এটি|এটির|এই\s*(?:পণ্য|প্রোডাক্ট|টা|টি|ছবি)|ওটা|ঐটা/i;
+const PRICE_ONLY = /\b(?:price|prize|dam|daam|rate|koto|how much|cost)\b|দাম|কত/i;
+function pointsAtPicture(text) {
+  const t = String(text || "").trim();
+  if (!t || t.length > 60 || /\d{2,}/.test(t)) return false; // a code or a quantity names the product already
+  return POINTS_AT_PICTURE.test(t) || (/\b(?:this|that)\b/i.test(t) && /[?？]/.test(t)) || (t.split(/\s+/).length <= 4 && PRICE_ONLY.test(t));
+}
+// The picture(s) the same person sent right after these words, from the saved webhook events (any worker saved them):
+// looked for until `wait` ms after the words were sent. Not handled yet: the picture's own turn sees its mid and stops.
+async function picturesComing(org, psid, sentAt, wait) {
+  const ts = Number(sentAt) || Date.now();
+  const end = Math.min(Date.now() + wait, Math.max(Date.now() + 1500, ts + wait));
+  for (;;) {
+    const rows = await WebhookEvent.find({ organizationId: org, createdAt: { $gte: new Date(ts - 5000) }, status: { $ne: "done" }, "payload.entry.messaging.sender.id": psid, "payload.entry.messaging.message.attachments.type": "image" }).select("payload").lean().catch(() => []);
+    const found = [];
+    for (const r of rows) for (const e of r.payload?.entry || []) for (const ev of e.messaging || []) {
+      const at = Number(ev.timestamp) || 0;
+      if (String(ev.sender?.id) !== psid || ev.message?.is_echo || at < ts || at > ts + wait) continue;
+      for (const a of ev.message?.attachments || []) if (a.type === "image" && a.payload?.url && !a.payload?.sticker_id) found.push({ mid: ev.message.mid, url: a.payload.url, at });
+    }
+    if (found.length) { found.sort((a, b) => a.at - b.at); return found.filter((f) => f.mid === found[0].mid); }
+    if (Date.now() >= end) return [];
+    await new Promise((r) => setTimeout(r, 350));
+  }
 }
 
 async function onFeedChange(page, v) {
@@ -219,3 +260,4 @@ async function onInstagramComment(ig, v) {
 
 module.exports = router;
 module.exports.handleEvents = handleEvents;
+module.exports._test = { pointsAtPicture, picturesComing };

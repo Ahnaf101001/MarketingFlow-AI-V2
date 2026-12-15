@@ -5,7 +5,10 @@ const shortCache = require("../lib/shortCache");
 const { Product } = require("../models");
 
 const TTL = 30000;
-const onSale = (org) => shortCache.memo("catalogue", org, TTL, () => Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).sort({ updatedAt: -1 }).lean());
+// Every product write clears it (model hooks, in both processes through Redis); between writes a copy up to 30 minutes
+// old is answered at once while a fresh one is read for the next message (the read takes 1-2 s from Atlas)
+const STALE = 30 * 60e3;
+const onSale = (org) => shortCache.memo("catalogue", org, TTL, () => Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).sort({ updatedAt: -1 }).lean(), { stale: STALE });
 
 // Grounded facts for an AI that must answer an open question (n8n tool search_live_catalogue, WF-COM-016 context,
 // WF-MKT-007 context): the products the text names (a model code beats words), each with its live price and exact stock

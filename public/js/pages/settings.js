@@ -74,7 +74,7 @@ async function draw(root) {
       ${toggle("needApproval", s.comments.needApproval, "Let me approve public replies first", "Replies wait in Comments until you press Approve")}
       ${toggle("hideSpam", s.comments.hideSpam, "Hide spam", "Comments with links or blocked words are hidden on Facebook")}</div>
       <p class="small muted">Complaints ("fake", "refund", "পাইনি"…) are never answered by the AI. They wait for you in Comments.</p>
-      ${advanced(`<div class="f2"><div><label>Wait before replying (seconds, looks more natural)</label><input type="number" name="delaySec" min="0" max="600" value="${s.comments.delaySec}"></div>
+      ${advanced(`<div class="f2"><div><label>Wait before replying to other comments (seconds, looks more natural). Price / stock / order questions about a product are answered at once, in public and in Messenger.</label><input type="number" name="delaySec" min="0" max="600" value="${s.comments.delaySec}"></div>
         <div><label>Blocked words (comma separated, treated as spam)</label><input name="blockedWords" value="${esc((s.comments.blockedWords || []).join(", "))}"></div></div>`)}`,
     zones: `<p class="small muted">Every order's delivery fee comes from these zones. The address is matched by area first (e.g. "Savar" → suburbs), then by district. If nothing matches, the default zone is used.${s.usingDefaultZones ? " You are using the built-in zones." : ""}</p>
       <div id="zones">${s.zones.map(zoneRow).join("")}</div>

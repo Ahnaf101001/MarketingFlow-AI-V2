@@ -3,6 +3,7 @@
 // names a shop by itself, and never sees a token.
 //   /internal/n8n/plan      key  { executionId, workflow }       -> { next }  the first thing to do
 //   /internal/n8n/step      key  { executionId, step, input }    -> { next }  runs a step, says what comes after it
+//   /internal/n8n/fast      key  { executionId, step }           -> { aiText } the grounded answer of a "fast" lane (no model)
 //   /internal/n8n/tick      key  { cadence }
 //   /internal/n8n/knowledge key  { executionId, query }        -> approved facts of the shop
 //   /internal/n8n/catalogue key  { executionId, query }        -> live products, prices, exact stock (rules only)
@@ -50,6 +51,15 @@ router.post("/n8n/step", need(stepKey), handle(async (req, res) => {
     const output = await events.stepOnce(run.organizationId, run._id, String(step), allowed);
     return { ok: true, ...output, step, stop: !!output.stop, next: await events.nextStep(run.organizationId, run._id) };
   }));
+}));
+
+// The "fast" lane: the AI step's answer from the shop's live data (services/fastLane.js). An empty aiText (the data
+// changed meanwhile) makes the step use its own rules, as when the model gives nothing.
+router.post("/n8n/fast", need(stepKey), handle(async (req, res) => {
+  const run = await runOf(req.body.executionId);
+  open(run);
+  const r = await runTenant(run.organizationId, () => events.fastAnswer(run.organizationId, run._id));
+  res.json({ ok: true, aiText: r?.aiText || "", why: r?.why || "", step: String(req.body.step || "") });
 }));
 
 router.post("/n8n/callback", handle(async (req, res) => {

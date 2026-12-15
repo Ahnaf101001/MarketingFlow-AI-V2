@@ -248,3 +248,134 @@ test("chat: \"delivery charge koto?\" is answered from the shop's delivery zones
   assert.equal(deliveryFeeAnswer(settings, "delivery kobe pabo?"), null, "delivery time: the approved facts / the model");
   assert.equal(deliveryFeeAnswer(settings, "AK 77 er dam koto?"), null);
 });
+
+/* ---------- 15 Dec live chat (Youth Extract): IH 60 photo, then "And this one?" + the IH 21 banner ---------- */
+const ih21b = item("ih21b", "IH 21 Nebulizer", 7286, 50, { category: "Nebulizer", mainCategory: "Health" });
+const ih60b = item("ih60b", "IH 60 Nebulizer", 7858, 50, { category: "Nebulizer", mainCategory: "Health" });
+const picSol = item("picsol", "Air Family Nebulizer (Pic Solution)", 2858, 0, { category: "Nebulizer", mainCategory: "Health", imageUrl: "/photos/phPicSol" });
+const NEB = [ih21b, ih60b, picSol];
+// a picture and a product photo of the SAME banner template: 10 bits apart (a look-alike, not the same picture)
+function lookAlike() {
+  const IM = require("../src/services/imageMatch"), jpeg = require("jpeg-js");
+  const W = 160, H = 120, px = Buffer.alloc(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4, v = (x * 5 + y * 3 + ((x / 16) | 0) * 50) % 256; px[i] = v; px[i + 1] = 255 - v; px[i + 2] = 90; px[i + 3] = 255; }
+  const buf = jpeg.encode({ data: px, width: W, height: H }, 90).data, h = IM.dhash(buf);
+  let far = BigInt(`0x${h}`); for (let b = 0; b < 10; b++) far ^= 1n << BigInt(b * 6);
+  return { buf, far: far.toString(16).padStart(16, "0") };
+}
+async function withOcr(text, fn) {
+  const { Photo } = require("../src/models"), pt = require("../src/services/pictureText");
+  const { buf, far } = lookAlike();
+  const keep = [pt.readText, Photo.find, Photo.findOne];
+  pt.readText = async () => ({ text, via: "ocr" });
+  Photo.find = () => ({ select: () => ({ lean: async () => [{ _id: "phPicSol", dhash: far }] }) });
+  Photo.findOne = () => ({ select: () => ({ lean: async () => null }) });
+  try { return await fn(buf); } finally { [pt.readText, Photo.find, Photo.findOne] = keep; }
+}
+
+test("photo: the IH 21 banner is the IH 21 (code + printed price), never the look-alike Pic Solution banner", async () => {
+  const IM = require("../src/services/imageMatch");
+  // what OCR really read from the customer's banner (three passes)
+  const real = await withOcr("New Qvvival, © NebEiESs Nr\nYew Qviival, Nebulizer | PRICE 7,286 TK\nProduct Code:IH21 = ,g%R", (b) => IM.identify("shop", b, NEB, { vision: false }));
+  assert.equal(real.best?.name, "IH 21 Nebulizer");
+  assert.equal(real.price, 7286);
+  assert.ok(real.candidates[0].via.includes("code"));
+  // OCR mistakes in the code are fixed: "1H 2l" = "IH 21"
+  const typo = await withOcr("Product Code : 1H 2l\nPRICE 7,286 TK", (b) => IM.identify("shop", b, NEB, { vision: false }));
+  assert.equal(typo.best?.name, "IH 21 Nebulizer");
+  // the code strip unreadable: the printed price + the kind of product ("Nebulizer" at ৳7,286)
+  const byPrice = await withOcr("New Arrival\nNebulizer\nPRICE 7,286 TK", (b) => IM.identify("shop", b, NEB, { vision: false }));
+  assert.equal(byPrice.best?.name, "IH 21 Nebulizer");
+  // nothing readable: the same-template banner is only a candidate to ask about, never the answer
+  const none = await withOcr("New Qvvival, © NebEiESs Nr", (b) => IM.identify("shop", b, NEB, { vision: false }));
+  assert.equal(none.best, null);
+  assert.deepEqual(none.candidates.map((c) => c.p.name), ["Air Family Nebulizer (Pic Solution)"]);
+  assert.deepEqual(none.candidates[0].via, ["look-alike"]);
+});
+
+test("photo: OCR code fixes and the 'one' that is no quantity", () => {
+  const pt = require("../src/services/pictureText"), flow = require("../src/services/orderFlow");
+  assert.ok(pt.fixCodes("Product Code : 1H 21").includes("IH 21"));
+  assert.ok(pt.fixCodes("IH 2l").includes("IH 21"));
+  assert.ok(pt.fixCodes("HS3O").includes("HS 30"));
+  assert.deepEqual(pt.fixCodes("KS 32 RH 301"), [], "a code read right is not changed");
+  assert.equal(pt.parse("Product Code: IH 2\nProduct Code:IH21").code, "IH21", "the whole code, not a cut one");
+  for (const t of ["And this one?", "which one?", "the blue one", "this one koto?"]) assert.equal(flow.quantityIn(t), null, t);
+  for (const [t, n] of [["I want one", 1], ["one piece", 1], ["one", 1], ["2 ta", 2]]) assert.equal(flow.quantityIn(t), n, t);
+});
+
+test("chat: \"And this one?\" waits for the picture sent with it, and both are one turn", async () => {
+  const wh = require("../src/routes/webhooks")._test;
+  for (const t of ["And this one?", "How much is this product?", "eta koto?", "price?", "এটার দাম কত?", "is this available?"]) assert.ok(wh.pointsAtPicture(t), t);
+  for (const t of ["IH 21 er dam koto", "Ami 10 ta order korbo", "I like that", "Name: Ahnaf"]) assert.ok(!wh.pointsAtPicture(t), t);
+  const { WebhookEvent } = require("../src/models");
+  const keep = WebhookEvent.find, ts = Date.now();
+  let calls = 0;
+  WebhookEvent.find = () => ({ select: () => ({ lean: async () => (++calls < 2 ? [] : [{ payload: { entry: [{ messaging: [{ sender: { id: "psid1" }, timestamp: ts + 450, message: { mid: "m.img", attachments: [{ type: "image", payload: { url: "https://x.test/ih21.png" } }] } }, { sender: { id: "other" }, timestamp: ts + 400, message: { mid: "m.no", attachments: [{ type: "image", payload: { url: "https://x.test/no.png" } }] } }] }] } }]) }) });
+  try {
+    const got = await wh.picturesComing("shop", "psid1", ts, 4000);
+    assert.deepEqual(got.map((g) => [g.mid, g.url]), [["m.img", "https://x.test/ih21.png"]], "the same person's picture, found on the second look");
+  } finally { WebhookEvent.find = keep; }
+});
+
+test("chat: a photo of another product puts the unconfirmed IH 60 cart aside and answers IH 21 ৳7,286 (50 in stock)", async () => {
+  const agent = require("../src/services/agent"), messenger = require("../src/services/messenger"), catalogue = require("../src/services/catalogue");
+  const IM = require("../src/services/imageMatch"), gateway = require("../src/ai/gateway"), { Cart } = require("../src/models");
+  const keep = [IM.identify, catalogue.onSale, messenger.reply, gateway.ruleAnswer, Cart.updateMany];
+  const sent = [];
+  IM.identify = async () => ({ best: ih21b, candidates: [{ p: ih21b, score: 20, via: ["code"] }], text: "Product Code:IH21 PRICE 7,286 TK", code: "IH21", price: 7286, stages: ["ocr", "hash"] });
+  catalogue.onSale = async () => NEB;
+  messenger.reply = async (org, conv, from, text) => { sent.push(text); return messenger.addMessage(conv, from, text); };
+  gateway.ruleAnswer = () => {};
+  Cart.updateMany = async () => ({});
+  const conv = { _id: "c1", messages: [{ from: "customer", text: "And this one?" }], language: "en", customerName: "Ahnaf", markModified() {}, draft: { status: "awaiting_confirm", version: 15, name: "Ahnaf", phone: "01725315443", address: "233, Model School Rd, Gopalganj", district: "Gopalganj", items: [{ productId: "ih60b", name: "IH 60 Nebulizer", qty: 1, price: 7858 }] } };
+  try {
+    const r = await agent.photoTurn("shop", conv, "https://x.test/ih21.png");
+    assert.equal(r.handled, true);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /IH 21 Nebulizer: ৳7,286, in stock ✅ \(50 available\)/);
+    assert.match(sent[0], /how many/i);
+    assert.doesNotMatch(sent[0], /summary|IH 60|Pic Solution/i);
+    assert.deepEqual([conv.draft.status, conv.draft.items.length, conv.draft.name, conv.draft.phone], ["collecting", 0, "Ahnaf", "01725315443"], "the cart is put aside, the details stay");
+    assert.ok(conv.messages.some((m) => m.from === "system" && /put aside: IH 60 Nebulizer × 1/.test(m.text)));
+    assert.deepEqual(conv.lastProductIds, ["ih21b"]);
+    // unsure: the close one is asked about, nothing is guessed
+    sent.length = 0;
+    IM.identify = async () => ({ best: null, candidates: [{ p: picSol, score: 0.5, via: ["look-alike"] }], text: "", code: "", price: null, stages: ["ocr", "hash"] });
+    await agent.photoTurn("shop", conv, "https://x.test/unclear.png");
+    assert.match(sent[0], /Is it this one\?/);
+  } finally { [IM.identify, catalogue.onSale, messenger.reply, gateway.ruleAnswer, Cart.updateMany] = keep; }
+});
+
+test("comment \"How much?\": the public reply and the private Messenger reply go out at once, together, and only once", async () => {
+  const comments = require("../src/services/comments"), catalogue = require("../src/services/catalogue"), gateway = require("../src/ai/gateway");
+  const { Comment, Conversation, Organization } = require("../src/models");
+  const ks = item("ks32b", "KS 32 Kitchen Scale", 1858, 40, { metaSource: { postId: "sim_post_ks32" } });
+  const keep = [Organization.findById, Comment.create, Comment.updateOne, Conversation.findOne, catalogue.onSale, gateway.ruleAnswer];
+  const statuses = [], conv = { messages: [], draft: { items: [], status: "collecting" }, markModified() {}, save: async () => {} };
+  let claimed = false, row = null;
+  Organization.findById = () => ({ select: () => ({ lean: async () => ({ comments: { autoReply: true, sendDm: true, delaySec: 30, needApproval: false }, zones: [] }) }) });
+  Comment.create = async (d) => (row = { ...d, _id: "cm1", isNew: false, dmSent: false, actions: [], async save() { statuses.push(this.status); return this; } });
+  Comment.updateOne = async (f, u) => { if (u.$set?.dmSent === true) { const first = !claimed; claimed = true; return { modifiedCount: first ? 1 : 0 }; } return { modifiedCount: 1 }; };
+  Conversation.findOne = async () => conv;
+  catalogue.onSale = async () => [ks];
+  gateway.ruleAnswer = () => {};
+  try {
+    const started = Date.now();
+    const c = await comments.handleNewComment("shop", { pageId: "sim_page", commentId: "sim_c_1", postId: "sim_post_ks32", fromName: "Ahnaf Khan", message: "How much?" });
+    assert.ok(Date.now() - started < 2000, "no 30 s wait");
+    assert.equal(c.status, "replied");
+    assert.ok(c.replySentAt instanceof Date);
+    assert.equal(c.dmSent, true);
+    assert.match(c.reply, /KS 32 Kitchen Scale/);
+    assert.match(c.reply, /৳1,858/);
+    assert.match(c.reply, /Messenger/);
+    assert.equal(statuses[0], "sending", "claimed before anything is sent: the delayed-reply job never posts it again");
+    assert.ok(conv.messages.some((m) => m.from === "ai" && /KS 32 Kitchen Scale/.test(m.text)), "the private reply is in the inbox chat");
+    assert.deepEqual(conv.lastProductIds, ["ks32b"]);
+    // the same comment again (Meta retries, a workflow retry): no second private reply
+    const before = conv.messages.length;
+    await comments.sendDm("shop", row, { product: ks, candidates: [ks] });
+    assert.equal(conv.messages.length, before);
+  } finally { [Organization.findById, Comment.create, Comment.updateOne, Conversation.findOne, catalogue.onSale, gateway.ruleAnswer] = keep; }
+});

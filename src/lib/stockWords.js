@@ -67,8 +67,11 @@ function similarText(list, lang) {
 }
 
 // One product, the facts a customer asks for: "BY 40 Electric Breast Pump Basic er dam ৳12,858, stock e ache ✅"
-function productFacts(p, lang, { all = [], similar = true } = {}) {
-  const lg = L(lang), s = stockState(p), price = priceText(p), line = stockLine(p, lg);
+// count: also the exact number in stock when there is plenty ("stock e ache ✅ (50 ti)"): the answer to a photo of
+// one product, where the customer asked "how much / is it there" about exactly that one
+function productFacts(p, lang, { all = [], similar = true, count = false } = {}) {
+  const lg = L(lang), s = stockState(p), price = priceText(p);
+  const line = stockLine(p, lg) + (count && s.state === "in" && Number.isFinite(s.available) ? { bn: ` (${s.available}টি)`, banglish: ` (${s.available} ti)`, en: ` (${s.available} available)` }[lg] : "");
   const head = { bn: `${p.name} এর দাম ${price}, ${line}`, banglish: `${p.name} er dam ${price}, ${line}`, en: `${p.name}: ${price}, ${line}` }[lg];
   if (s.state !== "out") return head;
   const alt = similar ? similarText(similarInStock(p, all), lg) : "";

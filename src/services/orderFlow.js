@@ -25,11 +25,23 @@ const NUMBER_WORDS = Object.fromEntries(Object.entries({
   pach: 5, pachta: 5, five: 5, একটা: 1, একটি: 1, দুইটা: 2, দুটো: 2, দুইটি: 2, দুটি: 2, তিনটা: 3, তিনটি: 3, চারটা: 4, চারটি: 4, পাঁচটা: 5, পাঁচটি: 5,
 }).map(([k, v]) => [k.normalize("NFC"), v]));
 // "10 ta", "১০টা", "5 pcs", "x3", "qty 2", "duita": the quantity, or null (a phone number or a house number is no quantity)
+// "one" counts after a buying word ("I want one", "order one", "just one") or before a unit ("one piece", "one ta"), or alone
+const ONE_BEFORE = new Set(["want", "need", "order", "buy", "take", "get", "give", "send", "add", "just", "only", "me", "lagbe", "nibo", "chai", "dao", "din"]);
+const ONE_AFTER = new Set(["piece", "pieces", "pcs", "pc", "unit", "units", "item", "ta", "ti", "more", "box", "set", "pack", "packet", "lagbe", "nibo", "chai"]);
+const ONE_IS_COUNT = (words, i) => words.length === 1 || ONE_BEFORE.has(words[i - 1]) || ONE_AFTER.has(words[i + 1]);
 function quantityIn(text) {
   const t = enDigits(text);
   const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:ta|ti|to|pcs?|piece|pieces|pis|units?|টা|টি|পিস|খানা)(?![a-z])/i) || t.match(/\b(?:qty|quantity|x)\s*:?\s*(\d{1,3})\b/i);
   if (m) { const n = parseInt(m[1], 10); return n >= 1 && n <= 999 ? n : null; }
-  for (const w of normalizeText(text).split(" ")) if (NUMBER_WORDS[w.normalize("NFC")]) return NUMBER_WORDS[w.normalize("NFC")];
+  const words = normalizeText(text).split(" ").filter(Boolean);
+  for (const [i, w] of words.entries()) {
+    const n = NUMBER_WORDS[w.normalize("NFC")];
+    if (!n) continue;
+    // English "one" is mostly a pronoun: "And this one?", "which one?", "the blue one" are no quantity (the model's cart
+    // line for the PREVIOUS product passed as "the customer gave a quantity" and its summary card was sent)
+    if (w === "one" && !ONE_IS_COUNT(words, i)) continue;
+    return n;
+  }
   return null;
 }
 

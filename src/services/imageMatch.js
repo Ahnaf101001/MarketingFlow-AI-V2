@@ -4,7 +4,12 @@
 //      "BY 40", "HS30") and price, matched against the catalogue (lib/productMatch.js). A printed price that is the
 //      product's own price makes the match surer; the price we quote is always the catalogue's (FR-COM-AR-02).
 //   2. Perceptual hash: a 64-bit difference hash (dHash) of the picture, compared with the shop's product photos (the hash
-//      of each product photo is kept on the photo, made once). A distance of a few bits = the same picture.
+//      of each product photo is kept on the photo, made once). A distance of a few bits = the same picture. A shop's
+//      banners share one template (logo, dark blue, "PRICE" box, "Order Now"): two DIFFERENT products' banners came out
+//      10 bits apart, so a far match only makes a product a candidate, never the answer by itself.
+// Order of trust: the model code read in the picture (with its printed price: surer), then the same picture, then the
+// printed price + the kind of product ("Nebulizer" at ৳7,286 = IH 21 when the code strip can't be read), then the name.
+// Never a random product of the same category: unsure -> up to three candidates, and the customer is asked which.
 //   3. A self-hosted vision model, only when one is loaded (Super Admin → AI): it may add a product the first two missed
 //      and a description; without one, stages 1 and 2 are the answer.
 // -> { best, candidates: [{ p, score, via }], text, code, price, stages, note }
@@ -14,7 +19,8 @@ const PM = require("../lib/productMatch");
 const pictureText = require("./pictureText");
 
 const MAX_BYTES = 6 * 1024 * 1024;
-const NEAR_BITS = 10; // of 64: the same picture (resized, recompressed, a sticker added)
+const NEAR_BITS = 10; // of 64: may be the same picture (resized, recompressed, a sticker added) or the same template
+const SAME_BITS = 5; // of 64: the same picture
 
 /* ---------- the picture's bytes ---------- */
 async function bufferOf(source) {
@@ -28,14 +34,8 @@ async function bufferOf(source) {
 }
 
 /* ---------- perceptual hash (dHash) ---------- */
-// JPEG and PNG are decoded in JavaScript (jpeg-js, pngjs); another format has no hash (OCR still reads it)
-function pixels(buffer) {
-  try {
-    if (buffer[0] === 0xff && buffer[1] === 0xd8) { const j = require("jpeg-js").decode(buffer, { useTArray: true, maxMemoryUsageInMB: 256, maxResolutionInMP: 40 }); return { w: j.width, h: j.height, d: j.data }; }
-    if (buffer[0] === 0x89 && buffer[1] === 0x50) { const p = require("pngjs").PNG.sync.read(buffer); return { w: p.width, h: p.height, d: p.data }; }
-  } catch { /* a broken picture has no hash */ }
-  return null;
-}
+// JPEG and PNG are decoded in JavaScript (lib/pixels.js); another format has no hash (OCR still reads it)
+const pixels = (buffer) => require("../lib/pixels").decode(buffer);
 // the picture made 9 × 8 grey (each cell the average of its pixels), then one bit per cell: brighter than the next one
 function dhash(buffer) {
   const px = pixels(buffer);
@@ -88,16 +88,26 @@ async function identify(org, source, products, { vision = true } = {}) {
   const read = await pictureText.readText(buffer).catch(() => null);
   if (read?.text) {
     out.stages.push("ocr");
+    // what OCR read, plus the same codes with its usual mistakes fixed ("1H 21", "IH 2l" -> "IH 21")
+    const fixed = pictureText.fixCodes(read.text);
+    const all = [read.text, ...fixed].join("\n");
     out.text = read.text.replace(/\s+/g, " ").trim().slice(0, 600);
-    const parsed = pictureText.parse(read.text);
-    out.code = parsed.code || [...PM.codesInText(read.text)][0] || "";
-    out.price = parsed.price;
-    const r = PM.resolve(read.text, products, { max: 5 });
+    const parsed = pictureText.parse(all);
+    out.code = parsed.code || [...PM.codesInText(all)][0] || "";
+    out.price = parsed.price ?? parsed.prices?.[0] ?? null;
+    const printed = parsed.prices || (parsed.price != null ? [parsed.price] : []);
+    const ownPrice = (p) => printed.some((n) => Math.abs((p.price || 0) - n) < 1 || (p.variants || []).some((v) => Math.abs((v.price ?? p.price) - n) < 1));
+    const r = PM.resolve(all, products, { max: 5 });
     for (const c of r.candidates) {
       // the price printed in the picture is the product's own price: surer (a banner of the same model with another price
       // still matches by its code)
-      const own = (c.p.variants || []).some((v) => Math.abs((v.price ?? c.p.price) - (parsed.price || -1)) < 1) || Math.abs((c.p.price || 0) - (parsed.price || -1)) < 1;
-      add(c.p, c.score + (own ? 3 : 0) + (r.best === c.p ? 2 : 0), "ocr");
+      add(c.p, c.score + (ownPrice(c.p) ? 3 : 0) + (r.best === c.p ? 2 : 0), c.code ? "code" : "ocr");
+    }
+    // no code could be read: the printed price and the kind of product the banner names ("Nebulizer", ৳7,286)
+    if (!r.candidates.some((c) => c.code) && printed.length) {
+      const words = new Set(PM.tokens(all).filter((w) => w.length >= 4));
+      const byPrice = products.filter((p) => ownPrice(p) && PM.tokens(p.name).some((w) => w.length >= 4 && words.has(w)));
+      if (byPrice.length && byPrice.length <= 3) for (const p of byPrice) add(p, byPrice.length === 1 ? 9 : 5, "price");
     }
   }
   // 2. the picture itself
@@ -109,7 +119,8 @@ async function identify(org, source, products, { vision = true } = {}) {
       const ph = hashes.get(String(p.imageUrl || "").split("/").pop());
       if (!ph) continue;
       const d = distance(h, ph);
-      if (d <= NEAR_BITS) add(p, 12 - d, "picture");
+      if (d <= SAME_BITS) add(p, 12 - d, "picture");
+      else if (d <= NEAR_BITS) add(p, (NEAR_BITS + 1 - d) / 2, "look-alike"); // the same template, maybe another product
     }
   }
   // 3. a vision model, when one is loaded: only adds (never a reason to fail)
@@ -126,7 +137,9 @@ async function identify(org, source, products, { vision = true } = {}) {
   const ranked = [...scores.values()].sort((a, b) => b.score - a.score).map((x) => ({ p: x.p, score: x.score, via: [...x.via] }));
   out.candidates = ranked.slice(0, 3);
   const [top, second] = ranked;
-  if (top && (!second || top.score - second.score >= 2.5 || (top.via.includes("picture") && !second.via.includes("picture")))) out.best = top.p;
+  // a look-alike alone (the same banner template) is never the answer: it is a candidate to ask about
+  const sure = top && top.via.some((v) => ["code", "picture", "price", "ocr", "vision"].includes(v));
+  if (sure && (!second || top.score - second.score >= 2.5 || (top.via.includes("code") && !second.via.includes("code")) || (top.via.includes("picture") && !second.via.includes("picture") && !second.via.includes("code")))) out.best = top.p;
   return out;
 }
 

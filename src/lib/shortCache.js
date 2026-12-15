@@ -5,12 +5,24 @@
 const stores = new Map();
 const store = (ns) => stores.get(ns) || stores.set(ns, new Map()).get(ns);
 
-async function memo(ns, key, ttl, load) {
-  const s = store(ns), k = String(key), hit = s.get(k);
-  if (hit && hit.until > Date.now()) return structuredClone(await hit.value);
+// stale (ms): an entry older than ttl but younger than ttl + stale is still answered at once, and read again in the
+// background for the next caller. Only for data whose every write clears the entry (model hooks + the Redis bus below):
+// the shop's catalogue (services/catalogue.js) took 1.2-2.3 s to read from Atlas, and a comment's private reply waited.
+async function memo(ns, key, ttl, load, { stale = 0 } = {}) {
+  const s = store(ns), k = String(key), hit = s.get(k), now = Date.now();
+  if (hit && hit.until > now) return structuredClone(await hit.value);
+  if (hit && stale && hit.settled && hit.until + stale > now) {
+    if (!hit.refreshing) {
+      hit.refreshing = true;
+      const next = Promise.resolve().then(load);
+      next.then((v) => { if (s.get(k) === hit) s.set(k, { until: Date.now() + ttl, value: Promise.resolve(v), settled: true }); }, () => { hit.refreshing = false; });
+    }
+    return structuredClone(await hit.value);
+  }
   const value = Promise.resolve().then(load); // a real promise: a Mongoose query (a thenable) runs only once
-  s.set(k, { until: Date.now() + ttl, value });
-  try { return structuredClone(await value); } catch (e) { s.delete(k); throw e; } // a failed read is not kept
+  const entry = { until: now + ttl, value };
+  s.set(k, entry);
+  try { const v = await value; entry.settled = true; return structuredClone(v); } catch (e) { if (s.get(k) === entry) s.delete(k); throw e; } // a failed read is not kept
 }
 const forgetHere = (ns, key) => (key === undefined ? store(ns).clear() : store(ns).delete(String(key)));
 

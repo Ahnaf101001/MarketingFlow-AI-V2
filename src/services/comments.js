@@ -69,6 +69,10 @@ function productOf(comment, products) {
 const productInCaption = (caption, products) => PM.resolve(String(caption || "").slice(0, 800), products).best;
 
 const posts = new Map(); // post id -> { text, picture, until }: one Graph call per post per 10 minutes
+// post id -> the product(s) found for it (by its caption or picture), for 6 hours: the next comment under the same post
+// needs no Graph call and no OCR, so its private reply goes out at once (the customer's Messenger opened before it came)
+const postProducts = new Map();
+const POST_PRODUCT_MS = 6 * 3600e3;
 async function postInfo(org, comment) {
   const id = String(comment.postId || "");
   if (!id || /^sim/.test(id)) return { text: "", picture: "" };
@@ -92,14 +96,27 @@ async function findProducts(org, comment, products) {
   if (named.best) return { product: named.best, candidates: [named.best], via: "comment" };
   const linked = onPost(comment, products);
   if (linked.length === 1) return { product: linked[0], candidates: linked, via: "post" };
+  // the same post answered a little earlier: its product(s) again, live from the catalogue (price and stock of now)
+  const key = `${org}:${comment.postId || ""}`, known = !comment.photo && comment.postId && postProducts.get(key);
+  if (known && known.until > Date.now()) {
+    const again = known.ids.map((id) => products.find((p) => String(p._id) === id)).filter(Boolean);
+    if (again.length === known.ids.length) return { product: again.length === 1 ? again[0] : null, candidates: again, via: `${known.via} (remembered)` };
+  }
+  const remember = (found) => {
+    if (comment.postId && !comment.photo && (found.product || found.candidates.length)) {
+      if (postProducts.size > 2000) postProducts.clear();
+      postProducts.set(key, { ids: (found.product ? [found.product] : found.candidates).map((p) => String(p._id)), via: found.via, until: Date.now() + POST_PRODUCT_MS });
+    }
+    return found;
+  };
   const info = await postInfo(org, comment).catch(() => ({ text: "", picture: "" }));
   const caption = PM.resolve(String(info.text || "").slice(0, 800), products);
-  if (caption.best) return { product: caption.best, candidates: [caption.best], via: "caption" };
+  if (caption.best) return remember({ product: caption.best, candidates: [caption.best], via: "caption" });
   for (const [url, via] of [[comment.photo, "comment photo"], [!caption.candidates.length && !linked.length ? info.picture : "", "post picture"]]) {
     if (!url) continue;
     const seen = await require("./imageMatch").identify(org, url, products).catch(() => null);
-    if (seen?.best) return { product: seen.best, candidates: [seen.best], via, seen };
-    if (seen?.candidates?.length > 1) return { product: null, candidates: seen.candidates.map((c) => c.p), via, seen };
+    if (seen?.best) return remember({ product: seen.best, candidates: [seen.best], via, seen });
+    if (seen?.candidates?.length > 1) return remember({ product: null, candidates: seen.candidates.map((c) => c.p), via, seen });
   }
   const several = [named.candidates, linked.length ? linked.map((p) => ({ p })) : [], caption.candidates].find((l) => l.length > 1) || [];
   return { product: null, candidates: several.map((c) => c.p).slice(0, 3), via: several.length ? "several" : "" };
@@ -350,6 +367,9 @@ async function finishComment(org, comment, settings, o, found, products = []) {
   comment.productName = product?.name || (candidates.length ? candidates.map((p) => p.name).join(" / ").slice(0, 200) : "");
   if (!isSimulated(comment)) comment.postText = (await postCaption(org, comment).catch(() => "")).slice(0, 300);
   const notCarried = !product && !candidates.length && ["price", "stock", "size", "order"].includes(category) ? PM.notCarried(comment.message, products) || "" : "";
+  // A buying question about a product we know: the private Messenger reply AND the public answer go out now, together.
+  // The customer's Messenger opens the moment the private reply arrives; the public answer no longer comes 30 s+ later.
+  if (settings.autoReply && !settings.needApproval && dmWanted(settings, category) && !notCarried && (product || candidates.length)) return replyNow(org, comment, o, found, products);
   if (dmWanted(settings, category) && !notCarried) await sendDm(org, comment, found).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
   const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm: comment.dmSent, candidates, all: products, notCarried }) : "";
   if (!text) {
@@ -367,6 +387,38 @@ async function finishComment(org, comment, settings, o, found, products = []) {
   else {
     comment.status = "waiting";
     comment.replySendAt = new Date(Date.now() + Math.max(0, Math.min(600, settings.delaySec)) * 1000);
+  }
+  return comment.save();
+}
+
+// Both replies at once (Promise.allSettled). The comment is claimed first (status "sending"): the delayed-reply job
+// (sendWaitingReplies) and a retried workflow never post it again, and the private reply has its own one-time claim
+// (dmSent, in sendDm). The public text says "details in Messenger" only when the private reply really went: if it
+// failed, the public reply is corrected (Facebook) and the error is kept on the comment.
+async function replyNow(org, comment, o, found, products) {
+  const { product, candidates } = found;
+  const zones = o?.zones?.length ? o.zones : DEFAULT_ZONES, lang = languageOf(comment.message);
+  const withDm = templateReply(comment.category, product, zones, lang, { dm: true, candidates, all: products });
+  const withoutDm = templateReply(comment.category, product, zones, lang, { dm: false, candidates, all: products });
+  comment.status = "sending";
+  comment.reply = withDm;
+  await comment.save();
+  const [dm, pub] = await Promise.allSettled([sendDm(org, comment, found), postPublicReply(org, comment, withDm)]);
+  if (dm.status === "rejected") {
+    comment.error = `Private message failed: ${metaProblem(dm.reason)}`;
+    if (pub.status === "fulfilled" && withoutDm && withoutDm !== withDm) {
+      comment.reply = withoutDm;
+      if (!isSimulated(comment) && comment.replyId && comment.platform !== "Instagram") {
+        const { token } = await pageToken(org, comment.pageId).catch(() => ({}));
+        if (token) await graph(`/${comment.replyId}`, { token, method: "POST", body: { message: withoutDm } }).catch(() => {});
+      }
+    }
+  }
+  if (pub.status === "rejected") { // the delayed-reply job tries the public answer again (without the Messenger line when no DM went)
+    comment.status = "waiting";
+    comment.reply = comment.dmSent ? withDm : withoutDm;
+    comment.replySendAt = new Date();
+    comment.error = [comment.error, `Reply failed: ${metaProblem(pub.reason)}`].filter(Boolean).join(" · ").slice(0, 500);
   }
   return comment.save();
 }

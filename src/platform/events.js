@@ -105,7 +105,7 @@ async function advance({ org, id }, job) {
   const next = await nextStep(org, id);
   if (next.lane === "done") return finish(org, id, { status: "succeeded" });
   if (next.lane === "unknown") return finish(org, id, { status: "failed", error: next.error });
-  try { await stepOnce(org, id, next.step); } catch (e) {
+  try { await stepOnce(org, id, next.step, next.lane === "fast" ? { aiText: (await fastAnswer(org, id))?.aiText } : {}); } catch (e) {
     const hopeless = e.permanent || (e.status >= 400 && e.status < 500 && e.status !== 429 && e.status !== 409);
     if (!job || hopeless || job.attemptsMade + 1 >= (job.opts?.attempts || 1)) return finish(org, id, { status: "failed", error: e.message });
     throw e;
@@ -159,11 +159,13 @@ async function runStep(org, id, step, input = {}) {
 // What n8n does next in a run. The order of the steps is only in data/workflows.js; n8n holds no list of its own.
 //   { lane: "step", step }                  run this step
 //   { lane: <AI task>, step, task, aiUser } ask the AI Gateway first, then run the step with the text
+//   { lane: "fast", step, task }            the live data already answers it (services/fastLane.js): POST /internal/n8n/fast
+//                                           gives the grounded text, then the step runs with it (no model)
 //   { lane: "done" }                        no step left, or a step found nothing to do (stop)
 //   { lane: "unknown", error }              not a workflow of ours
 // A run that is tried again goes on after its last finished step.
 async function nextStep(org, id, workflow = null) {
-  const run = await WorkflowRun.findOne({ _id: id, organizationId: org }).select("workflowKey steps").lean();
+  const run = await WorkflowRun.findOne({ _id: id, organizationId: org }).select("workflowKey steps payload").lean();
   if (!run) throw Object.assign(new Error("Unknown execution"), { status: 404 });
   const def = WORKFLOWS.find((w) => w.key === run.workflowKey);
   if (!def || (workflow !== null && workflow !== run.workflowKey)) return { lane: "unknown", error: `Unknown workflow ${String(workflow ?? run.workflowKey).slice(0, 60)}` };
@@ -172,7 +174,19 @@ async function nextStep(org, id, workflow = null) {
   if (!step) return { lane: "done" };
   if (def.ai?.before !== step) return { lane: "step", step };
   const { aiUser } = Object.assign({}, ...ok.map((s) => s.output || {})); // made by our own step, never taken from the event
+  if (aiUser && (await fastText(org, def, run))) return { lane: "fast", step, task: def.ai.task };
   return aiUser ? { lane: def.ai.task, step, task: def.ai.task, aiUser } : { lane: "step", step };
+}
+// The grounded answer of a run's AI step, when the live data already has it (services/fastLane.js), else null
+async function fastText(org, def, run) {
+  if (!def?.ai?.task) return null;
+  const state = Object.assign({}, run.payload, ...(run.steps || []).filter((s) => s.ok).map((s) => s.output || {}));
+  return require("../services/fastLane").grounded(org, def.ai.task, state).catch(() => null);
+}
+async function fastAnswer(org, id) {
+  const run = await WorkflowRun.findOne({ _id: id, organizationId: org }).select("workflowKey steps payload").lean();
+  const def = run && WORKFLOWS.find((w) => w.key === run.workflowKey);
+  return (def && (await fastText(org, def, run))) || null;
 }
 
 async function finish(org, id, { status, output = null, error = "", n8nExecutionId = "" }) {
@@ -209,4 +223,4 @@ queue.handle("automation", "dispatch", dispatch);
 queue.handle("automation", "advance", advance);
 queue.handle("automation", "watch", async ({ org, id }) => { const r = await WorkflowRun.findOne({ _id: id, organizationId: org }).select("status").lean(); if (r?.status === "sent") await runHere(org, id); });
 
-module.exports = { sign, verify, seed, emit, startRun, dispatch, runHere, advance, recoverRuns, stepOnce, runStep, nextStep, finish, retry, definitions, runRules };
+module.exports = { sign, verify, seed, emit, startRun, dispatch, runHere, advance, recoverRuns, stepOnce, runStep, nextStep, fastAnswer, finish, retry, definitions, runRules };

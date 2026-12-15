@@ -695,6 +695,16 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   // a product question that also asks about delivery / payment / returns: the model answers the whole of it
   if (q.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(t))) return false;
   gateway.ruleAnswer(org, "support.reply");
+  // a question about ONE other product ("IH 21 er dam koto?" while the IH 60 waits for Confirm): that is what they want
+  // now, the old cart is put aside and its summary is not repeated under the answer
+  const named = namedProducts((await catalogue.onSale(org)).map(flow.plain), normalizeText(t));
+  if (named.length === 1 && (await switchProduct(org, conv, named[0], "question"))) {
+    conv.lastProductIds = [String(named[0]._id)];
+    const m = await messenger.reply(org, conv, "ai", q.text);
+    m.meta = { via: "database", intent: q.intent, confidence: 100 };
+    conv.slaDueAt = null;
+    return true;
+  }
   const pending = flow.pendingText(d, draftMissing(d), lang);
   const m = await messenger.reply(org, conv, "ai", pending ? `${q.text}\n\n${pending}` : q.text, d.status === "awaiting_confirm" ? BUTTONS : []);
   m.meta = { via: "database", intent: q.intent, confidence: 100 };
@@ -716,14 +726,28 @@ async function handleCustomerMessage(org, conv, text, options = {}) {
 // it (prices and stock change) and its items must not steer a new question. Name, phone and address stay; a note in the
 // chat keeps what was in it, so a person (or the customer) can pick it up again.
 const OLD_CART_MS = 3 * 86400e3;
-function putAsideOldCart(conv, now = Date.now()) {
+const openCart = (conv) => !!conv?.draft && ["collecting", "awaiting_confirm"].includes(conv.draft.status) && (conv.draft.items || []).length > 0;
+// The unconfirmed cart is put aside: a note in the chat keeps what was in it, the items go, name / phone / address stay
+function setCartAside(conv, note) {
   const d = conv.draft;
-  if (!d || !["collecting", "awaiting_confirm"].includes(d.status) || !(d.items || []).length) return false;
-  if (!conv.lastCustomerAt || now - new Date(conv.lastCustomerAt) < OLD_CART_MS) return false;
   const what = d.items.map((i) => `${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty}`).join(", ");
-  messenger.addMessage(conv, "system", `🕓 Unfinished cart from ${new Date(conv.lastCustomerAt).toISOString().slice(0, 10)} put aside after 3 days: ${what}`.slice(0, 500));
+  messenger.addMessage(conv, "system", `${note}: ${what}`.slice(0, 500));
   conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: (d.version || 0) + 1, items: [], status: "collecting" };
   conv.markModified?.("draft");
+  return true;
+}
+function putAsideOldCart(conv, now = Date.now()) {
+  if (!openCart(conv)) return false;
+  if (!conv.lastCustomerAt || now - new Date(conv.lastCustomerAt) < OLD_CART_MS) return false;
+  return setCartAside(conv, `🕓 Unfinished cart from ${new Date(conv.lastCustomerAt).toISOString().slice(0, 10)} put aside after 3 days`);
+}
+// The customer moved on to ANOTHER product (a photo of it, or a question about it) while a cart waits: that product is
+// what they want now. The old cart is put aside, so its summary card is never sent again for "And this one?" (an IH 60
+// card came back for a photo of the IH 21). An order word keeps the cart ("IH 21 o nibo"): the order rules add to it.
+async function switchProduct(org, conv, product, how) {
+  if (!product || !openCart(conv) || conv.draft.items.some((i) => String(i.productId) === String(product._id))) return false;
+  setCartAside(conv, `🛒 Customer asked about another product (${product.name}, ${how}); unconfirmed cart put aside`);
+  await Cart.updateMany({ organizationId: org, conversationId: conv._id, status: "open" }, { status: "cancelled", lastActiveAt: new Date() }).catch(() => {});
   return true;
 }
 async function handleInShop(org, conv, text, { images = [], captions = [], audios = [], shared = [], attempt = 0, lead = null } = {}) {
@@ -747,7 +771,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   // "an order in progress", so "kiki product ase?" skipped every rule answer and the model re-sent the old summary card
   // (three times, in a real chat). Only a draft that is still collecting or waiting for Confirm is an order in progress.
   const kept = conv.draft || { items: [], status: "collecting" };
-  const d = kept.status === "placed" ? { ...kept, items: [] } : kept;
+  let d = kept.status === "placed" ? { ...kept, items: [] } : kept;
   const plain = String(text || "").replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim(); // drop emoji and dots
   let ownWords = ATTACHMENT_ONLY.test(String(text || "").trim()) ? "" : String(text || ""); // what the customer said (not our note about an attachment)
 
@@ -758,6 +782,16 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   }
   // A like (👍) or sticker: nothing to answer, except while an order waits for Confirm (the AI decides if it means yes)
   if (/^\[sticker\]$/i.test(String(text || "").trim()) && d.status !== "awaiting_confirm") return;
+  // A photo WITH words: Messenger sends "And this one?" and the pasted picture as two events a moment apart, and
+  // routes/webhooks.js joins them into this one turn. The picture says which product: it is matched first, and its answer
+  // (name, live price, stock) answers "And this one?" / "eta koto?" / "price please". Words that order ("2 ta nibo") go
+  // on to the order rules, now about that product.
+  if (images.length && !audios.length && ownWords.trim()) {
+    const seen = await photoTurn(org, conv, images[0]).catch((e) => { console.warn("photo:", e.message); return null; });
+    if (seen?.handled && !flow.wantsToOrder(ownWords) && flow.quantityIn(ownWords) === null) return;
+    if (seen?.text) text = `${text}\n${seen.text}`;
+    d = conv.draft || d; // a cart put aside for the photo's product
+  }
   // A photo: services/imageMatch.js tells which of our products it shows (printed code / name, the picture itself), then
   // the database answers (photoTurn). A photo of writing goes to the AI as text.
   // A shared post / reel / story, a sticker or a voice message: see attachmentText() above.
@@ -1744,14 +1778,16 @@ async function photoTurn(org, conv, image) {
   };
   if (seen.best) {
     messenger.addMessage(conv, "system", `📷 Photo matched: ${seen.best.name}${seen.code ? ` (code ${seen.code})` : ""} · by ${how}`);
+    await switchProduct(org, conv, seen.best, "photo");
     const ask = SW.stockState(seen.best).state === "out" ? "" : { en: "Would you like to order? Tell me how many.", banglish: "Order korte chaile koyta lagbe janan 😊", bn: "অর্ডার করতে চাইলে কয়টি লাগবে জানান 😊" }[lang];
-    return answer([SW.productFacts(seen.best, lang, { all }), ask].filter(Boolean).join("\n"), "photo_product", [seen.best._id]);
+    return answer([SW.productFacts(seen.best, lang, { all, count: true }), ask].filter(Boolean).join("\n"), "photo_product", [seen.best._id]);
   }
-  if (seen.candidates.length > 1) {
+  if (seen.candidates.length) { // unsure: the close ones (a look-alike banner too), and the customer says which
     const list = seen.candidates.slice(0, 3).map((c) => c.p);
-    messenger.addMessage(conv, "system", `📷 Photo: ${list.length} close products (${list.map((p) => p.name).join(", ")}) · by ${how}`);
-    const head = { en: "This looks like one of these:", banglish: "Eta ei product gulor moddhe ekta mone hocche:", bn: "এটি এই পণ্যগুলোর একটি মনে হচ্ছে:" }[lang];
-    const ask = { en: "Which one is it?", banglish: "Kon ta? Nam likhe dile dam ar stock janiye dibo 😊", bn: "কোনটি? নাম লিখলেই দাম আর স্টক জানিয়ে দেব 😊" }[lang];
+    messenger.addMessage(conv, "system", `📷 Photo: ${list.length} close product${list.length > 1 ? "s" : ""} (${list.map((p) => p.name).join(", ")}) · by ${how}${seen.code ? ` · code read: ${seen.code}` : ""}`);
+    const one = list.length === 1;
+    const head = one ? { en: "Is it this one?", banglish: "Eta ki ei product ta?", bn: "এটি কি এই পণ্যটি?" }[lang] : { en: "This looks like one of these:", banglish: "Eta ei product gulor moddhe ekta mone hocche:", bn: "এটি এই পণ্যগুলোর একটি মনে হচ্ছে:" }[lang];
+    const ask = one ? { en: "If not, write the product name or code and I'll tell you the price and stock 😊", banglish: "Na hole product er nam ba code likhe din, dam ar stock janiye dibo 😊", bn: "না হলে পণ্যের নাম বা কোড লিখুন, দাম আর স্টক জানিয়ে দেব 😊" }[lang] : { en: "Which one is it?", banglish: "Kon ta? Nam likhe dile dam ar stock janiye dibo 😊", bn: "কোনটি? নাম লিখলেই দাম আর স্টক জানিয়ে দেব 😊" }[lang];
     return answer(`${head}\n${list.map((p) => SW.listLine(p, lang)).join("\n")}\n${ask}`, "photo_choice", list.map((p) => p._id));
   }
   messenger.addMessage(conv, "system", `📷 Photo read (${how}): no product of the shop in it${seen.text ? ` · written: "${seen.text.slice(0, 160)}"` : ""}`);

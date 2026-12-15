@@ -626,6 +626,7 @@ test("comment \"Price koto?\": answered right under the comment with the product
       const cid = `${s.page.accountId}_post32_c${Date.now()}`, psid = `psidp${Date.now()}`;
       calls.length = 0;
       on("POST", new RegExp(`^/${s.page.accountId}/messages$`), (call) => (call.body?.recipient?.comment_id ? { recipient_id: psid, message_id: "mp1" } : { message_id: "mp2" }));
+      on("POST", new RegExp(`^/${cid}/comments$`), () => ({ id: `${s.page.accountId}_post32_r1` }));
       const c = await engine.handleNewComment(shop2, { pageId: s.page.accountId, commentId: cid, postId: `${s.page.accountId}_post32`, fromName: "Ahnaf Khan", message: "Price koto?" });
       assert.equal(c.category, "price");
       assert.equal(c.productName, "KS 32 Kitchen Scale", "the post's own product");
@@ -637,9 +638,8 @@ test("comment \"Price koto?\": answered right under the comment with the product
       const conv = await M.Conversation.findOne({ organizationId: shop2, psid }).lean();
       assert.ok(conv, "the chat is in the Inbox");
       assert.deepEqual(conv.lastProductIds, [String(s.ks32._id)], "with the product ready: \"2 ta nibo\" is about it");
-      // the reply is due: it is posted under that exact comment, and Meta's id of the reply is kept
-      await M.Comment.updateOne({ _id: c._id }, { $set: { replySendAt: new Date(Date.now() - 1000) } });
-      on("POST", new RegExp(`^/${cid}/comments$`), () => ({ id: `${s.page.accountId}_post32_r1` }));
+      // a product question is answered at once (no shop delay), together with the private reply: posted under that exact
+      // comment, Meta's id of the reply kept; the delayed-reply job posts nothing more
       await engine.sendWaitingReplies();
       const sent = asked("POST", new RegExp(`^/${cid}/comments$`));
       assert.equal(sent.length, 1);

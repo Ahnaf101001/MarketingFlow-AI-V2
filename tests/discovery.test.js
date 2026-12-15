@@ -107,11 +107,15 @@ test("workflows: discovery and popularity are steps of the one step engine (n8n 
   // n8n stays the same loop: no new branch, no Meta or AI provider node
   const wf = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "n8n", "MarketingFlow-AI-V2.json"), "utf8"));
   assert.equal(wf.id, "MfAiV2Workflow01");
-  assert.equal(wf.nodes.length, 33);
+  assert.equal(wf.nodes.length, 34);
+  // the fast lane: an AI step the live data already answers takes /internal/n8n/fast, then the same Run Step
+  const fast = wf.nodes.find((n) => n.name === "Fast Grounded Lookup");
+  assert.ok(fast && /\/internal\/n8n\/fast$/.test(fast.parameters.url) && fast.credentials.httpHeaderAuth.id === "MfV2StepKeyHdr01");
+  assert.deepEqual(wf.connections["Fast Grounded Lookup"].main[0].map((c) => c.node), ["Run Step"]);
   assert.ok(wf.nodes.some((n) => n.name === "search_live_catalogue" && /\/internal\/n8n\/catalogue$/.test(n.parameters.url)), "the agent reads live products, prices and stock");
   assert.ok(!JSON.stringify(wf).includes("graph.facebook.com"));
   assert.ok(!wf.nodes.some((n) => /openAi$|anthropic|gemini|googlePalm/i.test(n.type) && !/lmChatOpenAi/.test(n.type)));
-  assert.equal(wf.nodes.find((n) => n.name === "Next Action").parameters.rules.values.length, 1 + WORKFLOWS.filter((w) => w.ai).length);
+  assert.equal(wf.nodes.find((n) => n.name === "Next Action").parameters.rules.values.length, 2 + WORKFLOWS.filter((w) => w.ai).length); // step, the AI lanes, fast
 });
 
 test("scanner names (13 Dec live scan): OCR stock words, order instructions, two products in one name, hashtag names", () => {
