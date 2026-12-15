@@ -103,6 +103,10 @@ app.use(systemRouteFor(["/pay/", "/webhooks/payments/", "/webhooks/courier/", "/
 app.use("/api/auth", noOperators, auditRequests, systemRoute, require("./src/routes/auth"));
 // The chat bubble on shops' own websites (public/widget.js) + a page to try it
 app.use("/api/widget", systemRoute, require("./src/routes/widget"));
+// DIT-AISA-SRS-001 M23: signed wallet top-up callbacks (provider signature, not a member login)
+app.post("/api/aisa/webhooks/payments/:gateway", systemRoute, (req, res) => require("./src/aisa/wallet").paymentCallback(String(req.params.gateway), req.rawBody ? req.rawBody.toString("utf8") : "", req.headers["x-signature"])
+  .then((data) => res.json({ ok: true, data, error: null, request_id: req.requestId || null }))
+  .catch((e) => res.status(e.status || 500).json({ ok: false, data: null, error: { code: e.code || "ERROR", message: e.status ? e.message : "Something went wrong", retryable: !e.status }, request_id: req.requestId || null })));
 app.get("/chat-test/:key", (req, res) => { res.setHeader("Content-Type", "text/html; charset=utf-8"); res.end(`<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>Website chat test</title>
 <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:60px auto;padding:0 20px;color:#334;line-height:1.6}code{background:#f1f2f6;padding:2px 6px;border-radius:6px}</style></head>
 <body><h2>Your website chat</h2><p>This page shows the chat bubble the way your website will. Press the button at the bottom right and write like a customer.</p>
@@ -156,10 +160,12 @@ app.use("/api/analytics", K.analytics);
 app.use("/api/competitors", K.comp);
 app.use("/api/accounts", K.health, meta.router);
 app.use("/api/learn", require("./src/routes/learn"));
+app.use("/api/admin/aisa", requireAdmin, require("./src/routes/adminAisa")); // DIT-AISA-SRS-001 platform side
 app.use("/api/admin", requireAdmin, require("./src/routes/admin"), require("./src/routes/adminBilling"), require("./src/routes/adminPlatform")); // Super Admin only
 app.use("/api/settings", require("./src/routes/settings"));
 app.use(["/api/push", "/api/notifications/push"], require("./src/routes/push")); // phone / computer alerts
 app.use("/api/store", require("./src/routes/store")); // the shop's WooCommerce / Shopify website
+app.use("/api/aisa", require("./src/routes/aisa")); // DIT-AISA-SRS-001 workspace API (also /api/v1/aisa)
 app.use("/api", (req, res) => res.status(404).json({ error: `Unknown API: ${req.method} ${req.originalUrl}` }));
 // Errors nobody caught: never a stack trace for the browser
 app.use((err, req, res, _next) => {
@@ -190,11 +196,13 @@ if (require.main === module) {
       const server = app.listen(config.PORT, config.LISTEN_HOST, () => {
         console.log(`🚀 Running on http://localhost:${config.PORT}`);
         runSystem(registerWebhooks); // tells Meta where to send messages/comments (no manual dashboard step)
+        require("./src/aisa/agents").seedModels().catch((e) => console.warn("aisa models:", e.message)); // self-hosted allowed, paid listed but off
         health.started();
       });
       // longer than proxies and n8n keep a connection: otherwise it is closed just when they use it again (ECONNRESET)
       server.keepAliveTimeout = 75e3;
       server.headersTimeout = 80e3;
+      require("./src/aisa/realtime").attach(server); // Socket.IO at /api/v1/socket (tenant rooms, catch-up cursor, revocation)
       require("./src/ai/registry").watch();
       if (config.JOBS_ON) await startJobs();
     })

@@ -362,7 +362,7 @@ test("the audit log can't be changed or deleted by any query", async () => {
 test("every Super Admin page has a screen and a name", () => {
   const fs = require("fs"), path = require("path"), read = (f) => fs.readFileSync(path.join(__dirname, "..", f), "utf8");
   const app = read("public/js/app.js"), menu = [...app.match(/const ADMIN_MENU = (.*);/)[1].matchAll(/\["(admin[\w-]*)", "([^"]+)"/g)].map((m) => m[2]);
-  assert.deepEqual(menu, ["Dashboard", "Customers", "Subscriptions", "Plans & pricing", "Pages", "AI usage", "Payments", "Invoices & receipts", "Alerts", "Audit logs", "System settings"]);
+  assert.deepEqual(menu, ["Dashboard", "Customers", "Subscriptions", "Plans & pricing", "Pages", "AI usage", "Payments", "Invoices & receipts", "Alerts", "AI Sales SaaS", "Audit logs", "System settings"]);
   for (const [, id] of app.match(/const ADMIN_MENU = (.*);/)[1].matchAll(/\["(admin[\w-]*)", "[^"]+"/g)) {
     const [, file, name] = app.match(new RegExp(`(?:^|[ "])${id}"?: \\["(\\w+)", "(\\w+)"\\]`, "m"));
     assert.match(read(`public/js/pages/${file}.js`), new RegExp(`export async function ${name}\\(`), id);

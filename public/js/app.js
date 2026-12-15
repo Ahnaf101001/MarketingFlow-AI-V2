@@ -39,19 +39,21 @@ const MENU_ALL = [
   ["operations", "Operations", [["ops", "Dashboard", "fulfilment.view"], ["fulfilment", "Fulfilment", "fulfilment.view"], ["returns", "Returns", "returns.view"], ["payments", "Payments", "payments.view"], ["risk", "Risk", "risk.view"]]],
   ["content", "Marketing", [["content", "Posts", "content.view"], ["calendar", "Calendar", "content.view"], ["studio", "Studio", "content.view"], ["library", "Library", "media.view"], ["variants", "Variants", "media.view"], ["brand", "Brand", "brand.view"], ["ads", "Ads", "ads.view"]]],
   ["analytics", "Analytics", [["analytics", "Analytics", "analytics.view"]]],
+  ["suite", "AI Agent", [["suite", "AI Sales Suite"]]], // DIT-AISA-SRS-001 (pages/salesSuite.js); each tab checks its own permission
   ["setup", "Setup", [["accounts", "Connections", "accounts.view"], ["health", "Health", "accounts.view"], ["onboarding", "Start", "settings.view"], ["knowledge", "Knowledge", "knowledge.view"], ["train", "AI Training", "knowledge.view"], ["settings", "Settings", "settings.view"], ["policies", "Policies", "settings.edit"], ["look", "Look", "settings.view"]]],
   ["platform", "Workspace", [["security", "Security"], ["team", "Team", "users.view"], ["automation", "Automation", "automation.view"], ["billing", "Billing", "billing.view"], ["agency", "Agency", "agency.view"], ["audit", "Audit", "audit.view"]]],
 ];
 // Pages that share one file: page -> [file, export]
 const MODULES = {
   approvals: ["platform", "approvals"], knowledge: ["platform", "knowledge"], support: ["platform", "support"], catalogue: ["platform", "catalogue"], automation: ["platform", "automation"], team: ["platform", "team"], agency: ["platform", "agency"], billing: ["platform", "billing"], audit: ["platform", "audit"], onboarding: ["platform", "onboarding"], policies: ["platform", "policies"], security: ["platform", "security"], health: ["platform", "health"],
+  suite: ["salesSuite", "render"], "admin-aisa": ["adminAisa", "dashboard"],
   ops: ["operations", "dashboard"], variants: ["library", "variants"], stock: ["operations", "stock"], fulfilment: ["operations", "fulfilment"], returns: ["operations", "returns"], payments: ["operations", "payments"], risk: ["operations", "risk"],
   admin: ["admin", "dashboard"], "admin-customers": ["admin", "customers"], "admin-customer": ["admin", "customer"], "admin-subscriptions": ["admin", "subscriptions"], "admin-payments": ["admin", "payments"], "admin-invoices": ["admin", "invoices"], "admin-more": ["admin", "more"],
   "admin-plans": ["adminPlatform", "plans"], "admin-pages": ["adminPlatform", "pages"], "admin-usage": ["adminPlatform", "usage"], "admin-alerts": ["adminPlatform", "alerts"], "admin-audit": ["adminPlatform", "audit"], "admin-settings": ["adminPlatform", "settings"],
 };
 let MENU = MENU_ALL;
 // The Super Admin portal has its own side menu (SUPER_ADMIN_EMAILS only; the server checks every call)
-const ADMIN_MENU = [["admin", "Dashboard", "overview"], ["admin-customers", "Customers", "admin-customers"], ["admin-subscriptions", "Subscriptions", "calendar"], ["admin-plans", "Plans & pricing", "tag"], ["admin-pages", "Pages", "accounts"], ["admin-usage", "AI usage", "sparkle"], ["admin-payments", "Payments", "card"], ["admin-invoices", "Invoices & receipts", "receipt"], ["admin-alerts", "Alerts", "bell"], ["admin-audit", "Audit logs", "orders"], ["admin-settings", "System settings", "settings"]];
+const ADMIN_MENU = [["admin", "Dashboard", "overview"], ["admin-customers", "Customers", "admin-customers"], ["admin-subscriptions", "Subscriptions", "calendar"], ["admin-plans", "Plans & pricing", "tag"], ["admin-pages", "Pages", "accounts"], ["admin-usage", "AI usage", "sparkle"], ["admin-payments", "Payments", "card"], ["admin-invoices", "Invoices & receipts", "receipt"], ["admin-alerts", "Alerts", "bell"], ["admin-aisa", "AI Sales SaaS", "sparkle"], ["admin-audit", "Audit logs", "orders"], ["admin-settings", "System settings", "settings"]];
 const ADMIN_PAGES = [...ADMIN_MENU.map(([id]) => id), "admin-customer", "admin-more"];
 const OLD_ADMIN = { "admin-types": "admin-settings?tab=types", "admin-ai": "admin-usage", "admin-platform": "admin-settings" }; // addresses of the older version
 const isAdminPage = (page) => SHOW_ADMIN && ADMIN_PAGES.includes(page);
@@ -61,7 +63,7 @@ let SHOW_ADMIN = false;
 const sectionOf = (page) => MENU.find(([, , pages]) => pages.some(([id]) => id === page)) || MENU[0];
 const pageIds = () => [...MENU.flatMap(([, , pages]) => pages.map(([id]) => id)), ...(SHOW_ADMIN ? ADMIN_PAGES : [])];
 const labelOf = (page) => { const s = sectionOf(page); return s[2].length > 1 ? s[1] : s[2].find(([id]) => id === page)?.[1] || s[1]; };
-const MENU_ICON = { setup: "settings", operations: "box", analytics: "overview", platform: "user" };
+const MENU_ICON = { setup: "settings", operations: "box", analytics: "overview", platform: "user", suite: "sparkle" };
 
 /* ---------- phone version ---------- */
 const phoneMq = matchMedia("(max-width: 800px)");

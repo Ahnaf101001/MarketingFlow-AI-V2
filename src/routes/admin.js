@@ -120,9 +120,10 @@ router.delete("/customers/:org", handle(async (req, res) => {
   for (const m of await MediaAsset.find({ organizationId: org._id }).select("file").lean()) if (m.file) fs.promises.unlink(path.join(uploads, m.file)).catch(() => {});
   // every collection that has organizationId (products, orders, chats, comments, posts, media, users...)
   // …but not the audit log and the platform's own books (payments and invoices keep the customer's name)
+  // (append-only ledgers and audit trails — wallet entries, aisa audit, published versions — stay too)
   const keep = ["AuditLog", "SubscriptionPayment", "SubscriptionInvoice"];
   await models.SubscriptionInvoice.updateMany({ organizationId: org._id, customerName: "" }, { customerName: org.name });
-  for (const [name, model] of Object.entries(models)) if (model.schema?.path("organizationId") && !keep.includes(name)) await model.deleteMany({ organizationId: org._id });
+  for (const [name, model] of Object.entries(models)) if (model.schema?.path("organizationId") && !keep.includes(name) && !model.schema.appendOnly) await model.deleteMany({ organizationId: org._id });
   await models.MfaFactor.deleteMany({ userId: { $in: users.map((u) => u._id) } });
   await models.Membership.deleteMany({ userId: { $in: users.map((u) => u._id) } });
   await models.ClientWorkspace.deleteMany({ clientOrgId: org._id });

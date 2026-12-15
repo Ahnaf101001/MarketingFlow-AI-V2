@@ -46,6 +46,11 @@ const TIMERS = {
   "retention": ["reports", 86400e3, () => require("./services/governance").retention()],
   "archive": ["reports", 86400e3, () => require("./services/governance").archive()], // FR-DATA-02: old messages and AI usage to the cold archive
   "ai cost": ["reports", 3600e3, () => require("./services/platformAlerts").run()], // subscriptions, payments, Pages and AI cost (AI-COST-04)
+  // DIT-AISA-SRS-001 (src/aisa/jobs.js)
+  "aisa followups": ["commerce", 60e3, () => require("./aisa/jobs").followupsDue()],
+  "aisa workflows": ["automation", 60e3, () => require("./aisa/jobs").workflowsDue()],
+  "aisa booking holds": ["commerce", 60e3, () => require("./aisa/jobs").expireHolds()],
+  "aisa wallet reconcile": ["reports", 86400e3, () => require("./aisa/jobs").reconcileWallets()],
 };
 
 // Without n8n (ORCHESTRATION_ENGINE=bullmq), or when n8n's timers don't come (stopped, not set up, stuck), ours start the

@@ -443,6 +443,9 @@ const handoffText = (conv, own) => {
 };
 
 async function handToHuman(org, conv, reason, message) {
+  // FR-M17-02: handoff = generation + 1 (atomic); this copy takes the new number so its own handoff message still goes out
+  if (conv._id && !conv.isNew) { const g = await require("../aisa/generation").bump(org, conv._id, "HUMAN_PENDING").catch(() => null); if (g !== null) { conv.generation = g; conv.mode = "HUMAN_PENDING"; } }
+  require("../aisa/followups").cancelForConversation(org, conv._id, "handed to a person").catch(() => {});
   conv.aiPaused = true;
   conv.status = "needs_human";
   conv.handoffReason = reason;
@@ -458,6 +461,11 @@ async function placeOrderFromDraft(org, conv, settings, by) {
   if (d.status === "placed") throw new Error(`Order #${d.orderNo} was already placed from this chat`);
   const missing = draftMissing(d);
   if (missing.length) throw new Error("Still missing: " + missing.join(", "));
+  // AC-M17-01: the AI commits nothing when a person took over while it was working
+  if (by === "AI" && conv._id && !conv.isNew) {
+    const gen = require("../aisa/generation");
+    if (!(await gen.stillCurrent(org, conv._id, gen.genOf(conv)))) throw Object.assign(new Error("A person took over this chat"), { code: "STALE_GENERATION" });
+  }
   const order = await createOrder(org, {
     customerName: d.name, phone: d.phone, address: d.address, district: d.district,
     items: d.items.map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })),
@@ -493,6 +501,7 @@ async function confirmOrder(org, conv, settings) {
     const why = handoffReasonFor(order, settings); // the customer sees the neutral text above, a person takes the chat (FR-COM-HO-01)
     if (why) await handToHuman(org, conv, why);
   } catch (e) {
+    if (e.code === "STALE_GENERATION") return; // the person in the chat decides; the AI says nothing more
     await handToHuman(org, conv, `Couldn't place the order: ${e.message}`, "দুঃখিত, অর্ডারটি এখনই নিতে পারিনি। আমাদের টিম শীঘ্রই আপনাকে সাহায্য করবে 🙏");
   }
 }

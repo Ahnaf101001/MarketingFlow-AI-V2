@@ -34,7 +34,20 @@ async function emit(org, event, payload = {}, { id = null } = {}) {
     const eventId = id || `${event}:${crypto.randomUUID()}`;
     await queue.enqueue("automation", "rules", { org, event, payload }, { id: `rules:${org}:${eventId}` });
     for (const w of (await definitions()).filter((d) => d.event === event)) await startRun(org, w, event, payload, `${w.key}:${eventId}`);
+    aisaWorkflows(org, event, payload, eventId); // DIT-AISA-SRS-001 M20: the shop's own published workflows (not awaited)
   } catch (e) { console.error(`event ${event}:`, e.message); } // an event never breaks the action that caused it
+}
+
+// Shops with an enabled AISA workflow for this event type run it once per event id (aisa_workflow_runs is unique per event)
+const aisaCache = { at: 0, orgs: new Set() };
+function aisaWorkflows(org, event, payload, eventId) {
+  const { TRIGGERS, dispatch } = require("../aisa/workflows");
+  if (!TRIGGERS.includes(event)) return;
+  (async () => {
+    if (Date.now() - aisaCache.at > 60e3) { aisaCache.orgs = new Set((await runSystem(() => require("../models").AisaWorkflow.distinct("organizationId", { enabled: true }))).map(String)); aisaCache.at = Date.now(); }
+    if (!aisaCache.orgs.has(String(org))) return;
+    await runTenant(org, () => dispatch(org, { key: eventId, type: event, conversationId: payload.conversationId || null, data: payload }));
+  })().catch((e) => console.warn(`aisa workflow ${event}:`, e.message));
 }
 
 async function startRun(org, w, event, payload, idemKey) {

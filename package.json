@@ -24,7 +24,8 @@
     "test:n8n": "node --test --test-concurrency=1 tests/n8n.test.js",
     "n8n:build": "node scripts/build-n8n.js",
     "seed": "node scripts/seed-products.js",
-    "seed:demo": "docker exec mf2-worker node scripts/seed-demo.js"
+    "seed:demo": "docker exec mf2-worker node scripts/seed-demo.js",
+    "test:aisa": "node --test --test-concurrency=1 --test-force-exit tests/aisa.test.js"
   },
   "engines": {
     "node": ">=20"
@@ -42,6 +43,7 @@
     "nodemailer": "^10.6.1",
     "puppeteer-core": "^25.19.0",
     "qrcode": "^1.5.4",
+    "socket.io": "^4.8.4",
     "unpdf": "^2.2.3",
     "web-push": "^3.6.7"
   },

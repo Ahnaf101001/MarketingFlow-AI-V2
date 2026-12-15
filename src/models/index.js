@@ -23,4 +23,5 @@ module.exports = {
   ...require("./domains/platform"),
   ...require("./domains/commerce"),
   ...require("./domains/marketing"),
+  ...require("./domains/aisa"), // DIT-AISA-SRS-001: new aisa_* collections only
 };

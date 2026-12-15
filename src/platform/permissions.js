@@ -65,6 +65,7 @@ const POLICY = [
   ["/accounts", "accounts.view", "accounts.edit"], ["/store", "settings.view", "settings.edit"], ["/settings", "settings.view", "settings.edit"], ["/onboarding", "settings.view", "settings.edit"],
   ["/team", "users.view", "users.edit"], ["/agency", "agency.view", "agency.edit"], ["/billing", "billing.view", "billing.edit"], ["/audit", "audit.view", "audit.view"],
   ["/automation", "automation.view", "automation.edit"], ["/governance", "data.export", "data.delete"], ["/ai", "ai.use", "ai.use"],
+  ["/aisa", "any", "any"], // DIT-AISA-SRS-001: every route checks its own permission (routes/aisa.js need())
   ["/later", "any", "any"], // only the person who asked
   ["/admin", "any", "any"], // requireAdmin decides
 ];

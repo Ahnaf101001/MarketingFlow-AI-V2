@@ -97,8 +97,20 @@ function showTyping(org, conv) {
     .catch(() => {});
 }
 
+// DIT-AISA-SRS-001 AC-M17-01: an AI message is dropped (not saved, not sent) when a person took over since this copy of the
+// chat was loaded: the live conversation.generation is newer than the copy's. Callers get a plain object back.
+async function aiStale(org, conv, from, text) {
+  if (from !== "ai" || !conv?._id || conv.isNew) return null;
+  const gen = require("../aisa/generation");
+  if (await gen.stillCurrent(org, conv._id, gen.genOf(conv)).catch(() => true)) return null;
+  console.log(`AI reply dropped for ${conv._id}: a person took over`);
+  return { from, text: String(text || ""), suppressed: true, error: "Not sent: a person took over this chat" };
+}
+
 // Bot/agent message: saved in the chat even if sending fails (the error is shown in the inbox)
 async function reply(org, conv, from, text, quickReplies = []) {
+  const stale = await aiStale(org, conv, from, text);
+  if (stale) return stale;
   const msg = addMessage(conv, from, text, quickReplies.length ? { buttons: quickReplies.slice(0, 13) } : {});
   try {
     const r = await sendText(org, conv, text, quickReplies, { human: from === "agent" });
@@ -112,6 +124,8 @@ async function reply(org, conv, from, text, quickReplies = []) {
 // A photo from the AI or the shop: saved in the chat even if sending fails (the error is shown in the inbox).
 // image = the path the Inbox shows ("/photos/x"), publicUrl = the address Facebook downloads.
 async function replyPhoto(org, conv, from, { image, publicUrl, caption = "📷 Photo" }) {
+  const stale = await aiStale(org, conv, from, caption);
+  if (stale) return stale;
   const msg = addMessage(conv, from, caption, { image });
   try {
     const r = await sendImage(org, conv, publicUrl, { human: from === "agent" });

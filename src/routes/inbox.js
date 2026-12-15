@@ -9,6 +9,8 @@ const messenger = require("../services/messenger");
 const agent = require("../services/agent");
 const support = require("../services/support");
 const photos = require("../services/photos");
+const gen = require("../aisa/generation"); // DIT-AISA-SRS-001 takeover guard
+const followups = require("../aisa/followups");
 
 // Facebook gives names only after App Review, so a nameless customer gets the end of their id: "Customer 4821"
 const displayName = (c) => (c.customerName && c.customerName !== "Customer" ? c.customerName : `Customer ${String(c.psid || "").slice(-4)}`.trim());
@@ -84,6 +86,8 @@ router.post("/:id/reply", handle(async (req, res) => {
     messenger.addMessage(fresh, "agent", text, { mid: sent?.message_id || null }); // Meta's id: delivery and read receipts find it
     await support.replied(req.org, fresh, req.user.id);
     fresh.suggestion = null;
+    if (!fresh.aiPaused || gen.modeOf(fresh) !== "HUMAN_ACTIVE") await gen.bump(req.org, fresh._id, "HUMAN_ACTIVE"); // AC-M17-01: a running AI answer is dropped
+    followups.cancelForConversation(req.org, fresh._id, "a person replied").catch(() => {});
     fresh.aiPaused = true;
     if (fresh.status !== "open") fresh.status = "open";
     await fresh.save();
@@ -106,6 +110,7 @@ router.post("/:id/photo", handle(async (req, res) => {
     const fresh = await Conversation.findById(c._id);
     const msg = await messenger.replyPhoto(req.org, fresh, "agent", { image, publicUrl: photos.publicPhotoUrl(image), caption });
     error = msg.error;
+    if (!fresh.aiPaused) await gen.bump(req.org, fresh._id, "HUMAN_ACTIVE");
     fresh.aiPaused = true;
     if (fresh.status !== "open") fresh.status = "open";
     await fresh.save();
@@ -118,6 +123,10 @@ router.post("/:id/ai", handle(async (req, res) => {
   const c = await findConversation(req);
   if (req.body.on && !(await shopAiOn(req.org))) throw fail(400, "The AI is off for all chats. Turn it on in Settings → AI.");
   c.aiPaused = !req.body.on;
+  // both ways add 1: "off" stops a running AI answer, "on" stops an old queued one from waking up (FR-M17-04)
+  c.generation = await gen.bump(req.org, c._id, req.body.on ? "AI_ACTIVE" : "HUMAN_ACTIVE");
+  c.mode = req.body.on ? "AI_ACTIVE" : "HUMAN_ACTIVE";
+  if (!req.body.on) followups.cancelForConversation(req.org, c._id, "a person took over").catch(() => {});
   messenger.addMessage(c, "system", req.body.on ? `AI turned on by ${req.user.name}` : `${req.user.name} took over (AI off)`);
   if (req.body.on && c.status === "needs_human") { c.status = "open"; c.handoffReason = null; }
   if (req.body.on) await support.released(req.org, c); else { c.assignedTo ||= req.user.id; await support.replied(req.org, c, req.user.id); }

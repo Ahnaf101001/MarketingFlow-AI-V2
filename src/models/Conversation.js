@@ -56,6 +56,11 @@ const conversationSchema = new Schema(
     lastOrderNo: { type: String, default: null },
     adContext: { type: Mixed, default: undefined }, // the Facebook / Instagram ad the customer came from: { adId, title, photoUrl, postId, at, used }
     lastProductIds: { type: [String], default: undefined }, // products this chat is about (shared post, photo, AI reply): "ছবি দেন" sends these
+    // DIT-AISA-SRS-001 FR-M17-02: a human takeover adds 1 (atomic $inc in src/aisa/generation.js). An AI run remembers the number it
+    // started with and sends or commits nothing when it changed meanwhile (AC-M17-01). Unset reads as 0.
+    // No default on purpose: a default would be written back by every later save of an older copy and undo a takeover's $inc.
+    generation: { type: Number, default: undefined },
+    mode: { type: String, enum: ["AI_ACTIVE", "HUMAN_PENDING", "HUMAN_ACTIVE"], default: undefined }, // unset = derived from aiPaused
   },
   { ...options, ...FAST_WRITES } // a chat answer waited for 2-3 journaled writes (see _base.js)
 );

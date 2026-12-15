@@ -47,14 +47,15 @@ const { Mixed } = Schema.Types;
 // messages, comments, customers found in chats, AI metrics, post engagement). Orders, payments, stock, approvals and
 // the audit log keep the journaled default.
 const FAST_WRITES = { writeConcern: { w: 1, j: false } };
-function define(name, shape, { index = [], unique = [], global: isGlobal = false, appendOnly = false, setup = null, fast = false } = {}) {
+function define(name, shape, { index = [], unique = [], global: isGlobal = false, appendOnly = false, setup = null, fast = false, collection = undefined } = {}) {
   const schema = new Schema({
     _id: { type: String, default: newId },
     ...(isGlobal ? {} : { organizationId: { type: String, required: true } }),
     createdBy: { type: String, default: null },
     ...shape,
-  }, { ...options, minimize: false, ...(fast ? FAST_WRITES : {}) });
+  }, { ...options, minimize: false, ...(fast ? FAST_WRITES : {}), ...(collection ? { collection } : {}) });
   // no query of the app can change or delete a row
+  if (appendOnly) schema.appendOnly = true;
   if (appendOnly) schema.pre(["updateOne", "updateMany", "findOneAndUpdate", "findOneAndReplace", "replaceOne", "deleteOne", "deleteMany", "findOneAndDelete"], { query: true, document: false }, () => { throw new Error(`${name}: rows can't be changed`); });
   // a record about an order belongs to the branch of the order (FR-ROLE-01)
   if (shape.branchId && shape.orderId) schema.pre("validate", async function branchOfOrder() { if (this.isNew && this.orderId && !this.branchId) this.branchId = (await mongoose.model("Order").findOne({ _id: this.orderId, organizationId: this.organizationId }).select("branchId").lean())?.branchId || null; });

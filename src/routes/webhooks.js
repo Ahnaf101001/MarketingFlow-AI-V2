@@ -145,7 +145,10 @@ async function onMessage(page, event, { channel = "Messenger", ownId = page.acco
       const sentAt = Number(event.timestamp) || Date.now();
       const automatic = lastCustomer?.at && sentAt - new Date(lastCustomer.at).getTime() < 15000;
       messenger.addMessage(conv, "agent", msg.text || (photo ? "📷 Photo" : `📎 ${other || "attachment"}`), { mid: msg.mid, ...(photo ? { image: photo } : {}) });
-      if (!automatic) conv.aiPaused = true;
+      if (!automatic) {
+        if (!conv.aiPaused) { const gen = require("../aisa/generation"); const g = await gen.bump(org, conv._id, "HUMAN_ACTIVE"); if (g !== null) conv.generation = g; }
+        conv.aiPaused = true;
+      }
       await conv.save();
     });
     return;
@@ -187,6 +190,7 @@ async function onMessage(page, event, { channel = "Messenger", ownId = page.acco
     if (channel !== "Simulator") await fillProfile(page, conv, channel);
     if (ad) rememberAd(conv, ad);
     messenger.addMessage(conv, "customer", text, { mid: msg?.mid || null, image: images[0] || null });
+    if (!conv.isNew) require("../aisa/followups").cancelForConversation(org, conv._id, "customer replied").catch((e) => console.warn("followups:", e.message));
     await agent.handleCustomerMessage(org, conv, text, { images, captions, audios, shared });
     await conv.save();
   });
