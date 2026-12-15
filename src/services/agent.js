@@ -486,10 +486,12 @@ async function placeOrderFromDraft(org, conv, settings, by) {
   return order;
 }
 
-function orderPlacedText(order, settings) {
-  const twice = order.duplicateOf ? `\n(আপনার আগের অর্ডার #${order.duplicateOf} টাও আছে। কল করার সময় আমরা মিলিয়ে নেব, দুবার পাঠানো হবে না।)` : "";
-  if (["pending", "on_hold"].includes(order.status)) return `✅ আপনার অর্ডার #${order.orderNo} (${taka(order.total)}) পেয়েছি। কনফার্ম করতে আমাদের টিম আপনাকে কল করবে। ধন্যবাদ 🙏${twice}`;
-  return `✅ আপনার অর্ডার #${order.orderNo} কনফার্ম হয়েছে! মোট ${taka(order.total)}, ক্যাশ অন ডেলিভারি।${settings.ai.deliveryTime ? ` ডেলিভারি: ${settings.ai.deliveryTime}।` : ""} ধন্যবাদ 🙏`;
+// In the chat's own language (a Banglish chat got the confirmation in Bangla script)
+function orderPlacedText(order, settings, lang = "bn") {
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn", no = order.orderNo, total = taka(order.total), time = settings.ai.deliveryTime || "";
+  const twice = !order.duplicateOf ? "" : `\n${{ bn: `(আপনার আগের অর্ডার #${order.duplicateOf} টাও আছে। কল করার সময় আমরা মিলিয়ে নেব, দুবার পাঠানো হবে না।)`, banglish: `(Apnar ager order #${order.duplicateOf} o ache. Call korar shomoy amra miliye nibo, duibar pathano hobe na.)`, en: `(Your earlier order #${order.duplicateOf} is there too. We'll check both when we call: nothing is sent twice.)` }[L]}`;
+  if (["pending", "on_hold"].includes(order.status)) return `${{ bn: `✅ আপনার অর্ডার #${no} (${total}) পেয়েছি। কনফার্ম করতে আমাদের টিম আপনাকে কল করবে। ধন্যবাদ 🙏`, banglish: `✅ Apnar order #${no} (${total}) peyechi. Confirm korte amader team apnake call korbe. Dhonnobad 🙏`, en: `✅ We've got your order #${no} (${total}). Our team will call you to confirm it. Thank you 🙏` }[L]}${twice}`;
+  return { bn: `✅ আপনার অর্ডার #${no} কনফার্ম হয়েছে! মোট ${total}, ক্যাশ অন ডেলিভারি।${time ? ` ডেলিভারি: ${time}।` : ""} ধন্যবাদ 🙏`, banglish: `✅ Apnar order #${no} confirm hoyeche! Mot ${total}, cash on delivery.${time ? ` Delivery: ${time}.` : ""} Dhonnobad 🙏`, en: `✅ Your order #${no} is confirmed! Total ${total}, cash on delivery.${time ? ` Delivery: ${time}.` : ""} Thank you 🙏` }[L];
 }
 
 // An order a person has to look at: above the shop's limit, or a High / Critical risk
@@ -503,7 +505,7 @@ function handoffReasonFor(order, settings) {
 async function confirmOrder(org, conv, settings) {
   try {
     const order = await placeOrderFromDraft(org, conv, settings, "AI");
-    await messenger.reply(org, conv, "ai", orderPlacedText(order, settings));
+    await messenger.reply(org, conv, "ai", orderPlacedText(order, settings, flow.chatLanguage(conv, "", writtenIn)));
     const why = handoffReasonFor(order, settings); // the customer sees the neutral text above, a person takes the chat (FR-COM-HO-01)
     if (why) await handToHuman(org, conv, why);
   } catch (e) {
@@ -647,6 +649,18 @@ async function dropDraft(org, conv, d) {
 //   - a question about products, a category, a price or stock ("R o kiki product ase? Gaming product ase ki na?") -> the
 //     answer from the database first, then ONE line about the open order (never the whole summary card again)
 // Anything else goes on as before (the details they send, a question the rules can't answer: the model).
+// "delivery charge koto?": the shop's own delivery fees (Settings → zones), never a model's guess. With an open order whose
+// zone is known, that zone's fee is said too. Delivery TIME questions stay with the approved facts / the model.
+const ASK_FEE = /\b(?:delivery|shipping|courier)\s*(?:charge|fee|cost|khoroch|koto)|\bcharge\s*koto|ডেলিভারি\s*(?:চার্জ|খরচ|ফি)|চার্জ\s*কত/i;
+function deliveryFeeAnswer(settings, words, d = null) {
+  const t = String(words || "").trim();
+  if (!t || t.length > 80 || !ASK_FEE.test(t) || /kobe|koto ?din|koy ?din|kotodin|কবে|কত দিন|কয় দিন|how long|when/i.test(t)) return null;
+  const lang = writtenIn(t), zones = settings.zones?.length ? settings.zones : DEFAULT_ZONES;
+  const all = flow.feeLine(zones, lang);
+  const mine = d?.zone?.name && (d.items || []).length ? flow.feeLine(zones, lang, d.zone).replace(/^[^:]+:\s*/, "") : "";
+  const yours = mine ? `\n${{ en: `For your order: ${mine}`, banglish: `Apnar order e: ${mine}`, bn: `আপনার অর্ডারে: ${mine}` }[lang]}` : "";
+  return { text: `${all}${yours}`, intent: "delivery_fee" };
+}
 async function draftTurn(org, settings, conv, words, d, adFresh) {
   const t = String(words || "").trim();
   if (!t) return false;
@@ -676,7 +690,7 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   }
   // an order, a quantity, details or a yes/no: not a question for the rules below
   if (flow.wantsToOrder(t) || flow.quantityIn(t) !== null || /^\s*[\d০-৯]{1,3}\s*$/.test(t) || flow.detailsIn(t).phone) return false;
-  const q = (await detailsAnswer(org, conv, t)) || (await priceListAnswer(org, conv, t)) || (await mainCategoryAnswer(org, t)) || (await catalogAnswer(org, t)) || (await directAnswer(org, settings, t, { items: [] }));
+  const q = deliveryFeeAnswer(settings, t, d) || (await detailsAnswer(org, conv, t)) || (await priceListAnswer(org, conv, t)) || (await mainCategoryAnswer(org, t)) || (await catalogAnswer(org, t)) || (await directAnswer(org, settings, t, { items: [] }));
   if (!q || q.partial) return false;
   // a product question that also asks about delivery / payment / returns: the model answers the whole of it
   if (q.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(t))) return false;
@@ -698,9 +712,24 @@ async function handleCustomerMessage(org, conv, text, options = {}) {
     try { return await handleInShop(org, conv, text, { ...options, lead }); } finally { await lead; }
   });
 }
+// An unfinished cart from more than 3 days ago is put aside when the customer writes again: an old "yes" must not place
+// it (prices and stock change) and its items must not steer a new question. Name, phone and address stay; a note in the
+// chat keeps what was in it, so a person (or the customer) can pick it up again.
+const OLD_CART_MS = 3 * 86400e3;
+function putAsideOldCart(conv, now = Date.now()) {
+  const d = conv.draft;
+  if (!d || !["collecting", "awaiting_confirm"].includes(d.status) || !(d.items || []).length) return false;
+  if (!conv.lastCustomerAt || now - new Date(conv.lastCustomerAt) < OLD_CART_MS) return false;
+  const what = d.items.map((i) => `${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty}`).join(", ");
+  messenger.addMessage(conv, "system", `🕓 Unfinished cart from ${new Date(conv.lastCustomerAt).toISOString().slice(0, 10)} put aside after 3 days: ${what}`.slice(0, 500));
+  conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: (d.version || 0) + 1, items: [], status: "collecting" };
+  conv.markModified?.("draft");
+  return true;
+}
 async function handleInShop(org, conv, text, { images = [], captions = [], audios = [], shared = [], attempt = 0, lead = null } = {}) {
   const settings = await aiSettings(org);
   if (!attempt) { // a retry (see retryLater) answers the same message again: it was counted the first time
+    putAsideOldCart(conv);
     conv.language = V.detectLanguage(text) === "en" && /[\u0980-\u09FF]/.test(conv.lastMessage || "") ? conv.language || "bn" : V.detectLanguage(text);
     conv.lastCustomerAt = new Date();
     conv.unread = (conv.unread || 0) + 1;
@@ -817,6 +846,9 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
       conv.slaDueAt = null;
       return;
     }
+    // no approved fact about the delivery fee: the fees of the shop's own delivery zones (never the model's guess)
+    const fee = !adFresh ? deliveryFeeAnswer(settings, ownWords, d) : null;
+    if (fee) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", fee.text); m.meta = { via: "database", intent: fee.intent, confidence: 100 }; conv.slaDueAt = null; return; }
   }
   // Opening hours or the shop's address that no approved fact gives: the model wrote "open daily 9 AM to 6 PM" and "our
   // shop is in Dhaka" from nothing (AI-00: approved data only). Such a question goes to the team, with a polite message.
@@ -1746,5 +1778,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = {
+module.exports = { putAsideOldCart, deliveryFeeAnswer,
   photoTurn, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

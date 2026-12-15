@@ -215,3 +215,36 @@ test("Req 8: the grounded catalogue context names products with exact stock, or 
     assert.match(none.text, /does not sell "laptop"/);
   } finally { catalogue.onSale = onSale; }
 });
+
+test("Req 4: an unfinished cart older than 3 days is put aside when the customer writes again (details kept, a note says what it held)", () => {
+  const { putAsideOldCart } = require("../src/services/agent");
+  const old = new Date(Date.now() - 4 * 86400e3);
+  const conv = { lastCustomerAt: old, messages: [], draft: { status: "awaiting_confirm", version: 2, name: "Rina", phone: "01700000000", address: "Mirpur", items: [{ name: "HS 30 Hair Straightener", qty: 1 }] } };
+  assert.equal(putAsideOldCart(conv), true);
+  assert.deepEqual([conv.draft.status, conv.draft.items.length, conv.draft.name, conv.draft.phone], ["collecting", 0, "Rina", "01700000000"]);
+  assert.match(conv.messages.at(-1).text, /Unfinished cart from .* put aside after 3 days: HS 30 Hair Straightener × 1/);
+  const fresh = { lastCustomerAt: new Date(Date.now() - 3600e3), messages: [], draft: { status: "collecting", items: [{ name: "X", qty: 1 }] } };
+  assert.equal(putAsideOldCart(fresh), false, "a cart from an hour ago stays");
+  const placed = { lastCustomerAt: old, messages: [], draft: { status: "placed", items: [{ name: "X", qty: 1 }] } };
+  assert.equal(putAsideOldCart(placed), false, "a placed order is the record, not a cart");
+});
+
+test("chat: \"Nam Audit Tester, phone 017…, address …\" gives the name too (no colon); a question about a name is no name", () => {
+  const { detailsIn } = require("../src/services/orderFlow");
+  assert.deepEqual(detailsIn("Nam Audit Tester, phone 01712345678, address House 5, Road 3, Mirpur 10, Dhaka"), { phone: "01712345678", name: "Audit Tester", address: "House 5, Road 3, Mirpur 10, Dhaka", district: "Dhaka" });
+  assert.equal(detailsIn("নাম রহিম উদ্দিন, ০১৭১২৩৪৫৬৭৮, মিরপুর ঢাকা").name, "রহিম উদ্দিন");
+  assert.equal(detailsIn("nam ta ki? 01712345678").name, undefined);
+  assert.equal(detailsIn("product er nam bolen").name, undefined);
+  assert.equal(detailsIn("Nam: Karim, 01812345678").name, "Karim");
+});
+
+test("chat: \"delivery charge koto?\" is answered from the shop's delivery zones (also during an open order), never guessed", () => {
+  const { deliveryFeeAnswer } = require("../src/services/agent");
+  const settings = { zones: [{ name: "Inside Dhaka", fee: 80, districts: ["Dhaka"] }, { name: "Dhaka Suburbs", fee: 100 }, { name: "Outside Dhaka", fee: 130, isDefault: true }] };
+  assert.match(deliveryFeeAnswer(settings, "delivery charge koto?").text, /^Delivery charge: .*৳80.*৳100.*৳130\.$/);
+  const d = { items: [{ name: "AK 77", qty: 2 }], zone: { name: "Inside Dhaka", fee: 80 } };
+  assert.match(deliveryFeeAnswer(settings, "delivery charge koto?", d).text, /\nApnar order e: .*৳80/);
+  assert.match(deliveryFeeAnswer(settings, "ডেলিভারি চার্জ কত?").text, /^ডেলিভারি চার্জ: /);
+  assert.equal(deliveryFeeAnswer(settings, "delivery kobe pabo?"), null, "delivery time: the approved facts / the model");
+  assert.equal(deliveryFeeAnswer(settings, "AK 77 er dam koto?"), null);
+});

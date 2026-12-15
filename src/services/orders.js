@@ -234,6 +234,8 @@ async function createOrder(org, input, by) {
     order.reserveUntil = null; // a person decides, so the time doesn't run
   }
   await order.save();
+  // the held units have no deadline either while a person decides (the reservation rows said "expired" otherwise)
+  if (order.status === "on_hold") await require("../models").StockReservation.updateMany({ organizationId: org, orderNo: order.orderNo, status: "held" }, { $set: { expiresAt: null } }).catch(() => {});
 
   if (order.status === "on_hold") {
     await notify(org, `⏸ Order #${orderNo} is on hold`, order.holdReason, "risk");
@@ -461,6 +463,7 @@ async function editOrder(org, orderId, changes, by = "") {
       const approval = await require("../platform/approvals").request(org, { kind: "order_high_value", refId: order._id, title: `High-value order #${order.orderNo}`, summary: `${order.customerName} · ${taka(order.total)} (changed by ${by || "staff"})`, amount: order.total, needs: "orders.approve" });
       order.approvalId = approval._id;
       if (order.status !== "draft") Object.assign(order, { status: "on_hold", holdReason: `Total is above ${taka(limit)}: waiting for approval`, reserveUntil: null });
+      if (order.status === "on_hold") await require("../models").StockReservation.updateMany({ organizationId: org, orderNo: order.orderNo, status: "held" }, { $set: { expiresAt: null } }).catch(() => {});
       order.history.push({ status: order.status, by: "system", note: `Total is above ${taka(limit)}: waiting for approval` });
     }
   }

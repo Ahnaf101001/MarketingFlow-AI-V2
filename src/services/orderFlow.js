@@ -45,6 +45,13 @@ function detailsIn(text, productNames = []) {
   if (p) { const n = normalizePhone(p[0]); if (isValidPhone(n)) out.phone = n; }
   const name = raw.match(/(?:amar nam|amar naam|amar name|my name is|name\s*[:-]|nam\s*[:-]|naam\s*[:-]|আমার নাম|নাম\s*[:-])\s*([^\n,.;:০-৯0-9]{2,40})/i);
   if (name) { const n = name[1].replace(STOP, "").replace(/\s+(?:hocche|hoche|holo|is)$/i, "").trim(); if (n.length > 1) out.name = n; }
+  // "Nam Audit Tester, phone 017…, address …": a name without a colon, at the start or after a comma, only next to a valid
+  // phone in the same message (so "nam ta ki?" or "product er nam bolen" is never taken as a name)
+  if (!out.name && out.phone) {
+    const loose = raw.match(/(?:^|[,\n;]\s*)(?:nam|naam|name|নাম)\s+([\p{L}\p{M} .'-]{2,40}?)(?=\s*(?:[,\n;]|$|\s+(?:phone|mobile|number|address|thikana|ফোন|ঠিকানা)\b))/iu);
+    const n = loose?.[1]?.trim();
+    if (n && n.length > 1 && !/\b(?:ki|kii|koto|ta|ti|bolen|bolun|likhe|likhun|din|diben|ki\?|কি|কী|বলুন|লিখুন)\b/iu.test(n)) out.name = n;
+  }
   const addr = raw.match(/(?:address|thikana|ঠিকানা)\s*(?:holo|hocche|is)?\s*[:-]?\s*([^\n]{6,200})/i);
   if (addr) out.address = addr[1].replace(/\s+(?:phone|mobile|ফোন)\s*[:-].*$/i, "").trim();
   const district = findDistrict(raw);
