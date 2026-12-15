@@ -13,6 +13,7 @@ const photoSchema = new Schema(
     mimeType: { type: String, default: "image/jpeg" },
     data: { type: String, required: true }, // base64
     size: Number,
+    dhash: { type: String, default: null }, // perceptual hash (services/imageMatch.js): a customer's photo of this product is recognised
   },
   options
 );

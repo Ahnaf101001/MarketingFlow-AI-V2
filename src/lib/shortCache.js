@@ -12,9 +12,34 @@ async function memo(ns, key, ttl, load) {
   s.set(k, { until: Date.now() + ttl, value });
   try { return structuredClone(await value); } catch (e) { s.delete(k); throw e; } // a failed read is not kept
 }
-const forget = (ns, key) => (key === undefined ? store(ns).clear() : store(ns).delete(String(key)));
+const forgetHere = (ns, key) => (key === undefined ? store(ns).clear() : store(ns).delete(String(key)));
 
-// model hooks: any write clears the namespace (or the one key the write names)
+// The other process (web <-> worker) clears the same entry at once, through Redis: a price or stock change made in the
+// web app is never answered from the worker's old copy. Only when the app's queue (Redis) is already running: a unit
+// test or a script never opens a connection because of this.
+const CHANNEL = "mf2:shortcache", ME = `${process.pid}:${Math.random().toString(36).slice(2, 8)}`;
+let bus = null;
+function busOf() {
+  if (bus !== null) return bus;
+  try {
+    const path = require.resolve("../platform/queue");
+    const redis = require.cache[path]?.exports?.redis;
+    if (!redis || process.env.SHORTCACHE_BUS === "off") return null; // not loaded (yet): asked again next time
+    const sub = redis.duplicate();
+    sub.on("error", () => {});
+    sub.subscribe(CHANNEL).catch(() => {});
+    sub.on("message", (ch, raw) => { try { const m = JSON.parse(raw); if (m.from !== ME) forgetHere(m.ns, m.key ?? undefined); } catch { /* not ours */ } });
+    bus = redis;
+  } catch { bus = false; }
+  return bus;
+}
+function forget(ns, key) {
+  forgetHere(ns, key);
+  const b = busOf();
+  if (b) b.publish(CHANNEL, JSON.stringify({ from: ME, ns, key: key === undefined ? null : String(key) })).catch(() => {});
+}
+
+// model hooks: any write clears the namespace (or the one key the write names); bulkWrite clears the whole namespace
 const WRITES = ["save", "updateOne", "updateMany", "findOneAndUpdate", "findOneAndReplace", "replaceOne", "deleteOne", "deleteMany", "findOneAndDelete", "insertMany"];
 function clearOnWrite(schema, ns, keyOf = null) {
   schema.post(WRITES, { document: true, query: true }, function cleared() {
@@ -22,6 +47,7 @@ function clearOnWrite(schema, ns, keyOf = null) {
     try { key = keyOf ? keyOf(this) : undefined; } catch { key = undefined; }
     forget(ns, key || undefined);
   });
+  schema.post("bulkWrite", () => forget(ns));
 }
 
 module.exports = { memo, forget, clearOnWrite };

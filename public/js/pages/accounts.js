@@ -8,6 +8,7 @@ import { get, post, put, del } from "../api.js";
 import { esc, dateTime, onAction, toast, pill, table, confirmBox, $, openModal, taka } from "../ui.js";
 import { isPhone } from "../app.js";
 import { can } from "../kit.js";
+import { t } from "../i18n.js";
 import { drawWebsite } from "../website.js";
 import { drawWebChat } from "../webchat.js";
 import { drawAdAccounts } from "../adAccounts.js";
@@ -249,14 +250,16 @@ function waitForScan(root) {
 
 function showPreview(root, r) {
   const rows = r.rows || [];
-  const line = (x) => `<tr class="${x.duplicate ? "muted" : ""}">
-      <td><input type="checkbox" class="scan-pick" data-key="${esc(x.key)}" ${x.duplicate ? "disabled" : "checked"} aria-label="Add ${esc(x.name)}"></td>
+  // a product already in Products comes only for its photo: "Attach photo to existing product", ticked by default
+  const photoOnly = (x) => x.duplicate && x.attachPhoto && x.images?.[0];
+  const line = (x) => `<tr class="${x.duplicate && !photoOnly(x) ? "muted" : ""}">
+      <td><input type="checkbox" class="scan-pick" data-key="${esc(x.key)}" ${x.duplicate && !photoOnly(x) ? "disabled" : "checked"} aria-label="${photoOnly(x) ? `Attach photo to ${esc(x.matchName || x.name)}` : `Add ${esc(x.name)}`}"></td>
       <td>${x.images?.[0] ? `<img src="${esc(x.images[0])}" alt="" style="width:40px;height:40px;object-fit:cover;border-radius:6px">` : ""}</td>
       <td><b>${esc(x.name)}</b>${x.sku ? `<div class="small muted">${esc(x.sku)}</div>` : ""}</td>
       <td>${x.price != null ? `${taka(x.price)}${x.needsCheck ? `<div>${pill("Read from the picture: check it (saved as draft)", "yellow")}</div>` : ""}` : pill("No price written: saved as draft", "yellow")}</td>
       <td>${esc(x.mainCategory || "Not sorted")}${x.subCategory ? `<div class="small muted">${esc(x.subCategory)}</div>` : ""}</td>
       <td class="small">${x.metaSource?.permalink ? `<a href="${esc(x.metaSource.permalink)}" target="_blank" rel="noopener">${esc(x.from)}</a>` : esc(x.from)}${x.engagement ? `<div class="muted">${x.engagement.reactions || 0} reactions · ${x.engagement.comments || 0} comments${x.engagement.views ? ` · ${x.engagement.views} views` : ""}</div>` : ""}${x.metaSource?.postIds?.length > 1 ? `<div class="muted">in ${x.metaSource.postIds.length} posts / photos</div>` : ""}</td>
-      <td>${x.duplicate ? `${pill("Already in Products", "grey")}${x.matchName && x.matchName !== x.name ? `<div class="small muted">as “${esc(x.matchName)}”</div>` : ""}` : ""}</td></tr>`;
+      <td>${x.duplicate ? `${pill("Already in Products", "grey")}${x.matchName && x.matchName !== x.name ? `<div class="small muted">as “${esc(x.matchName)}”</div>` : ""}${photoOnly(x) ? `<div class="small">${pill(t("Attach photo to existing product"), "green")}</div><div class="small muted">${t("It has no photo yet: this one is put on it. A product's own photo is never replaced.")}</div>` : ""}` : ""}</td></tr>`;
   const sources = (r.sources || []).map((x) => `${esc(x.name)}: ${x.error ? `<span class="bad-text">${esc(x.error)}</span>` : `${x.read != null ? `${x.read} posts, photos and videos read, ` : ""}${x.found} with a product in the words`}${(x.notes || []).filter((n) => n !== x.error).map((n) => `<br><span class="bad-text">${esc(n)}</span>`).join("")}`).join("<br>");
   const remembered = r.summary?.picturesRemembered ? `, ${r.summary.picturesRemembered} remembered from the last scan` : "";
   const fromPictures = r.summary?.fromPictures ? `<br>${r.summary.fromPictures} more found by reading the pictures (${r.summary.picturesRead} pictures read${remembered}).` : r.summary?.picturesRead || remembered ? `<br>${r.summary.picturesRead || 0} pictures read${remembered}.` : "";
@@ -266,13 +269,13 @@ function showPreview(root, r) {
     body: `<p class="small muted">${sources || "No connected Page"}${fromPictures}${r.warnings?.length ? `<br>${r.warnings.map(esc).join("<br>")}` : ""}</p>
       ${rows.length ? `<div class="table"><table><thead><tr><th></th><th></th><th>Product</th><th>Price</th><th>Main category</th><th>Found in</th><th></th></tr></thead><tbody>${rows.map(line).join("")}</tbody></table></div>
       <p class="small muted mt">Ticked products are added. Products already in Products are never changed. Stock starts at 0: set it in Products. Products without a written price, or with a price read from a picture, are saved as drafts: check the price in Products to put them on sale.</p>` : `<p>No product was found in the posts, photos or videos. A product needs its name in the words or printed in the picture, e.g. "Cotton Panjabi – ৳1,450" or "Product Code: IH 60 · PRICE 10,000 TK".</p>`}`,
-    buttons: rows.some((x) => !x.duplicate) ? [["add", "Add ticked products"]] : [],
+    buttons: rows.some((x) => !x.duplicate || photoOnly(x)) ? [["add", "Add ticked products"]] : [],
     onSubmit: async () => {
       const keys = new Set([...document.querySelectorAll("#modal .scan-pick:checked")].map((b) => b.dataset.key));
-      const picked = rows.filter((x) => keys.has(x.key) && !x.duplicate);
+      const picked = rows.filter((x) => keys.has(x.key) && (!x.duplicate || photoOnly(x)));
       if (!picked.length) { toast("Tick at least one product", true); return true; }
       const out = await post("/api/accounts/discovery/add", { rows: picked });
-      toast(`${out.created} products added${out.drafts ? `, ${out.drafts} as drafts (price to check)` : ""}${out.popular ? `, ${out.popular} most popular` : ""}`);
+      toast(`${out.created} products added${out.drafts ? `, ${out.drafts} as drafts (price to check)` : ""}${out.photos ? `, ${out.photos} photos put on products that had none` : ""}${out.popular ? `, ${out.popular} most popular` : ""}`);
       draw(root);
     },
   });

@@ -2,7 +2,9 @@
 // "PRICE 10,715 TK") for services/metaProductScan.js. Self-hosted only (SRS AI-00):
 //   1. a self-hosted vision model, when one with the "vision" capability is in the model registry (Super Admin → AI),
 //      asked only to COPY the writing;
-//   2. otherwise Tesseract OCR (Apache-2.0, installed in the image: Dockerfile), English + Bangla.
+//   2. otherwise Tesseract OCR (Apache-2.0), English + Bangla: the tesseract program (installed in the Docker image), or
+//      where it is not installed (the native Windows runtime) the same engine as WebAssembly (tesseract.js, Apache-2.0)
+//      with its English + Bangla data kept in .cache/tessdata (TESSDATA_CACHE). Nothing leaves the server.
 // The price, code and name are then taken from that copied text by the rules below (parse), never by a model, so a
 // price is only ever a number printed in the picture (FR-COM-AR-02). The scanner still saves such a product as a draft
 // ("price read from the picture: check it"), because reading a picture can be wrong.
@@ -28,6 +30,37 @@ function tesseract(buffer) {
   });
 }
 
+// Tesseract as WebAssembly: one worker, made once and kept while pictures come (made again after 10 idle minutes)
+const path = require("path");
+const TESS_CACHE = process.env.TESSDATA_CACHE || path.join(__dirname, "..", "..", ".cache", "tessdata");
+let wasm = null, wasmIdle = null, wasmBroken = false;
+function wasmWorker() {
+  if (wasmBroken) return null;
+  if (!wasm) {
+    let createWorker;
+    try { ({ createWorker } = require("tesseract.js")); } catch { wasmBroken = true; return null; }
+    wasm = createWorker(["eng", "ben"], 1, { cachePath: TESS_CACHE, logger: () => {}, errorHandler: () => {} })
+      .then(async (w) => { await w.setParameters({ tessedit_pageseg_mode: "11", debug_file: "/dev/null" }); return w; })
+      .catch((e) => { console.warn("OCR (tesseract.js):", e.message); wasm = null; return null; });
+  }
+  clearTimeout(wasmIdle);
+  wasmIdle = setTimeout(async () => { const w = await wasm; wasm = null; await w?.terminate().catch(() => {}); }, 600e3);
+  wasmIdle.unref?.();
+  return wasm;
+}
+async function tesseractWasm(buffer) {
+  const w = await wasmWorker();
+  if (!w) return null;
+  const r = await Promise.race([w.recognize(buffer), new Promise((resolve) => setTimeout(() => resolve(null), TIMEOUT_MS).unref?.())]).catch(() => null);
+  return r?.data?.text ?? null;
+}
+// the program first (faster), the WebAssembly engine where the program is not installed
+const ocr = async (buffer) => (tesseractMissing ? null : await tesseract(buffer)) ?? tesseractWasm(buffer);
+// made ready before the first customer photo (the worker calls it at start)
+// ends the WebAssembly worker now (tests, shutdown): the next picture makes it again
+async function stop() { clearTimeout(wasmIdle); const w = await wasm; wasm = null; await w?.terminate().catch(() => {}); }
+const warm = () => (tesseractMissing || process.platform === "win32" ? wasmWorker() : null);
+
 async function vision(buffer) {
   const gateway = require("../ai/gateway");
   if (!gateway.ready("vision")) return null;
@@ -46,10 +79,16 @@ async function read(buffer) {
   if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
   const v = await vision(buffer).catch(() => null);
   if (v != null) return { text: v, via: "vision" };
-  const t = await tesseract(buffer);
+  const t = await ocr(buffer);
   return t == null ? null : { text: t, via: "ocr" };
 }
-const available = () => !tesseractMissing;
+// OCR only (no vision model): the photo matcher reads codes and names with it, and a vision model only adds to that
+async function readText(buffer) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
+  const t = await ocr(buffer);
+  return t == null ? null : { text: t, via: "ocr" };
+}
+const available = () => !tesseractMissing || !wasmBroken;
 
 /* ---------- from the copied text: name, code, price ---------- */
 const BN = "০১২৩৪৫৬৭৮৯";
@@ -94,4 +133,4 @@ function parse(text, { exclude = [] } = {}) {
   return { name: name.slice(0, 120), code: code.slice(0, 40), price: prices.size === 1 ? [...prices][0] : null, prices: [...prices] };
 }
 
-module.exports = { read, parse, available, _test: { stockWords } };
+module.exports = { read, readText, parse, available, warm, stop, _test: { stockWords } };

@@ -107,7 +107,8 @@ test("workflows: discovery and popularity are steps of the one step engine (n8n 
   // n8n stays the same loop: no new branch, no Meta or AI provider node
   const wf = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "n8n", "MarketingFlow-AI-V2.json"), "utf8"));
   assert.equal(wf.id, "MfAiV2Workflow01");
-  assert.equal(wf.nodes.length, 32);
+  assert.equal(wf.nodes.length, 33);
+  assert.ok(wf.nodes.some((n) => n.name === "search_live_catalogue" && /\/internal\/n8n\/catalogue$/.test(n.parameters.url)), "the agent reads live products, prices and stock");
   assert.ok(!JSON.stringify(wf).includes("graph.facebook.com"));
   assert.ok(!wf.nodes.some((n) => /openAi$|anthropic|gemini|googlePalm/i.test(n.type) && !/lmChatOpenAi/.test(n.type)));
   assert.equal(wf.nodes.find((n) => n.name === "Next Action").parameters.rules.values.length, 1 + WORKFLOWS.filter((w) => w.ai).length);

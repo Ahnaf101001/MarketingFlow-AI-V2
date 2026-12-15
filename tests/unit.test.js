@@ -693,8 +693,10 @@ test("first message: the introduction only for a greeting, in the customer's lan
   assert.ok(agent.priceOnly("Price koto?") && agent.priceOnly("dam koto bhai?") && !agent.priceOnly("Queen Abaya price?") && !agent.priceOnly("delivery koto?"));
   const v = (name, available, price) => ({ _id: name, name, sku: name, price, available });
   const p = { _id: "q", name: "Queen Abaya", price: 1000, variants: [v("Black / 52", 3, 1000), v("Black / 54", 0, 1250)] };
-  assert.equal(agent.productAnswer(p, "Queen Abaya er dam koto?", true).text, "Queen Abaya er dam ৳1,000 – ৳1,250.\nStock e ache ✅ (Black / 52) Order korte chaile janaben 😊");
-  assert.match(agent.productAnswer(p, "How much is Queen Abaya?", true).text, /^Queen Abaya: ৳1,000 – ৳1,250\.\nIn stock: Black \/ 52/);
+  assert.equal(agent.productAnswer(p, "Queen Abaya er dam koto?", true).text, "Queen Abaya er dam ৳1,000 – ৳1,250.\nLimited stock (Black / 52): matro 3 ti stock-e baki ase, tai druto order confirm korle bhalo hoy. Order korte chaile janaben 😊", "3 left (1..5): limited stock with the exact number");
+  assert.match(agent.productAnswer(p, "How much is Queen Abaya?", true).text, /^Queen Abaya: ৳1,000 – ৳1,250\.\nLimited stock \(Black \/ 52\): only 3 left/);
+  const many = { ...p, variants: [v("Black / 52", 30, 1000), v("Black / 54", 0, 1250)] };
+  assert.equal(agent.productAnswer(many, "Queen Abaya er dam koto?", true).text, "Queen Abaya er dam ৳1,000 – ৳1,250.\nStock e ache ✅ (Black / 52) Order korte chaile janaben 😊");
 });
 
 test("support: the shop's Bangla product names don't make a Banglish reply Bangla for the language check", () => {
@@ -749,7 +751,7 @@ test("support: the assistant never denies being an AI; shop hours/address need a
 test("product answer: 'ki ki color ache?' lists the colours in stock, not every variant", () => {
   const { productAnswer } = require("../src/services/agent");
   const p = { _id: "p1", name: "Queen Abaya", price: 1000, variants: [{ name: "কালো / 50", price: 1000, available: 3 }, { name: "কালো / 50 + ম্যাচিং হিজাব সহ", price: 1250, available: 2 }, { name: "নেভি / 52", price: 1000, available: 1 }, { name: "মেরুন / 54", price: 1000, available: 0 }] };
-  assert.equal(productAnswer(p, "Queen Abaya te ki ki color ache?", false).text, "Queen Abaya: color কালো, নেভি stock e ache ✅ Order korte chaile janaben 😊");
+  assert.equal(productAnswer(p, "Queen Abaya te ki ki color ache?", false).text, "Queen Abaya: color কালো, নেভি stock e ache ✅ Dam ৳1,000 – ৳1,250. Order korte chaile janaben 😊", "a stock question gets the exact price too");
   assert.match(productAnswer(p, "What colours does Queen Abaya come in?", false).text, /colours in stock: কালো, নেভি\./);
 });
 

@@ -198,7 +198,7 @@ function drawRows(body) {
       <th>Photo</th><th>SKU</th><th>Product name</th><th>Main category</th><th>Sheet group</th><th>Brand</th><th>Pack size</th><th>TP</th><th>MRP</th><th>Stock</th><th>Status</th></tr></thead>
     <tbody>${shown.slice(0, MAX_SHOWN).map((r) => `<tr class="${S.selected.has(r.key) ? "" : "off"}">
       <td><input type="checkbox" data-pick="${r.key}" ${S.selected.has(r.key) ? "checked" : ""} aria-label="Import ${esc(r.name)}"></td>
-      <td><button type="button" class="bi-photo" data-photo="${r.key}" title="Choose a photo">${(r.images || [])[0] ? `<img src="${esc(r.images[0])}" alt="">` : r.thumbnail ? `<img src="${esc(r.thumbnail)}" alt="">` : "+ Photo"}</button></td>
+      <td><button type="button" class="bi-photo" data-photo="${r.key}" title="${r.imageMatch ? esc(`Photo found: ${r.imageMatch}. Click to change it`) : "Choose a photo"}">${(r.images || [])[0] ? `<img src="${esc(r.images[0])}" alt="">` : r.thumbnail ? `<img src="${esc(r.thumbnail)}" alt="">` : "+ Photo"}</button></td>
       <td>${cell(r, "sku", "90px")}</td>
       <td>${cell(r, "name", "240px")}${(r.info || []).length || r.notes ? `<div class="small muted">${esc([...(r.info || []).map((i) => `${i.label}: ${i.value}`), r.notes].filter(Boolean).join(" · "))}</div>` : ""}</td>
       <td><select data-k="${r.key}" data-f="mainCategory" style="width:190px" aria-label="Main category of ${esc(r.name)}">${mainOptions(r.mainCategory || "")}</select>${r.subCategory ? `<div class="small muted">${esc(r.subCategory)}${[r.audience, r.format, r.platform].filter(Boolean).map((x) => ` · ${esc(x)}`).join("")}</div>` : ""}</td>

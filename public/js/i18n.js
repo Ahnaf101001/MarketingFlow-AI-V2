@@ -1637,6 +1637,8 @@ const BN2 = {
 };
 // DIT-AISA-SRS-001 screens (pages/salesSuite.js, pages/adminAisa.js)
 const BN3 = {
+  "Attach photo to existing product": "আগের পণ্যে ছবি যোগ করুন",
+  "It has no photo yet: this one is put on it. A product's own photo is never replaced.": "এই পণ্যের এখনো ছবি নেই: এই ছবিটি যোগ হবে। পণ্যের নিজের ছবি কখনো বদলানো হয় না।",
   "AI Agent": "AI এজেন্ট",
   "AI Sales Suite": "AI সেলস স্যুট",
   "AI agent, credits, booking, automation and campaigns, with safety checks built in": "AI এজেন্ট, ক্রেডিট, বুকিং, অটোমেশন ও ক্যাম্পেইন, নিরাপত্তা যাচাইসহ",

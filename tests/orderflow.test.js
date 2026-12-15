@@ -123,8 +123,10 @@ test("Facebook comment \"Price koto kore?\": a price question, answered in Bangl
   assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "bn"), "Medical Face Shield এর দাম ৳792, স্টকে আছে ✅ অর্ডার করতে পেজে মেসেজ দিন 🙏");
   assert.equal(comments.templateReply("price", shield, DEFAULT_ZONES, "banglish", { dm: true }), "Medical Face Shield er dam ৳792, stock e ache ✅ Details inbox e pathiyechi ✅");
   assert.equal(comments.templateReply("price", null, DEFAULT_ZONES, "banglish"), "Kon product er kotha jante chan? Nam ta comment e likhun, dam janiye dibo 🙏", "no product known: asked in public, no price guessed");
-  // a private message only for an order request, and only with the shop's "Message buyers privately" on
-  assert.deepEqual(["price", "stock", "size", "delivery", "order"].map((c) => comments.dmWanted({ sendDm: true }, c)), [false, false, false, false, true]);
+  // 15 Dec (Req 1-2): every product, price, stock, delivery or order question also gets a private reply that opens the
+  // Messenger chat, only with the shop's "Message buyers privately" on; praise and other comments never do
+  assert.deepEqual(["price", "stock", "size", "delivery", "order"].map((c) => comments.dmWanted({ sendDm: true }, c)), [true, true, true, true, true]);
+  assert.deepEqual(["praise", "other", "spam", "complaint"].map((c) => comments.dmWanted({ sendDm: true }, c)), [false, false, false, false]);
   assert.equal(comments.dmWanted({ sendDm: false }, "order"), false);
   assert.equal(comments.openDraft({ draft: { status: "awaiting_confirm", items: [{}] } }), true);
   assert.equal(comments.openDraft({ draft: { status: "placed", items: [{}] } }), false);

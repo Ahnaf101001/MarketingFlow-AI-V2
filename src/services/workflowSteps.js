@@ -52,7 +52,7 @@ const STEPS = {
   "post.status": async (org, s) => { const c = await ContentItem.findOne({ _id: s.contentId, organizationId: org }).lean(); return { status: c?.status }; },
   "post.classify_failure": async (org, s) => ({ failure: S("publisher").classifyFailure(s.error || "") }),
   "post.notify_failure": async (org, s) => { await notify(org, `Post failed: ${s.title || ""}`, `${s.error}. ${s.failure?.nextAction || ""}`, "content"); await PublishingAttempt.create({ organizationId: org, contentId: s.contentId || "?", target: s.target || "", ok: false, error: s.error, errorClass: s.failure?.kind, nextAction: s.failure?.nextAction }); return {}; },
-  "comment.prepare": async (org, s) => { const c = await Comment.findOne({ _id: s.commentId, organizationId: org }).lean(); if (!c || c.status !== "needs_human") return { stop: true }; return { aiUser: V.untrusted(V.maskPII(c.message), "comment") }; },
+  "comment.prepare": async (org, s) => { const c = await Comment.findOne({ _id: s.commentId, organizationId: org }).lean(); if (!c || c.status !== "needs_human") return { stop: true }; const about = await S("catalogue").context(org, [c.productName, c.message, c.postText].filter(Boolean).join("\n")).catch(() => null); return { aiUser: `${about?.products?.length ? `PRODUCTS THE POST / COMMENT NAMES (live):\n${about.text}\n\n` : ""}${V.untrusted(V.maskPII(c.message), "comment")}` }; },
   "comment.classify": async (org, s) => { const c = await Comment.findOne({ _id: s.commentId, organizationId: org }); if (!c) return { stop: true }; let d = s.aiText ? V.parseJSON(s.aiText) : null; const { TASKS } = require("../ai/tasks"); if (!d || V.checkSchema(d, TASKS["classify.intent"].schema).length) d = (await gateway.run({ org, task: "classify.intent", user: V.untrusted(V.maskPII(c.message), "comment"), degraded: () => ({ intent: "generic", sentiment: "neutral", language: "bn", confidence: 0 }) })).data; return { ...(await S("comments").applyModel(org, c, d)), stopReason: "" }; },
   "comment.reply": async (org, s) => ({ outcome: s.outcome || "needs_human" }),
 
@@ -183,7 +183,10 @@ const STEPS = {
     const k = await S("knowledge").search(org, last?.text || "");
     const agent = S("agent");
     const facts = await agent.liveFacts(org, last?.text || "");
-    return { question: last?.text || "", facts: k.facts.map((f) => f.text), aiUser: `SHOP FACTS (approved):\n${k.facts.map((f) => `- ${f.text}`).join("\n") || "(none)"}\n\nLIVE PRICES AND STOCK:\n${facts.text || "(none)"}\n\nCHAT:\n${conv.messages.filter((m) => m.from !== "system" && !isIntro(m)).slice(-8).map((m) => `${m.from === "customer" ? "CUSTOMER" : "YOU"}: ${m.text}`).join("\n")}\n\n${V.untrusted(last?.text || "", "customer message")}` };
+    // the products the chat is about (the last thing asked, or the photo the customer sent), with exact stock
+    const photo = [...conv.messages].reverse().find((m) => m.from === "system" && /^📷/.test(m.text || ""));
+    const about = await S("catalogue").context(org, [last?.text, photo?.text].filter(Boolean).join("\n")).catch(() => null);
+    return { question: last?.text || "", facts: k.facts.map((f) => f.text), aiUser: `SHOP FACTS (approved):\n${k.facts.map((f) => `- ${f.text}`).join("\n") || "(none)"}\n\nLIVE PRICES AND STOCK:\n${facts.text || "(none)"}\n\nPRODUCTS ASKED ABOUT (live, exact stock; "limited" means say how many are left):\n${about?.text || "(none)"}${photo ? `\n\nCUSTOMER PHOTO: ${photo.text}` : ""}\n\nCHAT:\n${conv.messages.filter((m) => m.from !== "system" && !isIntro(m)).slice(-8).map((m) => `${m.from === "customer" ? "CUSTOMER" : "YOU"}: ${m.text}`).join("\n")}\n\n${V.untrusted(last?.text || "", "customer message")}` };
   },
   "support.answer": async (org, s) => {
     const conv = await Conversation.findOne({ _id: s.conversationId, organizationId: org });

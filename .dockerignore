@@ -8,3 +8,6 @@ backups
 !.env.example
 !.env.prod.example
 .secrets/
+
+# OCR language data (tesseract.js downloads it once)
+.cache/

@@ -198,10 +198,11 @@ async function onMessage(page, event, { channel = "Messenger", ownId = page.acco
 }
 
 async function onFeedChange(page, v) {
-  if (v.item !== "comment" || v.verb !== "add" || !v.message) return;
+  // a comment with words, a photo, or both (a photo alone: "which product is this?", services/imageMatch.js)
+  if (v.item !== "comment" || v.verb !== "add" || (!v.message && !v.photo)) return;
   if (String(v.from?.id) === String(page.accountId)) return; // the Page's own comment
   if (v.parent_id && v.parent_id !== v.post_id) return; // only top-level comments, not replies
-  await comments.handleNewComment(page.organizationId, { pageId: page.accountId, commentId: v.comment_id, postId: v.post_id, fromName: v.from?.name, message: v.message });
+  await comments.handleNewComment(page.organizationId, { pageId: page.accountId, commentId: v.comment_id, postId: v.post_id, fromName: v.from?.name, message: v.message || "", photo: v.photo || "" });
 }
 
 // Instagram sends: { id (comment), text, from: { id, username }, media: { id }, parent_id }

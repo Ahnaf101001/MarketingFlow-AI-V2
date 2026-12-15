@@ -6,14 +6,15 @@
 //   -> "I want to order" / "inbox / dm please" (category order): also ONE private Messenger reply, when the shop has
 //      "Message buyers privately" on; it never changes an order the customer is putting together in Messenger
 //   -> complaints and negative comments: nothing is sent, the comment waits for you in "Needs you"
-const { Comment, Conversation, Product, Organization, SocialAccount } = require("../models");
+const { Comment, Conversation, Organization, SocialAccount } = require("../models");
 const { blockedReason } = require("./account");
 const { graph } = require("../lib/graph");
 const { decrypt } = require("../lib/crypto");
 const { taka } = require("../lib/utils");
-const { normalizeText, DEFAULT_ZONES } = require("../lib/places");
+const { DEFAULT_ZONES } = require("../lib/places");
 const { notify } = require("../lib/notify");
-const { priceOf } = require("./stock");
+const PM = require("../lib/productMatch");
+const SW = require("../lib/stockWords");
 const { activeOffer, offerLabel } = require("../lib/offer");
 const messenger = require("./messenger");
 const { emit } = require("../platform/events");
@@ -24,7 +25,7 @@ const RULES = [
   ["complaint", /(fake|ভুয়া|বাটপার|batpar|প্রতারক|scam|cheat|worst|খারাপ|kharap|নষ্ট|damaged|broken|refund|রিফান্ড|ফেরত|পাইনি|pai nai|paini|not received|ধোকা|dhoka|বাজে|baje)/i],
   ["order", /(\border\b|অর্ডার|nibo|নিব|নেব|lagbe|লাগবে|\bbuy\b|kinbo|কিনব|confirm|\binbox\b|ইনবক্স|\bib\b|\bdm\b|\bpm\b)/i],
   ["delivery", /(delivery|ডেলিভারি|courier|কুরিয়ার|charge|চার্জ|কবে পাব|kobe pabo|ঢাকার বাইরে|outside dhaka)/i],
-  ["price", /(price|prize|\bdam\b|daam|দাম|প্রাইস|কত টাকা|koto taka|\bkoto\b|কত|how much|\bpp\b)/i],
+  ["price", /(price|prize|\bdam\b|daam|দাম|প্রাইস|কত টাকা|koto taka|\bkoto\b|কত|h(?:o|a)?w\s*(?:m|n)u(?:c|s)?h|\bpp\b)/i],
   ["size", /(\bsize\b|সাইজ|\bcolou?r\b|কালার|রং|\bxxl\b|\bxl\b|মাপ)/i],
   ["stock", /(available|\bache\b|\base\b|আছে|stock|স্টক|pawa jabe|পাওয়া যাবে)/i],
   ["praise", /(nice|good|great|awesome|wow|love|beautiful|sundor|সুন্দর|ভালো|valo|bhalo|অসাধারণ|দারুণ|darun|❤|😍|👍|🥰)/i],
@@ -44,93 +45,118 @@ function categorize(text, blockedWords = []) {
   return { category: rule ? rule[0] : "other", note: rule ? "" : "no rule matched" };
 }
 
-// what a reply needs of a product (the whole catalogue was read for every comment)
-const REPLY_FIELDS = "name nameBn price variants offer alwaysAvailable metaSource.postId metaSource.postIds";
-const productsFor = (org) => Product.find({ organizationId: org, archived: { $ne: true } }).select(REPLY_FIELDS).lean();
-// The product a comment is about: named in it, else the product the post itself shows ("Price?" under a product post;
-// the post was linked to the product by the Page scan, services/metaProductScan.js)
-function productOf(comment, products) {
-  const named = mentionedProducts(comment.message, products)[0];
-  if (named || !comment.postId) return named || null;
+// The shop's products on sale (services/catalogue.js: one read per 30 s, cleared on every product change)
+const productsFor = (org) => require("./catalogue").onSale(org);
+// the product ids a post was linked to by the Page scan (services/metaProductScan.js)
+function onPost(comment, products) {
+  if (!comment.postId) return [];
   const post = String(comment.postId), bare = post.split("_").pop();
-  const onPost = products.filter((p) => [p.metaSource?.postId, ...(p.metaSource?.postIds || [])].some((x) => x && (x === post || String(x).split("_").pop() === bare)));
-  return onPost.length === 1 ? onPost[0] : null; // a post with several products: the reply names none (the DM asks)
+  return products.filter((p) => [p.metaSource?.postId, ...(p.metaSource?.postIds || [])].some((x) => x && (x === post || String(x).split("_").pop() === bare)));
+}
+// The product a comment is about: named in it ("IH 60 er dam?"), else the product the post itself shows ("Price?" under
+// a product post). A word only counts whole and rare enough (lib/productMatch.js): "How much for this?" once named
+// "Baby Weighing Trousers (For Model …)" because of "for".
+function productOf(comment, products) {
+  const named = PM.resolve(comment.message, products).best;
+  if (named || !comment.postId) return named || null;
+  const linked = onPost(comment, products);
+  return linked.length === 1 ? linked[0] : null; // a post with several products: they are listed (findProducts)
 }
 
-// No product named and none linked to the post: the post's own text ("Kitchen Scale KS 32 …" under a re-imported
-// "KS 32 Kitchen Scale"). Every word of one product's name must be in the start of the caption, the longest name wins,
-// a tie names none. The price always comes from the catalogue, never from the caption (FR-COM-AR-02).
-function productInCaption(caption, products) {
-  const words = new Set(normalizeText(String(caption || "").slice(0, 300)).split(" ").filter(Boolean));
-  const fits = products.map((p) => ({ p, n: normalizeText(p.name).split(" ").filter(Boolean) })).filter((x) => x.n.length && x.n.every((w) => words.has(w)));
-  if (!fits.length) return null;
-  const best = Math.max(...fits.map((x) => x.n.length)), top = fits.filter((x) => x.n.length === best);
-  return top.length === 1 ? top[0].p : null;
-}
-const captions = new Map(); // post id -> { text, until }: one Graph call per post per 10 minutes
-async function postCaption(org, comment) {
+// No product named and none linked to the post: the post's own text ("Beurer Style Pro HS30 … Hair Straightener" is the
+// catalogue's "HS 30 Hair Straightener": model codes are compared written one way). Several products fit equally (a
+// post listing three nebulizers): none is picked. The price always comes from the catalogue (FR-COM-AR-02).
+const productInCaption = (caption, products) => PM.resolve(String(caption || "").slice(0, 800), products).best;
+
+const posts = new Map(); // post id -> { text, picture, until }: one Graph call per post per 10 minutes
+async function postInfo(org, comment) {
   const id = String(comment.postId || "");
-  if (!id || /^sim/.test(id)) return "";
-  const hit = captions.get(id);
-  if (hit && hit.until > Date.now()) return hit.text;
+  if (!id || /^sim/.test(id)) return { text: "", picture: "" };
+  const hit = posts.get(id);
+  if (hit && hit.until > Date.now()) return hit;
   const { token } = await pageToken(org, comment.pageId);
-  const r = await graph(`/${id}?fields=${comment.platform === "Instagram" ? "caption" : "message"}`, { token }).catch(() => ({}));
-  const text = String(r.message || r.caption || "");
-  if (captions.size > 500) captions.clear();
-  captions.set(id, { text, until: Date.now() + 600e3 });
-  return text;
+  const ig = comment.platform === "Instagram";
+  const r = await graph(`/${id}?fields=${ig ? "caption,media_url,thumbnail_url" : "message,full_picture"}`, { token }).catch(() => ({}));
+  const info = { text: String(r.message || r.caption || ""), picture: String(r.full_picture || r.media_url || r.thumbnail_url || ""), until: Date.now() + 600e3 };
+  if (posts.size > 500) posts.clear();
+  posts.set(id, info);
+  return info;
 }
-async function findProduct(org, comment, products) {
-  return productOf(comment, products) || productInCaption(await postCaption(org, comment).catch(() => ""), products);
-}
+const postCaption = async (org, comment) => (await postInfo(org, comment)).text;
 
-// Products whose name appears in the comment
-function mentionedProducts(text, products) {
-  const t = normalizeText(text);
-  return products.filter((p) => [p.name, p.nameBn].filter(Boolean).some((n) => normalizeText(n).split(" ").filter((w) => w.length > 2).some((w) => t.includes(` ${w} `))));
+// Everything that tells the product, in order: the comment's words, the post's link to a product, the post's text, a
+// photo under the comment, the post's own picture (its printed model code: services/imageMatch.js).
+// -> { product, candidates: [product], via }
+async function findProducts(org, comment, products) {
+  const named = PM.resolve(comment.message, products);
+  if (named.best) return { product: named.best, candidates: [named.best], via: "comment" };
+  const linked = onPost(comment, products);
+  if (linked.length === 1) return { product: linked[0], candidates: linked, via: "post" };
+  const info = await postInfo(org, comment).catch(() => ({ text: "", picture: "" }));
+  const caption = PM.resolve(String(info.text || "").slice(0, 800), products);
+  if (caption.best) return { product: caption.best, candidates: [caption.best], via: "caption" };
+  for (const [url, via] of [[comment.photo, "comment photo"], [!caption.candidates.length && !linked.length ? info.picture : "", "post picture"]]) {
+    if (!url) continue;
+    const seen = await require("./imageMatch").identify(org, url, products).catch(() => null);
+    if (seen?.best) return { product: seen.best, candidates: [seen.best], via, seen };
+    if (seen?.candidates?.length > 1) return { product: null, candidates: seen.candidates.map((c) => c.p), via, seen };
+  }
+  const several = [named.candidates, linked.length ? linked.map((p) => ({ p })) : [], caption.candidates].find((l) => l.length > 1) || [];
+  return { product: null, candidates: several.map((c) => c.p).slice(0, 3), via: several.length ? "several" : "" };
 }
+async function findProduct(org, comment, products) { return (await findProducts(org, comment, products)).product; }
 
 // The comment's own language: Bangla script, Banglish (Bangla in English letters) or English. "Price koto kore?" got an
 // answer in Bangla script before.
 const languageOf = (text) => require("./orderFlow").languageOf(text, require("./agent").writtenIn);
 
 // Public reply templates: only facts from your database (FR-COM-AR-02), in the comment's language. The answer itself is
-// public, under the comment: the product's name, its live price and whether it is in stock. "Details are in your inbox"
-// is written only when a private message really went out (dm = true); a price comment once got only that line in public
-// while its answer went to Messenger. Never personal or order data (FR-COM-AR-05).
-function templateReply(category, product, zones, lang = "bn", { dm = false } = {}) {
+// public, under the comment: the product's name, its live price and its live stock (in stock / limited: only N left /
+// out of stock, with similar products in stock). "Details are in your inbox" is written only when a private message
+// really went out (dm = true). Never personal or order data (FR-COM-AR-05).
+// opts: dm, candidates (several products fit: they are listed), all (the catalogue: similar products), notCarried
+function templateReply(category, product, zones, lang = "bn", { dm = false, candidates = [], all = [], notCarried = "" } = {}) {
   const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
   const tail = dm ? { bn: " বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: " Details inbox e pathiyechi ✅", en: " I've sent the details in Messenger ✅" }[L]
     : { bn: " অর্ডার করতে পেজে মেসেজ দিন 🙏", banglish: " Order korte Page e message korun 🙏", en: " Message our Page to order 🙏" }[L];
-  const prices = product ? [...new Set(product.variants.map((v) => priceOf(product, v)))].sort((a, b) => a - b) : [];
-  const priceText = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices[prices.length - 1])}` : prices.length ? taka(prices[0]) : "";
+  const priceText = product ? SW.priceText(product) : "";
+  const state = product ? SW.stockState(product).state : "";
   const has = (v) => product.alwaysAvailable || v.available > 0;
   const sizes = product ? product.variants.filter((v) => has(v) && v.name !== "Default").map((v) => v.name).join(", ") : "";
-  const inStock = product && product.variants.some(has);
+  const inStock = product && state !== "out";
   const inside = zones.find((z) => (z.districts || []).includes("Dhaka")) || zones[0];
   const outside = zones.find((z) => z.isDefault) || zones[zones.length - 1];
   const offer = product && activeOffer(product) ? { bn: ` (🏷️ ${offerLabel(activeOffer(product))} অফারে)`, banglish: ` (🏷️ ${offerLabel(activeOffer(product))} offer e)`, en: ` (🏷️ ${offerLabel(activeOffer(product))} offer)` }[L] : "";
-  // a price is never given for something that can't be bought now without saying so
+  // out of stock: said with the price, then what there is instead of the same kind (in stock now)
   const out = product && !inStock ? { bn: " (এখন স্টকে নেই)", banglish: " (ekhon stock e nei)", en: " (out of stock right now)" }[L] : "";
-  // "KS 32 Kitchen Scale er dam ৳1,858, stock e ache ✅": price and stock in one line (the stock words only when in stock;
-  // out of stock is already said by `out`)
-  const has1 = { bn: ", স্টকে আছে ✅", banglish: ", stock e ache ✅", en: ", in stock ✅" }[L];
-  const priceLine = product ? (inStock ? { bn: `${product.name} এর দাম ${priceText}${offer}${has1}`, banglish: `${product.name} er dam ${priceText}${offer}${has1}`, en: `${product.name}: ${priceText}${offer}${has1}` }
-    : { bn: `${product.name} এর দাম ${priceText}${offer}${out}।`, banglish: `${product.name} er dam ${priceText}${offer}${out}.`, en: `${product.name}: ${priceText}${offer}${out}.` })[L] : "";
+  const alt = product && !inStock ? SW.similarInStock(product, all, 2) : [];
+  const altText = alt.length ? ` ${{ bn: "স্টকে আছে:", banglish: "Stock e ache:", en: "In stock instead:" }[L]} ${alt.map((x) => `${x.name} (${SW.priceText(x)})`).join(", ")}${L === "bn" ? "।" : "."}` : "";
+  // "KS 32 Kitchen Scale er dam ৳1,858, stock e ache ✅"; limited: "…, limited stock: matro 3 ti stock-e baki ase, tai druto
+  // order confirm korle bhalo hoy."
+  const stockBit = state === "limited" ? `, ${SW.stockLine(product, L)}${L === "bn" ? "।" : "."}` : { bn: ", স্টকে আছে ✅", banglish: ", stock e ache ✅", en: ", in stock ✅" }[L];
+  const priceLine = product ? (inStock ? { bn: `${product.name} এর দাম ${priceText}${offer}${stockBit}`, banglish: `${product.name} er dam ${priceText}${offer}${stockBit}`, en: `${product.name}: ${priceText}${offer}${stockBit}` }
+    : { bn: `${product.name} এর দাম ${priceText}${offer}${out}।${altText}`, banglish: `${product.name} er dam ${priceText}${offer}${out}.${altText}`, en: `${product.name}: ${priceText}${offer}${out}.${altText}` })[L] : "";
+  // several products fit (a post with three nebulizers, "hair dryer"): each with its price and stock, never one guessed
+  const list = !product && candidates.length > 1 ? `${{ bn: "আমাদের এই পণ্যগুলো আছে:", banglish: "Amader ei product gulo ache:", en: "Here are our matching products:" }[L]}\n${candidates.slice(0, 3).map((p) => SW.listLine(p, L)).join("\n")}\n${dm ? tail.trim() : { bn: "কোনটি নিতে চান? কমেন্টে লিখুন 🙏", banglish: "Kon ta nite chan? Comment e likhun 🙏", en: "Which one would you like? Write it here 🙏" }[L]}` : "";
+  // something the shop does not sell: said honestly, with what it does sell
+  const none = notCarried ? SW.notCarriedText(notCarried, all, L) : "";
   // no product could be told from the comment or the post: ask which one, in public (never a guessed price)
-  const which = { bn: "কোন পণ্যের কথা জানতে চান? নামটি কমেন্টে লিখুন, দাম জানিয়ে দেব 🙏", banglish: "Kon product er kotha jante chan? Nam ta comment e likhun, dam janiye dibo 🙏", en: "Which product would you like to know about? Write its name here and I'll tell you the price 🙏" }[L];
+  const which = list || none || (dm ? { bn: "কোন পণ্যটি জানতে চান? ইনবক্সে মেসেজ দিয়েছি, সেখানে নাম বা ছবি দিলেই দাম জানিয়ে দেব 🙏", banglish: "Kon product ta jante chan? Inbox e message diyechi, okhane nam ba chobi dile dam janiye dibo 🙏", en: "Which product would you like to know about? I've messaged you: send its name or a photo there and I'll tell you the price 🙏" }[L]
+    : { bn: "কোন পণ্যের কথা জানতে চান? নামটি কমেন্টে লিখুন, দাম জানিয়ে দেব 🙏", banglish: "Kon product er kotha jante chan? Nam ta comment e likhun, dam janiye dibo 🙏", en: "Which product would you like to know about? Write its name here and I'll tell you the price 🙏" }[L]);
   const T = {
-    price: product ? { [L]: `${priceLine}${inStock || dm ? tail : ""}` } : { [L]: dm ? { bn: "দাম ও বিস্তারিত ইনবক্সে পাঠিয়েছি, চেক করুন ✅", banglish: "Dam ar details inbox e pathiyechi, check korun please ✅", en: "I've sent the price and details to your inbox, please check ✅" }[L] : which },
+    price: product ? { [L]: `${priceLine}${inStock || dm ? tail : ""}` } : { [L]: which },
     stock: !product
-      ? { [L]: dm ? { bn: "বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Details inbox e pathiyechi ✅", en: "I've sent the details to your inbox ✅" }[L] : which }
-      : inStock
-        ? { bn: `জি, ${product.name} স্টকে আছে ✅${sizes ? ` (${sizes})` : ""} দাম ${priceText}${offer}।${tail}`, banglish: `Ji, ${product.name} stock e ache ✅${sizes ? ` (${sizes})` : ""} Dam ${priceText}${offer}.${tail}`, en: `Yes, ${product.name} is in stock ✅${sizes ? ` (${sizes})` : ""} Price: ${priceText}${offer}.${tail}` }
-        : { bn: `দুঃখিত, ${product.name} এখন স্টকে নেই 🙏${dm ? " ইনবক্সে অন্য অপশন জানাচ্ছি।" : " অন্য পণ্যের জন্য পেজে মেসেজ দিন।"}`, banglish: `Dukkhito, ${product.name} ekhon stock e nei 🙏${dm ? " Inbox e onno option janacchi." : " Onno product er jonno Page e message korun."}`, en: `Sorry, ${product.name} is out of stock right now 🙏${dm ? " I've sent other options to your inbox." : " Message our Page for other options."}` },
+      ? { [L]: which }
+      : state === "limited"
+        ? { bn: `জি, ${product.name} পাওয়া যাচ্ছে, তবে ${SW.stockLine(product, L)}। দাম ${priceText}${offer}।${tail}`, banglish: `Ji, ${product.name} pawa jacche, tobe ${SW.stockLine(product, L)}. Dam ${priceText}${offer}.${tail}`, en: `Yes, ${product.name} is available, but ${SW.stockLine(product, L)}. Price: ${priceText}${offer}.${tail}` }
+        : inStock
+          ? { bn: `জি, ${product.name} স্টকে আছে ✅${sizes ? ` (${sizes})` : ""} দাম ${priceText}${offer}।${tail}`, banglish: `Ji, ${product.name} stock e ache ✅${sizes ? ` (${sizes})` : ""} Dam ${priceText}${offer}.${tail}`, en: `Yes, ${product.name} is in stock ✅${sizes ? ` (${sizes})` : ""} Price: ${priceText}${offer}.${tail}` }
+          : { bn: `দুঃখিত, ${product.name} এখন স্টকে নেই 🙏${altText || (dm ? " ইনবক্সে অন্য অপশন জানাচ্ছি।" : " অন্য পণ্যের জন্য পেজে মেসেজ দিন।")}`, banglish: `Dukkhito, ${product.name} ekhon stock e nei 🙏${altText || (dm ? " Inbox e onno option janacchi." : " Onno product er jonno Page e message korun.")}`, en: `Sorry, ${product.name} is out of stock right now 🙏${altText || (dm ? " I've sent other options to your inbox." : " Message our Page for other options.")}` },
     size: product && sizes
       ? { bn: `${product.name} পাওয়া যাচ্ছে: ${sizes}। দাম ${priceText}${offer}।${tail}`, banglish: `${product.name} pawa jacche: ${sizes}. Dam ${priceText}${offer}.${tail}`, en: `${product.name} is available in: ${sizes}. Price: ${priceText}${offer}.${tail}` }
       : product ? { [L]: `${priceLine}${inStock || dm ? tail : ""}` }
-        : { [L]: dm ? { bn: "সাইজ/কালারের বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Size/color er details inbox e pathiyechi ✅", en: "I've sent the size and colour details to your inbox ✅" }[L] : which },
-    delivery: { bn: `ডেলিভারি চার্জ: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}। ক্যাশ অন ডেলিভারি ✅`, banglish: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅`, en: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅` },
+        : { [L]: list || none || (dm ? { bn: "সাইজ/কালারের বিস্তারিত ইনবক্সে পাঠিয়েছি ✅", banglish: "Size/color er details inbox e pathiyechi ✅", en: "I've sent the size and colour details to your inbox ✅" }[L] : which) },
+    delivery: { bn: `ডেলিভারি চার্জ: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}। ক্যাশ অন ডেলিভারি ✅${dm ? tail : ""}`, banglish: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅${dm ? tail : ""}`, en: `Delivery charge: ${inside.name} ${taka(inside.fee)}, ${outside.name} ${taka(outside.fee)}. Cash on delivery ✅${dm ? tail : ""}` },
     order: dm
       ? { bn: `ধন্যবাদ!${product ? ` ${priceLine}` : ""} ইনবক্সে মেসেজ পাঠিয়েছি, সেখানে অর্ডারটি কনফার্ম করুন ✅`, banglish: `Dhonnobad!${product ? ` ${priceLine}` : ""} Inbox e message pathiyechi, okhane order ta confirm korun ✅`, en: `Thank you!${product ? ` ${priceLine}` : ""} I've messaged you in your inbox, please confirm the order there ✅` }
       : { bn: `ধন্যবাদ!${product ? ` ${priceLine}` : ""} অর্ডার করতে পেজে মেসেজ দিন, সেখানেই নিয়ে নেব ✅`, banglish: `Dhonnobad!${product ? ` ${priceLine}` : ""} Order korte Page e message korun, okhanei niye nibo ✅`, en: `Thank you!${product ? ` ${priceLine}` : ""} Message our Page and we'll take your order there ✅` },
@@ -139,18 +165,25 @@ function templateReply(category, product, zones, lang = "bn", { dm = false } = {
   return T[category]?.[L] || "";
 }
 
-// The private message after a buying comment: the product's real price and stock when the post or the comment names
-// one, then how to order, in the comment's language
-function dmText(comment, product, lang = "bn") {
+// The private message after a buying comment (it opens the Messenger chat): the product's name, live price and stock,
+// what the shop wrote about it, then how to order, in the comment's language. Several products: each with its price.
+function dmText(comment, product, lang = "bn", { candidates = [], all = [] } = {}) {
   const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
   const first = String(comment.fromName || "").replace(/^@/, "").split(" ")[0];
   const hello = { bn: `আসসালামু আলাইকুম${first ? ` ${first}` : ""}! 👋 আপনার কমেন্টের জন্য ধন্যবাদ।`, banglish: `Assalamu alaikum${first ? ` ${first}` : ""}! 👋 Comment er jonno dhonnobad.`, en: `Hi${first ? ` ${first}` : ""}! 👋 Thank you for your comment.` }[L];
+  if (!product && candidates.length > 1) return `${hello} ${{ bn: "এই পণ্যগুলো আছে:", banglish: "Ei product gulo ache:", en: "We have these:" }[L]}\n${candidates.slice(0, 3).map((p) => SW.listLine(p, L)).join("\n")}\n${{ bn: "কোনটি নিতে চান? নাম লিখলেই অর্ডার রেডি করে দিচ্ছি।", banglish: "Kon ta nite chan? Nam likhlei order ready kore dicchi.", en: "Which one would you like? Write its name and I'll get your order ready." }[L]}`;
   if (!product) return `${hello} ${{ bn: "কোন পণ্য, সাইজ/কালার আর কয়টা লাগবে জানালে এখানেই অর্ডার রেডি করে দিচ্ছি।", banglish: "Kon product, size/color ar koyta lagbe janale ekhanei order ready kore dicchi.", en: "Tell me which product, size/colour and how many you'd like, and I'll get your order ready right here." }[L]}`;
-  const prices = [...new Set(product.variants.map((v) => priceOf(product, v)))].sort((a, b) => a - b);
-  const price = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices[prices.length - 1])}` : taka(prices[0] || 0);
-  const open = product.alwaysAvailable || product.variants.some((v) => v.available > 0);
-  if (!open) return `${hello} ${{ bn: `দুঃখিত, ${product.name} (${price}) এখন স্টকে নেই। অন্য কোনো পণ্য দেখাব?`, banglish: `Dukkhito, ${product.name} (${price}) ekhon stock e nei. Onno kono product dekhabo?`, en: `Sorry, ${product.name} (${price}) is out of stock right now. Shall I show you something else?` }[L]}`;
-  return `${hello} ${{ bn: `${product.name} এর দাম ${price}, স্টকে আছে ✅ কয়টি লাগবে জানালে এখানেই অর্ডার নিয়ে নিচ্ছি।`, banglish: `${product.name} er dam ${price}, stock e ache ✅ Koyta lagbe janale ekhanei order niye nicchi.`, en: `${product.name} is ${price} and in stock ✅ Tell me how many you'd like and I'll take your order right here.` }[L]}`;
+  const price = SW.priceText(product) || taka(0);
+  const s = SW.stockState(product);
+  const about = (product.info || []).filter((i) => i.value && !/remarks|discount tp|cost/i.test(i.label || "")).slice(0, 3).map((i) => (i.label ? `${i.label}: ${i.value}` : i.value)).join(" · ");
+  const aboutLine = about ? `\n${about}` : "";
+  if (s.state === "out") {
+    const alt = SW.similarText(SW.similarInStock(product, all), L);
+    return `${hello} ${{ bn: `দুঃখিত, ${product.name} (${price}) এখন স্টকে নেই। ${SW.restockOffer(L)}`, banglish: `Dukkhito, ${product.name} (${price}) ekhon stock e nei. ${SW.restockOffer(L)}`, en: `Sorry, ${product.name} (${price}) is out of stock right now. ${SW.restockOffer(L)}` }[L]}${alt ? `\n${alt}` : ""}`;
+  }
+  const stock = s.state === "limited" ? SW.stockLine(product, L) : { bn: "স্টকে আছে ✅", banglish: "stock e ache ✅", en: "in stock ✅" }[L];
+  const end = (mark) => (/[✅🙏]$/u.test(stock) ? "" : mark); // "stock e ache ✅" needs no full stop after it
+  return `${hello} ${{ bn: `${product.name} এর দাম ${price}, ${stock}${end("।")}${aboutLine} কয়টি লাগবে জানালে এখানেই অর্ডার নিয়ে নিচ্ছি।`, banglish: `${product.name} er dam ${price}, ${stock}${end(".")}${aboutLine} Koyta lagbe janale ekhanei order niye nicchi.`, en: `${product.name} is ${price}, ${stock}${end(".")}${aboutLine} Tell me how many you'd like and I'll take your order right here.` }[L]}`;
 }
 
 const isSimulated = (c) => String(c.commentId).startsWith("sim_");
@@ -160,33 +193,57 @@ async function pageToken(org, pageId) {
   return { page, token: decrypt(page.accessToken) };
 }
 
-// Private reply: Meta allows exactly one Messenger message per comment. It opens a chat in the inbox.
-async function sendDm(org, comment, product) {
+// Private reply: Meta allows exactly one Messenger message per comment. It opens the customer's Messenger chat (the
+// chat bar) with the product: its photo, name, live price and stock as a card when the product has a photo (a text
+// message when Meta refuses the card or there is no photo), and the inbox chat is made with that product in view, so
+// "2 ta nibo" next is an order of it. `found` = { product, candidates } (findProducts), or a product, or undefined.
+async function sendDm(org, comment, found) {
   if (comment.dmSent) return;
-  if (product === undefined) product = await findProduct(org, comment, await productsFor(org));
+  if (found === undefined) found = await findProducts(org, comment, await productsFor(org));
+  else if (found === null || found._id) found = { product: found || null, candidates: found ? [found] : [] };
   // Meta allows ONE private reply per comment: a saved comment is claimed first, so a retried workflow step or a second
   // worker never sends it twice (released again when sending fails)
   const saved = comment._id && !comment.isNew;
   if (saved && !(await Comment.updateOne({ _id: comment._id, organizationId: org, dmSent: { $ne: true } }, { $set: { dmSent: true } })).modifiedCount) { comment.dmSent = true; return; }
-  try { await sendDmNow(org, comment, product); }
+  try { await sendDmNow(org, comment, found); }
   catch (e) { if (saved) await Comment.updateOne({ _id: comment._id, organizationId: org }, { $set: { dmSent: false } }).catch(() => {}); throw e; }
 }
-async function sendDmNow(org, comment, product) {
-  const text = dmText(comment, product, languageOf(comment.message));
-  let psid = `sim_comment_${comment.commentId}`;
+// the card: the product's photo, its name, "৳12,858 · stock e ache ✅" and two buttons that write for the customer
+function productCard(product, lang) {
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  const image = product?.imageUrl ? require("./photos").publicPhotoUrl(product.imageUrl) : null;
+  if (!image) return null;
+  const subtitle = `${SW.priceText(product)} · ${SW.stockLine(product, L)}`.slice(0, 80);
+  const buttons = [
+    { type: "postback", title: { bn: "এটা অর্ডার করব", banglish: "Eta order korbo", en: "Order this" }[L], payload: `ORDER_PRODUCT:${product._id}` },
+    { type: "postback", title: { bn: "বিস্তারিত জানতে চাই", banglish: "Details janan", en: "More details" }[L], payload: `PRODUCT_DETAILS:${product._id}` },
+  ];
+  return { attachment: { type: "template", payload: { template_type: "generic", elements: [{ title: String(product.name).slice(0, 80), subtitle, image_url: image, buttons }] } } };
+}
+async function sendDmNow(org, comment, { product = null, candidates = [] } = {}) {
+  const lang = languageOf(comment.message);
+  const all = await productsFor(org).catch(() => []);
+  const text = dmText(comment, product, lang, { candidates, all });
+  let psid = `sim_comment_${comment.commentId}`, card = false;
   if (!isSimulated(comment)) {
     const { page, token } = await pageToken(org, comment.pageId);
-    const sent = await graph(`/${page.accountId}/messages`, { token, method: "POST", body: { recipient: { comment_id: comment.commentId }, message: { text } } });
+    const send = (message) => graph(`/${page.accountId}/messages`, { token, method: "POST", body: { recipient: { comment_id: comment.commentId }, message } });
+    const withPhoto = product && SW.stockState(product).state !== "out" ? productCard(product, lang) : null;
+    let sent = withPhoto ? await send(withPhoto).catch(() => null) : null; // a card Meta does not take: the text instead
+    card = !!sent;
+    if (!sent) sent = await send({ text });
     psid = String(sent.recipient_id || psid);
   }
   await messenger.oneAtATime(`${org}:${psid}`, async () => {
     let conv = await Conversation.findOne({ organizationId: org, psid });
     if (!conv) conv = new Conversation({ organizationId: org, psid, channel: isSimulated(comment) ? "Simulator" : comment.platform === "Instagram" ? "Instagram" : "Messenger", pageId: comment.pageId, customerName: comment.fromName });
-    messenger.addMessage(conv, "customer", `(Comment on your post) ${comment.message}`);
-    messenger.addMessage(conv, "ai", text);
-    // "10 ta nibo" next is about this product, unless an order is being put together in this chat: a comment never
-    // changes that order (the chat's draft and the inbox sidebar stay as the customer left them)
-    if (product && !openDraft(conv)) conv.lastProductIds = [String(product._id)];
+    messenger.addMessage(conv, "customer", `(Comment on your post) ${comment.message || "📷 Photo"}`, comment.photo ? { image: comment.photo } : {});
+    if (card) messenger.addMessage(conv, "ai", `📷 ${product.name} · ${SW.priceText(product)} · ${SW.stockLine(product, lang)}`, { image: product.imageUrl });
+    else messenger.addMessage(conv, "ai", text);
+    // "10 ta nibo" / "eta order korbo" next is about this product (or "which one?" about these), unless an order is
+    // being put together in this chat: a comment never changes that order (draft and inbox sidebar stay as they were)
+    const ids = (product ? [product] : candidates).map((p) => String(p._id));
+    if (ids.length && !openDraft(conv)) conv.lastProductIds = ids;
     conv.unread = (conv.unread || 0) + 1;
     await conv.save();
   });
@@ -241,20 +298,21 @@ const handleMention = (org, m) => runTenant(org, async () => {
   return row;
 });
 
-// A private Messenger reply only when the shop has "Message buyers privately" on AND the commenter wants to order or
-// talk in private ("order korbo", "inbox please", "dm"). A price, stock, size or delivery question is answered in public,
-// under the comment: its private reply once landed in the customer's Messenger chat instead.
-const dmWanted = (settings, category) => settings.sendDm === true && category === "order";
+// A buying comment (product details, price, stock, size, delivery, "I want to order") gets BOTH: the answer in public
+// under the comment AND one private Messenger reply that opens the chat with the product, when the shop has "Message
+// buyers privately" on. Praise, an emoji or a like gets no private message.
+const DM_CATEGORIES = ["order", "price", "stock", "size", "delivery"];
+const dmWanted = (settings, category) => settings.sendDm === true && DM_CATEGORIES.includes(category);
 
 // Called for every new comment (from the webhook or the simulator)
 const handleNewComment = (org, input) => runTenant(org, () => newComment(org, input));
-async function newComment(org, { platform = "Facebook", pageId, commentId, postId, fromName, message }) {
+async function newComment(org, { platform = "Facebook", pageId, commentId, postId, fromName, message, photo = "" }) {
   const o = await Organization.findById(org).select("comments zones suspended expiresAt graceDays").lean();
   const settings = { autoReply: true, sendDm: true, delaySec: 30, needApproval: false, hideSpam: false, blockedWords: [], ...(o?.comments || {}) };
   if (blockedReason(o)) Object.assign(settings, { autoReply: false, sendDm: false, hideSpam: false }); // suspended / plan ended: comments are only saved
   let comment;
   try {
-    comment = await Comment.create({ organizationId: org, platform, pageId, commentId, postId, fromName: fromName || "Someone", message: String(message || "").slice(0, 2000) });
+    comment = await Comment.create({ organizationId: org, platform, pageId, commentId, postId, fromName: fromName || "Someone", message: String(message || "").slice(0, 2000), photo: /^https:\/\//.test(String(photo || "")) ? String(photo).slice(0, 2000) : "" });
   } catch (e) {
     if (e.code === 11000) return null; // Meta sent the same comment twice
     throw e;
@@ -276,13 +334,24 @@ async function newComment(org, { platform = "Facebook", pageId, commentId, postI
     await notify(org, note === "asks for a person" ? `${comment.fromName} asks for a person` : `${comment.fromName} left a complaint`, comment.message.slice(0, 140), "comments");
     return comment.save();
   }
+  if (category === "praise" && !comment.photo) return finishComment(org, comment, settings, o, { product: null, candidates: [] });
 
   // the product first (the reply names its price), then the post's text for #comments, then the private message
-  const product = await findProduct(org, comment, await productsFor(org));
-  comment.productName = product?.name || "";
+  const products = await productsFor(org);
+  const found = await findProducts(org, comment, products);
+  // a photo under a post that shows one of our products (no words, or words the rules don't know): a question about it
+  if (comment.photo && (found.product || found.candidates.length) && ["other", "praise"].includes(category)) { comment.category = "price"; comment.note = `photo: ${found.via}`; }
+  return finishComment(org, comment, settings, o, found, products);
+}
+// the public answer (and the private one) of a comment whose category and product are known
+async function finishComment(org, comment, settings, o, found, products = []) {
+  const { category } = comment;
+  const { product, candidates } = found;
+  comment.productName = product?.name || (candidates.length ? candidates.map((p) => p.name).join(" / ").slice(0, 200) : "");
   if (!isSimulated(comment)) comment.postText = (await postCaption(org, comment).catch(() => "")).slice(0, 300);
-  if (dmWanted(settings, category)) await sendDm(org, comment, product).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
-  const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm: comment.dmSent }) : "";
+  const notCarried = !product && !candidates.length && ["price", "stock", "size", "order"].includes(category) ? PM.notCarried(comment.message, products) || "" : "";
+  if (dmWanted(settings, category) && !notCarried) await sendDm(org, comment, found).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
+  const text = settings.autoReply ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm: comment.dmSent, candidates, all: products, notCarried }) : "";
   if (!text) {
     comment.status = comment.dmSent ? "replied" : category === "other" ? "needs_human" : "ignored";
     if (category === "other") {
@@ -313,17 +382,20 @@ async function applyModel(org, comment, d) {
   const category = SAFE[d.intent];
   const o = await Organization.findById(org).select("comments zones").lean();
   const products = await productsFor(org);
-  const product = await findProduct(org, comment, products);
+  const found = await findProducts(org, comment, products);
+  const { product, candidates } = found;
   comment.productName = product?.name || comment.productName || "";
-  const dm = (o?.comments?.sendDm ?? true) === true && category === "order";
-  const text = category ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm }) : "";
+  // the same as the rules: a product question gets the public answer AND the private message that opens the chat
+  const dm = dmWanted({ sendDm: (o?.comments?.sendDm ?? true) === true }, category);
+  const zones = o?.zones?.length ? o.zones : DEFAULT_ZONES, lang = languageOf(comment.message);
+  const text = category ? templateReply(category, product, zones, lang, { dm, candidates, all: products }) : "";
   comment.category = category || "other";
   comment.suggestion = text;
   const mode = await require("./support").replyMode(org, `${comment.platform} comment`, d.intent);
   const need = mode.threshold ?? 75;
   if (!text || confidence < need || mode.mode === "off") { comment.status = "needs_human"; await comment.save(); return { outcome: "needs_human", suggestion: text }; }
-  if (dm) await sendDm(org, comment, product).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
-  comment.reply = dm && !comment.dmSent ? templateReply(category, product, o?.zones?.length ? o.zones : DEFAULT_ZONES, languageOf(comment.message), { dm: false }) : text;
+  if (dm) await sendDm(org, comment, found).catch((e) => (comment.error = `Private message failed: ${metaProblem(e)}`));
+  comment.reply = dm && !comment.dmSent ? templateReply(category, product, zones, lang, { dm: false, candidates, all: products }) : text;
   if (mode.mode === "suggest" || o?.comments?.needApproval) comment.status = "approval";
   else { comment.status = "waiting"; comment.replySendAt = new Date(Date.now() + Math.max(0, Math.min(600, o?.comments?.delaySec ?? 30)) * 1000); }
   await comment.save();
@@ -405,4 +477,4 @@ async function report(org, comment, by, reason) {
   return comment.save();
 }
 
-module.exports = { metaProblem, dmWanted, openDraft, productInCaption, syncRecent, dmText, languageOf, productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };
+module.exports = { metaProblem, dmWanted, openDraft, productInCaption, findProduct, findProducts, productCard, syncRecent, dmText, languageOf, productOf, handleMention, report, applyModel, removeOnPlatform, categorize, templateReply, handleNewComment, sendWaitingReplies, postPublicReply, sendDm, hideOnFacebook, isSimulated };

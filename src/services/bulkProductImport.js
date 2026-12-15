@@ -526,6 +526,88 @@ function matchImages(rows, images) {
   return left;
 }
 
+/* ---------- photos for rows that came without one ---------- */
+// In order: (1) a product the shop already has with a photo (same SKU, same model code, same name: "HS30" = "HS 30
+// Hair Straightener"), (2) a picture uploaded for a post (MediaAsset, by its file name), (3) a post / photo / video on
+// the shop's own Facebook Page or Instagram: its caption, then the model code OCR reads in the picture. The picture is
+// copied into a new import photo (the original stays where it is); nothing is ever taken from another workspace.
+const MAX_PAGE_READS = 20, MAX_PAGE_PICTURES = 40, MAX_FIND = 300;
+const photoIdOf = (url) => /^\/photos\/([\w-]{6,40})$/.exec(String(url || ""))?.[1] || "";
+async function copyPicture(org, url, name, reader) {
+  const id = photoIdOf(url);
+  if (id) {
+    const ph = await Photo.findOne({ _id: id, organizationId: org }).select("data").lean();
+    return ph?.data ? keepPhoto(org, { name, buffer: Buffer.from(ph.data, "base64") }) : null;
+  }
+  if (!/^https:\/\//.test(String(url || ""))) return null;
+  const scan = require("./metaProductScan");
+  const buffer = reader ? await scan.downloadPicture(reader, url) : await require("../lib/web").fetchImage(url).catch(() => null);
+  return buffer ? keepPhoto(org, { name, buffer }) : null;
+}
+async function findPhotos(org, rows, deps = {}) {
+  const scan = require("./metaProductScan");
+  const want = rows.filter((r) => !r.images.length && r.name).slice(0, MAX_FIND);
+  if (!want.length) return { found: 0 };
+  const signs = new Map(want.map((r) => [r, scan.signOf(r.name, r.sku || "")]));
+  let found = 0;
+  const put = async (r, url, how, reader) => {
+    const saved = await copyPicture(org, url, `${r.name}-photo`, reader).catch(() => null);
+    if (!saved?.url) return false;
+    r.images.push(saved.url); r.imageMatch = how; found++;
+    return true;
+  };
+  // (1) the shop's own products that have a photo
+  const own = (await Product.find({ organizationId: org, imageUrl: { $nin: ["", null] } }).select("name sku imageUrl").limit(20000).lean()).map((p) => ({ p, sign: scan.signOf(p.name, p.sku || "") }));
+  for (const r of want) {
+    const hit = own.find((x) => scan.sameProduct(signs.get(r), x.sign));
+    if (hit) await put(r, hit.p.imageUrl, "existing product");
+  }
+  // (2) pictures uploaded for posts, by file name (kept a day; local files only)
+  let left = want.filter((r) => !r.images.length);
+  if (left.length) {
+    const { MediaAsset } = require("../models");
+    const assets = await MediaAsset.find({ organizationId: org, kind: "image", name: { $nin: ["", null] } }).select("name file").sort({ createdAt: -1 }).limit(500).lean();
+    const dir = require("../config").UPLOADS_DIR, path = require("path"), fs = require("fs");
+    for (const r of left) {
+      const a = assets.find((m) => m.file && scan.sameProduct(signs.get(r), scan.signOf(String(m.name).replace(/\.[^.]+$/, "").replace(/[-_]+/g, " "))));
+      if (!a) continue;
+      const buffer = await fs.promises.readFile(path.join(dir, path.basename(a.file))).catch(() => null);
+      if (buffer) { const saved = await keepPhoto(org, { name: a.name, buffer }); if (saved.url) { r.images.push(saved.url); r.imageMatch = "uploaded picture"; found++; } }
+    }
+  }
+  // (3) the shop's own Pages: caption first, then the model code printed in the picture (a reading budget, cached 30 days)
+  left = want.filter((r) => !r.images.length);
+  if (left.length && deps.pages !== false) {
+    const items = (await (deps.pagePictures || scan.pagePictures)(org).catch(() => [])).slice(0, 400);
+    const reader = scan.pictureReader(org, MAX_PAGE_READS);
+    let downloads = 0;
+    const byText = (r, text) => {
+      const sign = signs.get(r), codes = [...sign.codes];
+      const textSign = scan.signOf(text);
+      if (codes.length) return codes.some((c) => textSign.codes.has(c)) && textSign.codes.size <= 3; // a post naming many models is a list, not this product's photo
+      const name = String(r.name).toLowerCase().replace(/\s+/g, " ").trim();
+      return name.length >= 8 && String(text).toLowerCase().replace(/\s+/g, " ").includes(name);
+    };
+    for (const r of left) {
+      if (downloads >= MAX_PAGE_PICTURES) break;
+      const it = items.find((x) => x.text && byText(r, x.text));
+      if (it) { it.used = true; downloads++; await put(r, it.picture, `${it.kind === "instagram" ? "Instagram" : "Facebook"} post`, reader); }
+    }
+    left = left.filter((r) => !r.images.length && signs.get(r).codes.size);
+    const pending = items.filter((x) => !x.used);
+    for (const it of pending) {
+      if (!left.length || reader.reads.left <= 0 || downloads >= MAX_PAGE_PICTURES) break;
+      const seen = await (deps.pictureWords || scan.pictureWords)(reader, it).catch(() => null);
+      if (!seen?.text) continue;
+      const r = left.find((x) => byText(x, seen.text));
+      if (!r) continue;
+      downloads++;
+      if (await put(r, it.picture, "printed code in a post picture", reader)) left = left.filter((x) => x !== r);
+    }
+  }
+  return { found };
+}
+
 /* ---------- parse: files -> preview ---------- */
 const kindOf = (name, buffer) => {
   const ext = (name.match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
@@ -615,6 +697,8 @@ async function parse(org, files = [], opts = {}) {
     delete r.pending; delete r.embedded;
   }
   for (const img of unmatched.slice(0, 200)) { const saved = await keepPhoto(org, img); if (saved.url) unmatchedImages.push({ name: img.name, url: saved.url }); }
+  // rows without a photo: the shop's own photos, then its Pages (opts.findPhotos === false skips it)
+  if (opts.findPhotos !== false) await findPhotos(org, rows, opts.photoDeps || {}).catch((e) => ctx.warnings.push(`Photos could not be looked for: ${String(e.message || e).slice(0, 120)}`));
   // prices and duplicates
   const priceFrom = opts.priceFrom === "tp" ? "tp" : "none";
   const skus = [...new Set(rows.map((r) => r.sku).filter(Boolean))];
@@ -800,4 +884,4 @@ async function keepUploadedPhoto(org, dataUrl) {
   return saved.url;
 }
 
-module.exports = { parse, commit, sweepImportPhotos, keepUploadedPhoto, keepPhoto, rowsFromTextPatterns, rowsFromTextAI, toNumber, _test: { readOne, toNumber, cleanText, unmojibake, rowsFromGrid, readXlsx, readPdf, readDocx, readJson, parseDelimited, rowsFromTextPatterns, matchImages, kindOf, codeLike, tidyCategory } };
+module.exports = { parse, commit, sweepImportPhotos, keepUploadedPhoto, keepPhoto, rowsFromTextPatterns, rowsFromTextAI, toNumber, _test: { findPhotos, copyPicture, readOne, toNumber, cleanText, unmojibake, rowsFromGrid, readXlsx, readPdf, readDocx, readJson, parseDelimited, rowsFromTextPatterns, matchImages, kindOf, codeLike, tidyCategory } };

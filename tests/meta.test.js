@@ -618,21 +618,25 @@ const say = async (conv, text) => {
   return conv.messages.slice(n).filter((m) => m.from === "ai").map((m) => m.text);
 };
 
-test("comment \"Price koto?\": answered right under the comment with the product, live price and stock; no Messenger message", { timeout: 60000 }, async () => {
+test("comment \"Price koto?\": answered right under the comment with the product, live price and stock, and one private reply opens the Messenger chat with the product", { timeout: 60000 }, async () => {
   const s = await chatShop();
   try {
     await runTenant(shop2, async () => {
       const engine = require("../src/services/comments");
-      const cid = `${s.page.accountId}_post32_c${Date.now()}`;
+      const cid = `${s.page.accountId}_post32_c${Date.now()}`, psid = `psidp${Date.now()}`;
       calls.length = 0;
+      on("POST", new RegExp(`^/${s.page.accountId}/messages$`), (call) => (call.body?.recipient?.comment_id ? { recipient_id: psid, message_id: "mp1" } : { message_id: "mp2" }));
       const c = await engine.handleNewComment(shop2, { pageId: s.page.accountId, commentId: cid, postId: `${s.page.accountId}_post32`, fromName: "Ahnaf Khan", message: "Price koto?" });
       assert.equal(c.category, "price");
       assert.equal(c.productName, "KS 32 Kitchen Scale", "the post's own product");
-      assert.match(c.reply, /KS 32 Kitchen Scale er dam ৳1,858, stock e ache/);
-      assert.doesNotMatch(c.reply, /inbox/i, "no private message went out, so the public reply does not point to one");
-      assert.equal(c.dmSent, false);
-      assert.equal(asked("POST", /\/messages$/).length, 0, "a price question gets no Messenger message");
-      assert.equal(await M.Conversation.countDocuments({ organizationId: shop2 }), 0, "and no chat is opened for it");
+      assert.match(c.reply, /KS 32 Kitchen Scale er dam ৳1,858, stock e ache ✅ Details inbox e pathiyechi/);
+      assert.equal(c.dmSent, true);
+      const dms = asked("POST", /\/messages$/);
+      assert.deepEqual(dms.map((x) => x.body.recipient), [{ comment_id: cid }], "exactly one private reply, to the comment");
+      assert.match(JSON.stringify(dms[0].body.message), /KS 32 Kitchen Scale er dam ৳1,858, stock e ache/);
+      const conv = await M.Conversation.findOne({ organizationId: shop2, psid }).lean();
+      assert.ok(conv, "the chat is in the Inbox");
+      assert.deepEqual(conv.lastProductIds, [String(s.ks32._id)], "with the product ready: \"2 ta nibo\" is about it");
       // the reply is due: it is posted under that exact comment, and Meta's id of the reply is kept
       await M.Comment.updateOne({ _id: c._id }, { $set: { replySendAt: new Date(Date.now() - 1000) } });
       on("POST", new RegExp(`^/${cid}/comments$`), () => ({ id: `${s.page.accountId}_post32_r1` }));

@@ -15,6 +15,7 @@ const commentSchema = new Schema(
     accountId: { type: String, default: null }, // Instagram mention: our account
     fromName: { type: String, default: "Someone" },
     message: { type: String, default: "" },
+    photo: { type: String, default: "" }, // a photo the commenter attached (services/imageMatch.js tells which product it shows)
 
     // price | stock | size | delivery | order | complaint | praise | spam | other
     confidence: { type: Number, default: null },

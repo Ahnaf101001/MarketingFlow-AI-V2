@@ -30,10 +30,13 @@ async function warmOnce() {
   return done;
 }
 
+// The photo reader (Tesseract OCR) is made ready too, so a customer's first photo is read in a second, not after loading
+const warmOcr = () => Promise.resolve(require("../services/pictureText").warm()).catch(() => null);
+
 function start() {
   if (process.env.AI_WARMUP === "off") return;
-  setTimeout(warmOnce, 5000).unref?.(); // after the registry found the models
-  setInterval(warmOnce, EVERY_MS).unref?.();
+  setTimeout(() => { warmOnce(); warmOcr(); }, 5000).unref?.(); // after the registry found the models
+  setInterval(() => { warmOnce(); warmOcr(); }, EVERY_MS).unref?.();
 }
 
 module.exports = { start, warmOnce };

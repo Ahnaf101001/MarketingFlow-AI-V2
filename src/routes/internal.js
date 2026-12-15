@@ -4,6 +4,8 @@
 //   /internal/n8n/plan      key  { executionId, workflow }       -> { next }  the first thing to do
 //   /internal/n8n/step      key  { executionId, step, input }    -> { next }  runs a step, says what comes after it
 //   /internal/n8n/tick      key  { cadence }
+//   /internal/n8n/knowledge key  { executionId, query }        -> approved facts of the shop
+//   /internal/n8n/catalogue key  { executionId, query }        -> live products, prices, exact stock (rules only)
 //   /internal/n8n/callback  HMAC { executionId, status, output, error }
 //   /internal/ai/v1/…       key  model = "<task>@<executionId>"
 const router = require("express").Router();
@@ -91,6 +93,16 @@ router.all("/n8n/knowledge", need(stepKey), handle(async (req, res) => {
   const q = String(req.body?.query || req.query.query || "").slice(0, 300);
   const r = await runTenant(run.organizationId, () => knowledge.search(run.organizationId, q));
   res.json({ facts: r.facts.map((f) => f.text), note: r.facts.length ? "Approved facts" : "Nothing approved about this: ask the customer, or hand over to a person" });
+}));
+
+// Live products, prices and exact stock for the n8n AI Agent (tool search_live_catalogue): read from the shop's own
+// catalogue by rules, never by a model; the run decides the shop
+router.all("/n8n/catalogue", need(stepKey), handle(async (req, res) => {
+  const run = await runOf(req.body?.executionId || req.query.executionId);
+  open(run);
+  const q = String(req.body?.query || req.query.query || "").slice(0, 300);
+  const r = await runTenant(run.organizationId, () => require("../services/catalogue").context(run.organizationId, q));
+  res.json({ products: r.products.map(({ name, price, stock, available }) => ({ name, price, stock, available })), ambiguous: r.ambiguous, notCarried: r.notCarried, categories: r.categories, inStock: r.top.map((p) => p.name), text: r.text });
 }));
 
 /* ---------- the AI Gateway in OpenAI format, for n8n's AI nodes ---------- */

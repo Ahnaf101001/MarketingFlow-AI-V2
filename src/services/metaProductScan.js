@@ -7,6 +7,9 @@
 //   addApproved(org, approval)  -> scan + add, only with an unused approval made by a person in the last hour
 //                                  (WF-COM-017 then counts popularity again: products.popularity)
 //   addRows(org, rows, actor)   -> the rows a person ticked in the preview (popularity is counted again right after)
+// Photos for products the shop already has: a product in Products without a photo that is found again in a post, an
+// uploaded photo or a video (by its words, or the model code / name OCR reads in the picture) gets that picture
+// ("Attach photo to existing product", ticked by default). A product that has a photo is never changed.
 // Prices are only ever copied (FR-COM-AR-02): from the caption / photo text, from the catalogue, or printed inside the
 // product picture (services/pictureText.js: OCR or a self-hosted vision model copies the writing, rules take the number).
 //   no price anywhere          -> price 0, saved as a draft ("No price written") until the shop writes one
@@ -16,7 +19,7 @@
 // (F41), pictures come only from public https addresses (F43, lib/web.js). A Graph edge Meta refuses (permission,
 // token) is reported by name instead of a silent "0 found".
 const crypto = require("crypto");
-const { Organization, SocialAccount, MetaConnection, CatalogueSync, BusinessPortfolio, Product, InsightSnapshot } = require("../models");
+const { Organization, SocialAccount, MetaConnection, CatalogueSync, BusinessPortfolio, Product, InsightSnapshot, Photo } = require("../models");
 const { graphAll, isDemo } = require("../lib/graph");
 const { decrypt } = require("../lib/crypto");
 const { fail } = require("../lib/errors");
@@ -26,7 +29,7 @@ const productCategory = require("./productCategory");
 const importer = require("./bulkProductImport");
 const pictureText = require("./pictureText");
 
-const MAX_POSTS = 100, MAX_PHOTOS_READ = 100, MAX_VIDEOS = 25, MAX_ITEMS = 1000, MAX_PHOTOS = 100, MAX_AI = 15, MAX_PICTURE_READS = 25, APPROVAL_MS = 3600e3;
+const MAX_POSTS = 100, MAX_PHOTOS_READ = 100, MAX_VIDEOS = 25, MAX_ITEMS = 1000, MAX_PHOTOS = 150, MAX_AI = 15, MAX_PICTURE_READS = 60, APPROVAL_MS = 3600e3;
 const REASONS = { page: "A Facebook Page was connected", instagram: "An Instagram account was connected", app: "Your Meta app was saved" };
 // what the scan calls outside (tests replace them: the real picture download refuses local test addresses)
 const deps = { graphAll, fetchImage, readPicture: pictureText.read };
@@ -285,6 +288,7 @@ async function rowsOf(org, a, items, ctx) {
     if (!found.length) {
       if (it.picture && it.kind !== "post") ctx.unread.push({ it, source, from, page: a.accountName }); // a photo / video: its picture may name the product
       else if (it.picture && !tidy(it.text)) ctx.unread.push({ it, source, from, page: a.accountName }); // a post with a picture and no words
+      else if (it.picture && ctx.backfill) ctx.unread.push({ it, source, from, page: a.accountName }); // a banner may print the code of a product without a photo
       continue;
     }
     // several products in one post share no picture (each gets its own photo when the Page uploaded one)
@@ -330,7 +334,7 @@ async function pictureOf(ctx, url) {
 async function readPictureOf(ctx, url, exclude, itemId = "") {
   const key = `mf2:scan:pic:${ctx.org}:${itemId || hash(String(url).split("?")[0])}`;
   const known = await recall(key);
-  if (known?.text != null) { ctx.reads.cached++; return { ...pictureText.parse(known.text, { exclude }), via: known.via }; }
+  if (known?.text != null) { ctx.reads.cached++; return { ...pictureText.parse(known.text, { exclude }), text: known.text, via: known.via }; }
   if (ctx.reads.left <= 0) return null;
   ctx.reads.left--; // taken before the slow part: several readers run at once
   const buffer = await pictureOf(ctx, url);
@@ -339,8 +343,31 @@ async function readPictureOf(ctx, url, exclude, itemId = "") {
   if (!r) { ctx.reads.failed++; return null; }
   ctx.reads.done++;
   await remember(key, { text: r.text || "", via: r.via }, CACHE_DAYS * 86400);
-  return { ...pictureText.parse(r.text, { exclude }), via: r.via };
+  return { ...pictureText.parse(r.text, { exclude }), text: r.text || "", via: r.via };
 }
+
+/* ---------- pictures on the shop's own Pages, for the bulk import (rows that came without a photo) ---------- */
+// Every post / photo / video / Instagram post with a picture, read once per workspace for 10 minutes
+const pagesSeen = new Map();
+async function pagePictures(org) {
+  const hit = pagesSeen.get(org);
+  if (hit && hit.until > Date.now()) return hit.items;
+  const notes = [], items = [];
+  for (const a of await realPages(org)) {
+    const list = await (a.platform === "Facebook" ? facebookItems(a, notes) : instagramItems(a, notes)).catch(() => []);
+    items.push(...list.filter((it) => it.picture).map((it) => ({ id: it.id, kind: it.kind, text: it.text || "", picture: it.picture, page: a.accountName })));
+  }
+  pagesSeen.set(org, { items, until: Date.now() + 600e3 });
+  if (pagesSeen.size > 200) for (const [k, v] of pagesSeen) if (v.until < Date.now()) pagesSeen.delete(k);
+  return items;
+}
+// A reading budget the caller holds ({ left }); a picture read before is free (the same 30-day memory as the scan)
+const pictureReader = (org, budget) => ({ org, pictures: new Map(), reads: { left: budget, done: 0, failed: 0, cached: 0 } });
+async function pictureWords(reader, it) {
+  const seen = await readPictureOf(reader, it.picture, [], it.id);
+  return seen ? { text: seen.text || "", code: seen.code || "", price: seen.price ?? null } : null;
+}
+const downloadPicture = (reader, url) => pictureOf(reader, url);
 
 /* ---------- scan: every source, one list ---------- */
 const normName = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -374,6 +401,8 @@ async function scan(org, { accountIds = null, useAI = true, readPictures = true,
   const t0 = Date.now();
   const ctx = { org, track: trackProgress, read: 0, ai: { left: useAI ? MAX_AI : 0 }, warnings: [], pages: [], unread: [], pictures: new Map(), reads: { left: readPictures ? MAX_PICTURE_READS : 0, done: 0, failed: 0, cached: 0 } }, sources = [], found = [];
   const pagesAll = await realPages(org);
+  // products of the shop without a photo: the pictures of posts are read for them too (their printed model code)
+  ctx.backfill = await Product.exists({ organizationId: org, archived: { $ne: true }, $or: [{ imageUrl: "" }, { imageUrl: null }, { imageUrl: { $exists: false } }] }).then(Boolean).catch(() => false);
   const accounts = pagesAll.filter((a) => !accountIds?.length || accountIds.includes(a._id));
   ctx.pages = pagesAll.map((a) => a.accountName).filter(Boolean);
   await track(org, trackProgress, { stage: "Reading your posts, photos and videos", read: 0, found: 0, accountIds: accountIds || [] });
@@ -454,7 +483,8 @@ async function scan(org, { accountIds = null, useAI = true, readPictures = true,
   await track(org, ctx.track, { stage: "Saving the pictures", read: ctx.read, found: merged.length });
   const matches = merged.map(matchOf);
   const images = new Array(merged.length).fill("");
-  const wanted = merged.map((r, i) => i).filter((i) => !matches[i] && merged[i].picture).slice(0, MAX_PHOTOS);
+  // new products, and products already in Products that have no photo yet (theirs is offered: "Attach photo")
+  const wanted = merged.map((r, i) => i).filter((i) => merged[i].picture && (!matches[i] || !matches[i].imageUrl)).slice(0, MAX_PHOTOS);
   await pool(wanted, PHOTO_WORKERS, async (i) => {
     const buffer = await pictureOf(ctx, merged[i].picture);
     if (buffer) { const saved = await importer.keepPhoto(org, { name: merged[i].name, buffer }); if (saved.url) images[i] = saved.url; }
@@ -469,10 +499,12 @@ async function scan(org, { accountIds = null, useAI = true, readPictures = true,
       description: r.description || "", images: image ? [image] : [], variants: (r.variants || []).filter((v) => v.price != null), via: r.via, from: r.from, engagement: r.engagement || null,
       mainCategory: cat.mainCategory || "", subCategory: cat.subCategory || "", format: cat.format || "", platform: cat.platform || "", audience: cat.audience || "",
       metaSource: { ...r.metaSource, priceFrom: r.priceFrom || "" }, duplicate, ...(match ? { matchId: match._id, matchName: match.name } : {}),
+      // a product the shop has, without a photo: this picture is put on it when the row is ticked (it is, by default)
+      ...(match && !match.imageUrl && image ? { attachPhoto: true } : {}),
     });
   }
   const fresh = rows.filter((r) => !r.duplicate);
-  const summary = { found: rows.length, new: fresh.length, duplicates: rows.length - fresh.length, priceMissing: fresh.filter((r) => r.priceMissing).length, priceFromPicture: fresh.filter((r) => r.needsCheck).length, fromPictures, picturesRead: ctx.reads.done, picturesRemembered: ctx.reads.cached, ms: Date.now() - t0 };
+  const summary = { found: rows.length, new: fresh.length, duplicates: rows.length - fresh.length, photosForExisting: rows.filter((r) => r.attachPhoto).length, priceMissing: fresh.filter((r) => r.priceMissing).length, priceFromPicture: fresh.filter((r) => r.needsCheck).length, fromPictures, picturesRead: ctx.reads.done, picturesRemembered: ctx.reads.cached, ms: Date.now() - t0 };
   await track(org, ctx.track && !keepTracking, { stage: "Done", done: true, read: ctx.read, found: rows.length, new: fresh.length });
   return { rows, sources, warnings: [...new Set(ctx.warnings)].slice(0, 10), summary };
 }
@@ -483,7 +515,7 @@ const preview = (org, opts = {}) => scan(org, { trackProgress: true, ...opts });
 // from a picture, become drafts
 async function save(org, rows, actor, how) {
   const fresh = rows.filter((r) => !r.duplicate).map((r) => ({ ...r, categoryManual: false }));
-  const result = { created: 0, updated: 0, linked: 0, skipped: rows.length - fresh.length, drafts: fresh.filter((r) => r.price == null || r.needsCheck).length, failed: [] };
+  const result = { created: 0, updated: 0, linked: 0, photos: 0, skipped: rows.length - fresh.length, drafts: fresh.filter((r) => r.price == null || r.needsCheck).length, failed: [] };
   // a product already in Products, found again in other posts: those posts are linked to it (its popularity counts them),
   // an empty SKU takes the model code. Its name, price, stock and pictures stay as the shop has them (FR-COM-AR-02).
   for (const r of rows.filter((x) => x.duplicate && x.matchId)) {
@@ -493,6 +525,12 @@ async function save(org, rows, actor, how) {
     if (r.sku) ops.push(Product.updateOne({ _id: r.matchId, organizationId: org, sku: { $in: ["", null] } }, { $set: { sku: r.sku } }));
     const done = await Promise.all(ops.map((o) => o.catch(() => null)));
     if (done.some((x) => x?.modifiedCount)) result.linked++;
+    // the photo found for a product that has none (never over a photo the product has: the condition is in the write)
+    const photo = (r.images || []).find((u) => /^\/photos\/[\w-]{6,40}$/.test(String(u)));
+    if (r.attachPhoto !== false && r.attachPhoto && photo && (await Photo.exists({ _id: photo.split("/").pop(), organizationId: org }))) {
+      const set = await Product.updateOne({ _id: r.matchId, organizationId: org, $or: [{ imageUrl: "" }, { imageUrl: null }, { imageUrl: { $exists: false } }] }, { $set: { imageUrl: photo, images: [photo] } }).catch(() => null);
+      if (set?.modifiedCount) { result.photos++; await Photo.updateOne({ _id: photo.split("/").pop(), organizationId: org }, { $set: { kind: "product", productId: r.matchId } }).catch(() => {}); }
+    }
   }
   for (let i = 0; i < fresh.length; i += 200) {
     const r = await importer.commit(org, { rows: fresh.slice(i, i + 200), mode: "skip", missingPrice: "draft", defaultStock: 0, file: `Meta assets (${how})`, batch: `meta-scan-${Date.now()}` }, actor);
@@ -502,10 +540,10 @@ async function save(org, rows, actor, how) {
 }
 
 async function finish(org, mode, scanned, result, actor) {
-  const lastRun = { at: new Date(), mode, found: scanned.summary.found, created: result.created, skipped: result.skipped, linked: result.linked || 0, drafts: result.drafts, failed: result.failed.length, sources: scanned.sources, warnings: scanned.warnings, picturesRead: scanned.summary.picturesRead || 0, picturesRemembered: scanned.summary.picturesRemembered || 0, ms: scanned.summary.ms || 0 };
+  const lastRun = { at: new Date(), mode, found: scanned.summary.found, created: result.created, skipped: result.skipped, linked: result.linked || 0, photos: result.photos || 0, drafts: result.drafts, failed: result.failed.length, sources: scanned.sources, warnings: scanned.warnings, picturesRead: scanned.summary.picturesRead || 0, picturesRemembered: scanned.summary.picturesRemembered || 0, ms: scanned.summary.ms || 0 };
   await setState(org, { lastRun });
   await track(org, true, { stage: "Done", done: true, found: lastRun.found, created: lastRun.created, linked: lastRun.linked });
-  await audit(org, "product.meta_scan", { entity: "product", summary: `Products from the Meta assets (${mode}): ${scanned.summary.found} found, ${result.created} added (${result.drafts} as drafts: no price written or a price read from a picture), ${result.skipped} already there or skipped`, after: lastRun, actor });
+  await audit(org, "product.meta_scan", { entity: "product", summary: `Products from the Meta assets (${mode}): ${scanned.summary.found} found, ${result.created} added (${result.drafts} as drafts: no price written or a price read from a picture), ${result.skipped} already there or skipped, ${result.photos || 0} photos put on products that had none`, after: lastRun, actor });
   return lastRun;
 }
 
@@ -516,6 +554,9 @@ const countPopularity = (org, actor) => require("./productPopularity").refresh(o
 async function addRows(org, rows, actor) {
   if (!Array.isArray(rows) || !rows.length) throw fail(400, "Tick at least one product");
   if (rows.length > 1000) throw fail(400, "At most 1000 products at once");
+  // a product already in Products comes only for its photo ("Attach photo to existing product")
+  rows = rows.filter((r) => !r.duplicate || (r.attachPhoto && r.matchId));
+  if (!rows.length) throw fail(400, "Tick at least one product");
   const result = await save(org, rows, actor, "preview");
   const lastRun = await finish(org, "preview", { summary: { found: rows.length }, sources: [], warnings: [] }, result, actor);
   const popularity = await countPopularity(org, actor);
@@ -536,7 +577,7 @@ async function addApproved(org, { approvalId, accountIds = null, useAI = true, r
   await track(org, true, { stage: "Adding the products", found: scanned.summary.found });
   const result = await save(org, scanned.rows, actor, "scan & add");
   const lastRun = await finish(org, "auto", scanned, result, actor);
-  return { found: lastRun.found, created: lastRun.created, drafts: lastRun.drafts, skipped: lastRun.skipped };
+  return { found: lastRun.found, created: lastRun.created, drafts: lastRun.drafts, skipped: lastRun.skipped, photos: lastRun.photos };
 }
 
-module.exports = { ask, state, decide, preview, scan, addRows, addApproved, _deps: deps, _test: { sameProduct, signOf, codesOf, hashtagName, pricesIn, nameFrom, looksLikeProduct, fromCaption, tidy, fieldsOf, goodName } };
+module.exports = { ask, state, decide, preview, scan, addRows, addApproved, pagePictures, pictureReader, pictureWords, downloadPicture, signOf, sameProduct, _deps: deps, _test: { sameProduct, signOf, codesOf, hashtagName, pricesIn, nameFrom, looksLikeProduct, fromCaption, tidy, fieldsOf, goodName } };

@@ -85,4 +85,6 @@ productSchema.pre("validate", function sortIntoCategory() {
 });
 
 require("../lib/shortCache").clearOnWrite(productSchema, "example"); // the intro's example product (agent.js)
+// the catalogue the chat, comment and photo rules read (services/catalogue.js): a price or stock change is seen at once
+require("../lib/shortCache").clearOnWrite(productSchema, "catalogue", (x) => { const id = x.getFilter ? x.getFilter().organizationId : x.organizationId; return typeof id === "string" ? id : undefined; });
 module.exports = mongoose.model("Product", productSchema);

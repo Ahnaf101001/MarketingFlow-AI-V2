@@ -7,7 +7,8 @@
 //   4. When the draft is complete the bot sends a summary with Confirm / Change buttons.
 // Also: a returning customer's name/phone/address come from their last order (not asked again),
 // sizes/options are offered as buttons, the AI can tell the customer how their orders are doing,
-// a photo the customer sends is described by a vision model (services/vision.js) before the AI answers,
+// a photo the customer sends is matched to the shop's products (services/imageMatch.js: OCR of the printed name / model
+// code, the picture's perceptual hash, a vision model only when one is loaded) and answered from the database,
 // a voice message is turned into text (lib/voice.js), and the AI can send product photos (services/photos.js).
 // The AI never decides prices, delivery fees or totals: those come from the database (services/orders.js).
 const { Product, Organization, Order, Promotion, Conversation } = require("../models");
@@ -34,6 +35,10 @@ const { activeOffer, offerLabel } = require("../lib/offer");
 const { createOrder, findPromotion } = require("./orders");
 const messenger = require("./messenger");
 const { productsIn } = require("../lib/productMatch");
+const PM = require("../lib/productMatch");
+const SW = require("../lib/stockWords");
+const catalogue = require("./catalogue");
+const imageMatch = require("./imageMatch");
 const { optionLine } = require("../lib/optionGrid");
 const { graph } = require("../lib/graph");
 const { decrypt } = require("../lib/crypto");
@@ -100,6 +105,7 @@ const attributeLines = (p) => taxonomy.aiFacts(p.aiFields || [], p.attributes);
 function productLines(products, full = new Set(), tight = false, tz = undefined) {
   return products.map((p) => {
     const stockText = (v) => (p.alwaysAvailable ? "available to order" : v.available > 0 ? `${v.available} in stock` : "OUT OF STOCK");
+    const st = SW.stockState(p), stockShort = st.state === "out" ? "OUT OF STOCK" : st.state === "limited" ? `LIMITED STOCK: only ${st.available} left` : "in stock";
     const offer = activeOffer(p);
     const priceText = (v) => (offer ? `${taka(priceOf(p, v))} (OFFER, normal price ${taka(fullPriceOf(p, v))})` : taka(priceOf(p, v)));
     if (!full.has(p._id)) {
@@ -108,7 +114,7 @@ function productLines(products, full = new Set(), tight = false, tz = undefined)
       const prices = [...new Set(p.variants.map((v) => priceOf(p, v)))].sort((a, b) => a - b);
       const short = opts.length ? optionLine(opts.map((v) => ({ name: v.name, price: priceOf(p, v) }))) || opts.slice(0, 8).map((v) => v.name).join(", ") + (opts.length > 8 ? "…" : "") : "";
       const about = [...(p.info || []).filter((i) => i.value).map((i) => (i.label ? `${i.label}: ${i.value}` : i.value)), p.description, p.storeText].filter(Boolean).join("; ").replace(/\s+/g, " ").slice(0, tight ? 0 : 70);
-      return `${p._id} | ${p.name}${p.nameBn ? " / " + p.nameBn : ""} | ${prices.length > 1 ? `${taka(prices[0])} – ${taka(prices.at(-1))}` : taka(prices[0])}${offer ? " (OFFER)" : ""}${short ? ` | options (summary): ${short}` : ""} | ${inStock ? "in stock" : "OUT OF STOCK"}${about ? ` | about: ${about}` : ""} | photo: ${p.imageUrl ? "yes" : "no"}`;
+      return `${p._id} | ${p.name}${p.nameBn ? " / " + p.nameBn : ""} | ${prices.length > 1 ? `${taka(prices[0])} – ${taka(prices.at(-1))}` : taka(prices[0])}${offer ? " (OFFER)" : ""}${short ? ` | options (summary): ${short}` : ""} | ${inStock ? stockShort : "OUT OF STOCK"}${about ? ` | about: ${about}` : ""} | photo: ${p.imageUrl ? "yes" : "no"}`;
     }
     const variants = p.variants.map((v) => `${v._id}=${v.name} ${priceText(v)} ${stockText(v)}`).join("; ");
     const offerText = offer ? ` | OFFER: ${offerLabel(offer)}${offer.until ? ` until ${new Date(offer.until).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: tz })}` : ""}` : "";
@@ -559,7 +565,7 @@ async function orderTurn(org, settings, conv, words, d, history) {
   if (!t || t.length > 300) return false;
   const placed = d.status === "placed", items = placed ? [] : d.items || [];
   const want = flow.wantsToOrder(t);
-  const all = (await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).map(flow.plain);
+  const all = (await catalogue.onSale(org)).map(flow.plain);
   let named = namedProducts(all, normalizeText(t));
   if (!named.length && THIS_ONE.test(t) && (conv.lastProductIds || []).length === 1) named = all.filter((p) => p._id === String(conv.lastProductIds[0]));
   const qty = flow.quantityIn(t);
@@ -651,7 +657,7 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
     await sendOrderText(org, conv, flow.cancelledText(d, lang, again), { intent: "cancel" });
     if (again) {
       const rest = flow.afterCancel(t);
-      if (!(await orderTurn(org, settings, conv, flow.wantsToOrder(rest) ? rest : `${rest} order`, conv.draft, null))) await sendOrderText(org, conv, flow.whichProductText((await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).map(flow.plain), lang, null, []), { intent: "order" });
+      if (!(await orderTurn(org, settings, conv, flow.wantsToOrder(rest) ? rest : `${rest} order`, conv.draft, null))) await sendOrderText(org, conv, flow.whichProductText((await catalogue.onSale(org)).map(flow.plain), lang, null, []), { intent: "order" });
     }
     return true;
   }
@@ -660,7 +666,7 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   // the details for the order ("Amar nam …, phone 017…, thikana: …"): kept by rules, then what comes next. The model took
   // 18 s for this and then asked the open option again without a word about the details.
   if (d.status === "collecting" && !/[?？]/.test(t) && !flow.wantsToOrder(t)) {
-    const all = (await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).map(flow.plain);
+    const all = (await catalogue.onSale(org)).map(flow.plain);
     const got = flow.detailsIn(t, all.flatMap((x) => [x.name, x.nameBn]));
     if (got.phone || (got.name && got.address)) {
       const draft = updateDraft(conv, settings, all, got);
@@ -670,7 +676,7 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   }
   // an order, a quantity, details or a yes/no: not a question for the rules below
   if (flow.wantsToOrder(t) || flow.quantityIn(t) !== null || /^\s*[\d০-৯]{1,3}\s*$/.test(t) || flow.detailsIn(t).phone) return false;
-  const q = (await mainCategoryAnswer(org, t)) || (await catalogAnswer(org, t)) || (await directAnswer(org, settings, t, { items: [] }));
+  const q = (await detailsAnswer(org, conv, t)) || (await priceListAnswer(org, conv, t)) || (await mainCategoryAnswer(org, t)) || (await catalogAnswer(org, t)) || (await directAnswer(org, settings, t, { items: [] }));
   if (!q || q.partial) return false;
   // a product question that also asks about delivery / payment / returns: the model answers the whole of it
   if (q.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(t))) return false;
@@ -723,28 +729,25 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   }
   // A like (👍) or sticker: nothing to answer, except while an order waits for Confirm (the AI decides if it means yes)
   if (/^\[sticker\]$/i.test(String(text || "").trim()) && d.status !== "awaiting_confirm") return;
-  // A photo: a vision model says what it shows, then the AI answers as if the customer had typed it.
+  // A photo: services/imageMatch.js tells which of our products it shows (printed code / name, the picture itself), then
+  // the database answers (photoTurn). A photo of writing goes to the AI as text.
   // A shared post / reel / story, a sticker or a voice message: see attachmentText() above.
   if (ATTACHMENT_ONLY.test(String(text || "").trim())) {
     // A voice message: turned into text, then answered like a typed message (the chat shows "🎤 what they said")
     const names = audios.length ? (await Product.find({ organizationId: org, archived: { $ne: true } }).select("name").limit(40).lean()).map((p) => p.name).join(", ") : "";
     const heard = audios.length ? await voice.transcribe(audios[0], names).catch((e) => { console.warn("voice:", e.message); return null; }) : null;
-    let photoError = "";
-    const seen = !heard && images.length ? await lookAtPhoto(org, images[0]).catch((e) => { console.warn("photo:", e.message); photoError = e.message; return null; }) : null;
+    // a photo: which of our products it shows, answered from the database (photoTurn); a photo of writing (a name,
+    // an address) or one a vision model described goes on to the AI as text
+    const seen = !heard && images.length ? await photoTurn(org, conv, images[0]).catch((e) => { console.warn("photo:", e.message); return { text: "[Customer sent a photo that could not be opened. Do NOT ask them to send it again. Say you got it and ask for the product name or code, or what they want to know]" }; }) : null;
     if (heard) {
       const said = [...conv.messages].reverse().find((m) => m.from === "customer");
       if (said) said.text = `🎤 ${heard}`;
       conv.lastMessage = `🎤 ${heard}`.slice(0, 200);
       text = ownWords = heard;
-    } else if (seen) {
-      if (seen.productId) conv.lastProductIds = [seen.productId];
-      messenger.addMessage(conv, "system", `📷 AI saw: ${seen.text}${seen.writing ? ` · written: "${seen.writing}"` : ""}${seen.productName ? ` (looks like ${seen.productName})` : ""}`);
-      text = `[Customer sent a photo: ${seen.text}${seen.writing ? `. Written in it: "${seen.writing}". If this is their name, phone or address, use it for the order exactly like typed text` : ""}${seen.productName ? `. It is our product "${seen.productName}"` : ". If it is not clearly one of our products, say what you see and suggest our closest products (same type / colour). Do not ask for another photo"}]`;
-    } else if (images.length) {
-      // the photo could not be looked at: never ask for "a photo" right after they sent one
-      messenger.addMessage(conv, "system", `📷 AI could not look at this photo: ${photoError || "unknown reason"}${/limit reached/.test(photoError) ? ". Photo AI: use a model with a higher free daily limit (AI_VISION_MODEL) or add billing" : ""}`);
-      notify(org, `${conv.customerName} sent a photo the AI could not see`, "Open the chat and answer it.", `inbox?open=${conv._id}`, { push: false }).catch(() => {});
-      text = "[Customer sent a photo, but you cannot see it right now. Do NOT ask them to send a photo again. Say you got the photo and ask them to write the product name, or what they want to know]";
+    } else if (seen?.handled) {
+      return;
+    } else if (seen?.text) {
+      text = seen.text;
     } else {
       const post = await sharedPost(org, conv, shared, captions).catch((e) => { console.warn("shared post:", e.message); return null; });
       if (post?.products?.length) conv.lastProductIds = post.products.map((p) => p._id);
@@ -794,7 +797,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     if (!adFresh && (await orderTurn(org, settings, conv, ownWords, d, null))) return;
     const empty = !(d.items || []).length;
     if (empty && (await photoAnswer(org, conv, ownWords))) return;
-    const direct =(empty && (await priceListAnswer(org, conv, ownWords))) || (empty && (await mainCategoryAnswer(org, ownWords))) || (await directAnswer(org, settings, ownWords, d)) || (empty && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
+    const direct = (await detailsAnswer(org, conv, ownWords)) || (empty && (await priceListAnswer(org, conv, ownWords))) || (empty && (await mainCategoryAnswer(org, ownWords))) || (await directAnswer(org, settings, ownWords, d)) || (empty && (await catalogAnswer(org, ownWords))) || (await suggestAnswer(org, conv, ownWords, d)) || (await objectionAnswer(org, settings, conv, ownWords, d));
     // "Queen Abaya er size ki ki ache ar Dhaka er baire delivery charge koto?": the product part from the database, the
     // delivery / payment / returns part from the shop's approved fact. No fact for that part: the model answers it all.
     if (direct?.named && FAQ_TOPICS.some((x) => x.topic !== "products" && x.ask.test(ownWords))) {
@@ -804,7 +807,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
       else direct.partial = true;
     }
     if (direct?.partial) { /* half an answer is no answer: the model answers the whole question */ }
-    else if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; return; }
+    else if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; if (direct.photo) await sendProductPhotos(org, conv, [direct.photo], { reply: "" }, "chobi", { items: [] }); return; }
     // A usual question (delivery, payment, exchange, size) that an approved fact answers fully: the shop's own words
     const faq = !adFresh && !(d.items || []).length ? await faqAnswer(org, ownWords) : null;
     if (faq) {
@@ -1127,7 +1130,10 @@ function namedProducts(all, said) {
   const owners = new Map();
   for (const p of all) for (const w of new Set(names(p).join(" ").trim().split(/\s+/))) if (w.length > 3 && !NAME_FILLER.has(w)) owners.set(w, (owners.get(w) || 0) + 1);
   const hit = all.filter((p) => names(p).join(" ").trim().split(/\s+/).some((w) => owners.get(w) === 1 && both.includes(` ${w} `)));
-  return hit.length === 1 ? hit : [];
+  if (hit.length === 1) return hit;
+  // a model code written another way ("BY40", "by-40", "hs30" for "HS 30 Hair Straightener"): that product, when only it
+  const coded = PM.resolve(said, all);
+  return coded.best && coded.candidates[0]?.code ? [coded.best] : [];
 }
 // "X er dam koto?" / "X ache?" with one clear product: answered from the database, without any model
 const ASK_PRICE = /(দাম|কত টাকা|প্রাইস|\bdam\b|\bprices?\b|koto taka|how much)/i;
@@ -1137,7 +1143,7 @@ async function directAnswer(org, settings, words, draft) {
   if (!t || t.length > 80 || (draft.items || []).length) return null;
   const price = ASK_PRICE.test(t), stockAsk = ASK_STOCK.test(t);
   if (!price && !stockAsk) return null;
-  const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean();
+  const all = await catalogue.onSale(org);
   const said = normalizeText(t);
   let hits = namedProducts(all, said);
   const named = hits.length > 0;
@@ -1150,8 +1156,11 @@ async function directAnswer(org, settings, words, draft) {
   const colour = askedColour(said), size = askedSize(t);
   if ((colour || size) && hits.length) { const fit = variantAnswer(hits, colour, size, t); if (fit) return fit; }
   if (!named && hits.length > 1) return categoryAnswer(hits, t, price);
+  // nothing of ours fits: the kind of product, or the model code, asked for is not in the shop. Said honestly, with the
+  // shop's real categories and a few products (never an invented item)
+  if (!hits.length) { const what = PM.notCarried(t, all); return what ? { text: SW.notCarriedText(what, all, flow.languageOf(t, writtenIn)), intent: "not_carried" } : null; }
   if (hits.length !== 1) return null;
-  return { ...productAnswer(hits[0], t, price), named: hits.map((p) => [p.name, p.nameBn]).flat().filter(Boolean) };
+  return { ...productAnswer(hits[0], t, price, all), named: hits.map((p) => [p.name, p.nameBn]).flat().filter(Boolean) };
 }
 // "Queen Abaya er chobi dekhan" / "show me Queen Abaya photo": one named product, its photos straight from the database
 // (the model once answered with nearly the same words, the parrot guard handed the chat to a person). Sends the messages
@@ -1159,7 +1168,7 @@ async function directAnswer(org, settings, words, draft) {
 async function photoAnswer(org, conv, words) {
   const t = String(words || "").trim();
   if (!t || t.length > 80 || !PHOTO_WORDS.test(t)) return null;
-  const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean();
+  const all = await catalogue.onSale(org);
   const said = normalizeText(t);
   const hits = namedProducts(all, said);
   if (hits.length !== 1) return null;
@@ -1176,7 +1185,7 @@ async function photoAnswer(org, conv, words) {
   return true;
 }
 // One product: its price (range, offer) and the variants in stock, in the customer's language
-function productAnswer(p, t, price) {
+function productAnswer(p, t, price, all = []) {
   const prices = [...new Set(p.variants.map((v) => priceOf(p, v)))].sort((a, b) => a - b);
   const offer = activeOffer(p);
   const open = p.variants.filter((v) => p.alwaysAvailable || v.available > 0);
@@ -1188,11 +1197,21 @@ function productAnswer(p, t, price) {
   const names = sizes.length ? sizes.join(", ") : colours.length ? colours.join(", ") : open.filter((v) => v.name !== "Default").map((v) => v.name).slice(0, 8).join(", ");
   const money = prices.length > 1 ? `${taka(prices[0])} – ${taka(prices.at(-1))}` : taka(prices[0]);
   const who = price ? "" : `${p.name}: `; // without the price line, the answer still says which product it is about
+  const st = SW.stockState(p), lg = writtenIn(t);
+  // a stock question gets the price too ("Stock e ache ✅ … dam ৳1,858"): the exact price from the database
+  const priceTail = price ? "" : { en: ` Price: ${money}.`, banglish: ` Dam ${money}.`, bn: ` দাম ${money}।` }[lg];
+  if (st.state === "limited" && !sizes.length && !colours.length) {
+    const line = SW.stockLine(p, lg).replace(/:/, names ? ` (${names}):` : ":"); // which variants are left
+    const lim = { en: [price && `${p.name}: ${money}${offer ? ` (${offerLabel(offer)})` : ""}.`, `${who}${line.replace(/^./, (c) => c.toUpperCase())}.${priceTail} Would you like to order?`], banglish: [price && `${p.name} er dam ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}.`, `${who}${line.replace(/^./, (c) => c.toUpperCase())}.${priceTail} Order korte chaile janaben 😊`], bn: [price && `${p.name} এর দাম ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}।`, `${who}${line}।${priceTail} অর্ডার করতে চাইলে জানাবেন 😊`] }[lg];
+    return { text: lim.filter(Boolean).join("\n"), intent: price ? "price" : "availability", productId: p._id };
+  }
   const bits = {
-    en: [price && `${p.name}: ${money}${offer ? ` (${offerLabel(offer)})` : ""}.`, open.length ? `${who}${sizes.length ? `sizes in stock: ${names}` : colours.length ? `colours in stock: ${names}` : `In stock${names ? `: ${names}` : ""}`}. Would you like to order?` : `${who}Sorry, it is out of stock right now.`],
-    banglish: [price && `${p.name} er dam ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}.`, open.length ? `${who}${sizes.length ? `size ${names} stock e ache ✅` : colours.length ? `color ${names} stock e ache ✅` : `Stock e ache ✅${names ? ` (${names})` : ""}`} Order korte chaile janaben 😊` : `${who}Dukkhito, eta ekhon stock e nei 🙏`],
-    bn: [price && `${p.name} এর দাম ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}।`, open.length ? `${who}${sizes.length ? `সাইজ ${names} স্টকে আছে ✅` : colours.length ? `কালার ${names} স্টকে আছে ✅` : `স্টকে আছে ✅${names ? ` (${names})` : ""}`} অর্ডার করতে চাইলে জানাবেন 😊` : `${who}দুঃখিত, এটি এখন স্টকে নেই 🙏`],
-  }[writtenIn(t)];
+    en: [price && `${p.name}: ${money}${offer ? ` (${offerLabel(offer)})` : ""}.`, open.length ? `${who}${sizes.length ? `sizes in stock: ${names}` : colours.length ? `colours in stock: ${names}` : `In stock${names ? `: ${names}` : ""}`}.${priceTail} Would you like to order?` : `${who}Sorry, it is out of stock right now.`],
+    banglish: [price && `${p.name} er dam ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}.`, open.length ? `${who}${sizes.length ? `size ${names} stock e ache ✅` : colours.length ? `color ${names} stock e ache ✅` : `Stock e ache ✅${names ? ` (${names})` : ""}`}${priceTail} Order korte chaile janaben 😊` : `${who}Dukkhito, eta ekhon stock e nei 🙏`],
+    bn: [price && `${p.name} এর দাম ${money}${offer ? ` (🏷️ ${offerLabel(offer)})` : ""}।`, open.length ? `${who}${sizes.length ? `সাইজ ${names} স্টকে আছে ✅` : colours.length ? `কালার ${names} স্টকে আছে ✅` : `স্টকে আছে ✅${names ? ` (${names})` : ""}`}${priceTail} অর্ডার করতে চাইলে জানাবেন 😊` : `${who}দুঃখিত, এটি এখন স্টকে নেই 🙏`],
+  }[lg];
+  // out of stock: a restock offer and up to three products of the same kind that are in stock
+  if (!open.length) { const alt = SW.similarText(SW.similarInStock(p, all), lg); bits.push(SW.restockOffer(lg), alt); }
   return { text: bits.filter(Boolean).join("\n"), intent: price ? "price" : "availability", productId: p._id };
 }
 
@@ -1200,7 +1219,8 @@ function productAnswer(p, t, price) {
 // is exactly one, else the price list of everything in stock (never a model guess, never "and so on").
 const PRICE_ONLY_WORDS = new Set(("price prices pricing priced dam daam damm koto kot taka tk how much what whats is are the your all list rate rates " +
   "ki kii er r bolen bolun bolben janan janaben please plz pls bhai vai bhaiya apu apa dear sir maam madam hi hello assalamu alaikum salam " +
-  "gulo gula gulor product products item items er? দাম কত টাকা প্রাইস লিস্ট রেট গুলো গুলোর গুলির সব বলুন বলবেন জানান জানাবেন ভাই আপু কি কী প্লিজ " +
+  "gulo gula gulor product products item items er? eta etar eitar eita ota otar oitar this that it its এটা এটার এটির এইটা ওটা ওটার " +
+  "দাম কত টাকা প্রাইস লিস্ট রেট গুলো গুলোর গুলির সব বলুন বলবেন জানান জানাবেন ভাই আপু কি কী প্লিজ " +
   "পণ্য প্রোডাক্ট প্রোডাক্টের পণ্যের আসসালামু আলাইকুম সালাম").split(/\s+/));
 const priceOnly = (t) => ASK_PRICE.test(t) && normalizeText(t).trim().split(" ").every((w) => PRICE_ONLY_WORDS.has(w));
 async function priceListAnswer(org, conv, words) {
@@ -1209,8 +1229,10 @@ async function priceListAnswer(org, conv, words) {
   const ids = conv?.lastProductIds || [];
   if (ids.length === 1) {
     const p = await Product.findOne({ _id: ids[0], organizationId: org, archived: { $ne: true } }).lean();
-    if (p?.variants?.length) return productAnswer(p, t, true);
+    if (p?.variants?.length) return productAnswer(p, t, true, await catalogue.onSale(org));
   }
+  // "etar dam koto?" with no product in view: which one (never the whole price list for "this")
+  if (THIS_ONE.test(t)) return null;
   return catalogAnswer(org, t, true);
 }
 
@@ -1239,8 +1261,8 @@ function categoryAnswer(list, t, price) {
   }[lang];
   const rows = list.slice(0, LIST_MAX).map((p) => {
     const low = Math.min(...p.variants.map((v) => priceOf(p, v)));
-    const open = p.alwaysAvailable || p.variants.some((v) => v.available > 0);
-    return `• ${p.name}: ${W.from(taka(low))}${open ? "" : W.out}`;
+    const st = SW.stockState(p);
+    return `• ${p.name}: ${W.from(taka(low))}${st.state === "out" ? W.out : st.state === "limited" ? { en: ` (only ${st.available} left)`, banglish: ` (matro ${st.available} ti baki)`, bn: ` (মাত্র ${st.available}টি বাকি)` }[lang] : ""}`;
   });
   const more = list.length > LIST_MAX ? `\n${W.more(list.length - LIST_MAX)}` : "";
   return { text: `${W.head}\n${rows.join("\n")}${more}\n${W.ask}`, intent: price ? "price" : "availability", productIds: list.slice(0, LIST_MAX).map((p) => p._id) };
@@ -1318,7 +1340,7 @@ const categoryLabel = (c, lang) => {
 async function catalogAnswer(org, words, prices = false) {
   const t = String(words || "").trim();
   if (!t || t.length > 120 || (!prices && (!CATALOG_ASK.test(t) || CATALOG_NOT.test(t)))) return null;
-  const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).sort({ updatedAt: -1 }).lean();
+  const all = await catalogue.onSale(org); // newest change first
   const open = all.filter((p) => p.alwaysAvailable || (p.variants || []).some((v) => v.available > 0));
   if (!open.length) return null; // nothing to show: the model or a person answers
   const lang = writtenIn(t), salam = SALAM.test(t);
@@ -1387,7 +1409,7 @@ async function mainCategoryAnswer(org, words) {
   const asked = askedMainCategories(t), browse = CATALOG_ASK.test(t);
   if (!asked.length && !browse) return null;
   if (asked.length && !HAVE_ASK.test(t) && !browse) return null; // "kitchen scale er dam?" is about a product
-  const all = await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).select("name nameBn price variants offer alwaysAvailable mainCategory updatedAt").sort({ updatedAt: -1 }).lean();
+  const all = await catalogue.onSale(org);
   const open = all.filter((p) => inStockNow(p) && flow.priceText(p));
   // nothing to show, or a product's full name is written ("KS 32 Kitchen Scale ase?"): that product's own answer. Only the
   // full name: in a small shop "kitchen" alone is a word of one product's name, yet "Kitchen er ki ki product?" asks the category
@@ -1476,7 +1498,7 @@ async function objectionAnswer(org, settings, conv, words, draft) {
     // "Any discount or offer running now?" with no product in view: the products that have an offer price right now (it
     // said "no discount" while a product was on offer)
     if (!p) {
-      const offers = (await Product.find({ organizationId: org, archived: { $ne: true }, status: { $nin: ["draft", "archived"] } }).lean()).filter((x) => activeOffer(x)).slice(0, 3);
+      const offers = (await catalogue.onSale(org)).filter((x) => activeOffer(x)).slice(0, 3);
       if (offers.length) lines.push((en ? "On offer now:\n" : "এখন অফারে আছে:\n") + offers.map((x) => `• ${x.name}: ${taka(Math.min(...x.variants.map((v) => priceOf(x, v))))} (🏷️ ${offerLabel(activeOffer(x))})`).join("\n"));
     }
     const price = p ? Math.min(...p.variants.map((v) => priceOf(p, v))) : 0, limit = budget || (price ? Math.floor(price * 0.85) : 0);
@@ -1652,11 +1674,63 @@ async function productFromAd(org, conv, ad) {
   return { products: found, caption };
 }
 
-async function lookAtPhoto(org, image) {
-  const products = await Product.find({ organizationId: org, archived: { $ne: true } }).select("name info imageUrl").sort({ updatedAt: -1 }).limit(150).lean();
-  const seen = await vision.describePhoto(image, products);
-  if (!seen?.text && !seen?.writing) throw new Error("the photo AI gave no answer");
-  return { ...seen, productName: seen.productId ? products.find((p) => p._id === seen.productId)?.name : null };
+// "Oi product somporke details jante chai" / "বিস্তারিত" / the card's "Details" button: everything the shop wrote about the
+// product of the chat (or the one named), with its live price and stock, from the database
+const DETAILS_ASK = /\b(?:details?|detail|specs?|specifications?|features?|bistarito|bistarit|somporke|shomporke|about it|tell me more|more info)\b|বিস্তারিত|সম্পর্কে|ফিচার|স্পেসিফিকেশন/i;
+async function detailsAnswer(org, conv, words) {
+  const t = String(words || "").trim();
+  if (!t || t.length > 120 || !DETAILS_ASK.test(t)) return null;
+  const all = await catalogue.onSale(org);
+  let p = namedProducts(all, normalizeText(t));
+  if (p.length !== 1) p = (conv?.lastProductIds || []).length === 1 ? all.filter((x) => String(x._id) === String(conv.lastProductIds[0])) : [];
+  if (p.length !== 1) return null;
+  const x = p[0], lg = flow.languageOf(t, writtenIn);
+  const info = [...attributeLines(x), ...(x.info || []).filter((i) => i.value && !/remarks|discount tp|cost/i.test(i.label || "")).map((i) => (i.label ? `${i.label}: ${i.value}` : i.value))].slice(0, 8);
+  const about = String(x.description || "").replace(/\s+/g, " ").trim().slice(0, 400);
+  const ask = SW.stockState(x).state === "out" ? "" : { en: "Would you like to order? Tell me how many.", banglish: "Order korte chaile koyta lagbe janan 😊", bn: "অর্ডার করতে চাইলে কয়টি লাগবে জানান 😊" }[lg];
+  const text = [SW.productFacts(x, lg, { all }), ...info.map((l) => `• ${l}`), about, ask].filter(Boolean).join("\n");
+  return { text, intent: "product_details", productId: x._id, photo: x.imageUrl ? x : null };
+}
+
+// A photo the customer sent: which of our products it shows (services/imageMatch.js: the printed name / model code read
+// by OCR, the picture's hash against our product photos, a vision model when one is loaded). One product: its name,
+// live price and stock at once, from the database; up to three close ones: "which one?"; none: said honestly, with how
+// to tell us. Never "no photo model is running": OCR and the picture hash need no AI model.
+// -> { handled: true } when it answered, or { text } for the AI (a photo of writing: a name, an address, a receipt)
+async function photoTurn(org, conv, image) {
+  const all = await catalogue.onSale(org);
+  const seen = await imageMatch.identify(org, image, all);
+  const lang = flow.chatLanguage(conv, "", writtenIn);
+  const how = seen.stages.length ? seen.stages.map((x) => ({ ocr: "printed text", hash: "picture", vision: "vision model" }[x] || x)).join(" + ") : seen.note || "nothing";
+  const answer = async (text, intent, ids) => {
+    gateway.ruleAnswer(org, "support.reply");
+    const m = await messenger.reply(org, conv, "ai", text);
+    m.meta = { via: "photo", intent, confidence: 100 };
+    if (ids?.length) conv.lastProductIds = ids.map(String);
+    conv.slaDueAt = null;
+    return { handled: true };
+  };
+  if (seen.best) {
+    messenger.addMessage(conv, "system", `📷 Photo matched: ${seen.best.name}${seen.code ? ` (code ${seen.code})` : ""} · by ${how}`);
+    const ask = SW.stockState(seen.best).state === "out" ? "" : { en: "Would you like to order? Tell me how many.", banglish: "Order korte chaile koyta lagbe janan 😊", bn: "অর্ডার করতে চাইলে কয়টি লাগবে জানান 😊" }[lang];
+    return answer([SW.productFacts(seen.best, lang, { all }), ask].filter(Boolean).join("\n"), "photo_product", [seen.best._id]);
+  }
+  if (seen.candidates.length > 1) {
+    const list = seen.candidates.slice(0, 3).map((c) => c.p);
+    messenger.addMessage(conv, "system", `📷 Photo: ${list.length} close products (${list.map((p) => p.name).join(", ")}) · by ${how}`);
+    const head = { en: "This looks like one of these:", banglish: "Eta ei product gulor moddhe ekta mone hocche:", bn: "এটি এই পণ্যগুলোর একটি মনে হচ্ছে:" }[lang];
+    const ask = { en: "Which one is it?", banglish: "Kon ta? Nam likhe dile dam ar stock janiye dibo 😊", bn: "কোনটি? নাম লিখলেই দাম আর স্টক জানিয়ে দেব 😊" }[lang];
+    return answer(`${head}\n${list.map((p) => SW.listLine(p, lang)).join("\n")}\n${ask}`, "photo_choice", list.map((p) => p._id));
+  }
+  messenger.addMessage(conv, "system", `📷 Photo read (${how}): no product of the shop in it${seen.text ? ` · written: "${seen.text.slice(0, 160)}"` : ""}`);
+  // a photo of writing (a name, phone, address or a payment receipt): its words go to the AI like typed text
+  if (seen.text && (/(\+?88)?0?1[3-9]\d{8}|[০-৯]{11}|road|house|village|thana|district|রোড|বাসা|গ্রাম|থানা|জেলা|trx|transaction|bkash|nagad|বিকাশ|নগদ/i.test(seen.text) || /[ঀ-৿]{3,}.*[ঀ-৿]{3,}/.test(seen.text))) {
+    return { text: `[Customer sent a photo. Written in it: "${seen.text.slice(0, 500)}". If this is their name, phone or address, use it for the order exactly like typed text. Do not ask for another photo]` };
+  }
+  if (seen.description) return { text: `[Customer sent a photo: ${seen.description}. It is not clearly one of our products: say what you see and suggest our closest products (same type / colour). Do not ask for another photo]` };
+  const example = all.map((p) => [...PM.codesOf(p.name)][0] && p.name.match(/\b[A-Z]{1,4}[- ]?\d{2,5}\b/)?.[0]).find(Boolean) || "";
+  const eg = example ? { en: ` (e.g. "${example}")`, banglish: ` (jemon "${example}")`, bn: ` (যেমন "${example}")` }[lang] : "";
+  return answer({ en: `Got your photo 🙏 but I can't tell which of our products it is. Write the product name or its code${eg} and I'll tell you the price and stock right away.`, banglish: `Chobi ta peyechi 🙏 Tobe eta amader kon product seta nishchit hote parchi na. Product er nam ba code${eg} likhe dile ekhuni dam ar stock janiye dibo.`, bn: `ছবিটি পেয়েছি 🙏 তবে এটি আমাদের কোন পণ্য, তা নিশ্চিত হতে পারছি না। পণ্যের নাম বা কোড${eg} লিখে দিলে এখনই দাম আর স্টক জানিয়ে দেব।` }[lang], "photo_unknown");
 }
 
 // "Suggest reply" button for staff
@@ -1672,4 +1746,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };
+module.exports = {
+  photoTurn, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

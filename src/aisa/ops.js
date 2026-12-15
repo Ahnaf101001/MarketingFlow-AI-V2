@@ -21,10 +21,11 @@ function idempotent({ required = false } = {}) {
     }
     try { await M.AisaIdempotencyKey.create({ ...where, bodyHash }); } catch (e) { if (isDup(e)) return res.status(409).json({ ok: false, data: null, error: { code: "IN_PROGRESS", message: "The same request is still running", retryable: true }, request_id: req.requestId || null }); throw e; }
     const json = res.json.bind(res);
+    // the result is stored BEFORE the answer leaves: a client that retries at once gets the replay, never "still running"
     res.json = (body) => {
       const done = res.statusCode < 500 ? M.AisaIdempotencyKey.updateOne(where, { $set: { state: "done", status: res.statusCode, result: body } }) : M.AisaIdempotencyKey.deleteOne(where);
-      Promise.resolve(done).catch(() => {});
-      return json(body);
+      Promise.resolve(done).catch(() => {}).then(() => json(body));
+      return res;
     };
     next();
   };
