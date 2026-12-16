@@ -1,6 +1,6 @@
 // Model registry (SRS AI-GW-03/04/05): which models exist, what they can do, and in which order a task tries them.
 // Changing the model of a task is a change in the database (Super Admin → AI), never in code.
-const { AiProvider, AiModel, AiTaskRoute, PromptTemplate, CapabilityMatrix, MetricDefinition } = require("../models");
+const { AiProvider, AiModel, AiTaskRoute, PromptTemplate, CapabilityMatrix, MetricDefinition, PaidApiAuthorisation } = require("../models");
 const { adapterFor } = require("./providers");
 const { AI } = require("../config");
 const { runSystem } = require("../lib/tenant");
@@ -36,7 +36,7 @@ async function seed() {
 }
 
 /* ---------- health: which model servers answer, which models are installed ---------- */
-let state = { at: 0, models: [], providers: {}, running: null };
+let state = { at: 0, models: [], providers: {}, paid: [], running: null };
 async function refresh() {
   if (state.running) return state.running;
   state.running = runSystem(async () => {
@@ -48,7 +48,14 @@ async function refresh() {
     }));
     const usable = models.filter((m) => m.licence?.commercial && health[m.providerKey]?.ok && (!health[m.providerKey].models.length || health[m.providerKey].models.some((n) => n === m.name || n === `${m.name}:latest`)))
       .map((m) => ({ ...m, adapter: adapterFor(providers.find((p) => p.key === m.providerKey)), kind: health[m.providerKey].kind }));
-    state = { at: Date.now(), models: usable, providers: health, running: null };
+    // a cloud provider the Super Admin authorised (paid-AI lock: MFA, scope, cap, end date) also counts as a model the
+    // chat may use: without it, a shop whose self-hosted server is off said "the team will check" with Groq approved
+    const paid = new Set();
+    if (await PaidApiAuthorisation.exists({ revokedAt: null, expiresAt: { $gt: new Date() } })) {
+      const keys = (await AiProvider.find({ paid: true, enabled: true }).select("key").lean()).map((p) => p.key);
+      for (const m of keys.length ? await AiModel.find({ providerKey: { $in: keys }, enabled: true }).lean() : []) for (const c of m.capabilities || []) paid.add(c);
+    }
+    state = { at: Date.now(), models: usable, providers: health, paid: [...paid], running: null };
   }).catch((e) => { state.running = null; state.at = Date.now(); console.warn("AI registry:", e.message); });
   return state.running;
 }
@@ -69,9 +76,9 @@ async function candidates(task, capability) {
 // Cheap checks for the chat code (no waiting): did the last probe find such a model?
 // off(): every model server is switched off on purpose (Super Admin → AI, or AiProvider.enabled = false): no model will
 // come back by waiting, so the chat answers by rules at once instead of trying again in 8 s, 30 s and 90 s
-const off = () => state.at > 0 && !state.running && !Object.keys(state.providers).length;
-const ready = (capability = "chat") => state.models.some((m) => m.capabilities.includes(capability));
+const off = () => state.at > 0 && !state.running && !Object.keys(state.providers).length && !(state.paid || []).length;
+const ready = (capability = "chat") => state.models.some((m) => m.capabilities.includes(capability)) || (state.paid || []).includes(capability);
 const watch = () => { refresh(); setInterval(refresh, 30000).unref?.(); };
-const snapshot = () => ({ at: state.at, providers: state.providers, models: state.models.map(({ adapter, ...m }) => m) });
+const snapshot = () => ({ at: state.at, providers: state.providers, paid: state.paid, models: state.models.map(({ adapter, ...m }) => m) });
 
 module.exports = { seed, refresh, current, candidates, ready, off, watch, snapshot };

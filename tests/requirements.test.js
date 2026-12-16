@@ -471,8 +471,9 @@ test("photo: one banner after another (BS 55 → KS 59 → IH 21) is each its ow
 });
 
 test("AI switched off (Ollama provider disabled): no model server is asked, the chat knows at once (no 8/30/90 s retries)", async () => {
-  const { AiProvider, AiModel } = require("../src/models"), reg = require("../src/ai/registry"), providers = require("../src/ai/providers");
-  const keep = [AiProvider.find, AiModel.find, providers.adapterFor];
+  const { AiProvider, AiModel, PaidApiAuthorisation } = require("../src/models"), reg = require("../src/ai/registry"), providers = require("../src/ai/providers");
+  const keep = [AiProvider.find, AiModel.find, providers.adapterFor, PaidApiAuthorisation.exists];
+  PaidApiAuthorisation.exists = async () => null;
   let asked = 0;
   AiProvider.find = () => ({ lean: async () => [{ key: "ollama", kind: "ollama", enabled: false }, { key: "vllm", kind: "vllm", enabled: false }] });
   AiModel.find = () => ({ sort: () => ({ lean: async () => [{ _id: "m1", providerKey: "ollama", name: "qwen3:4b", capabilities: ["chat"], enabled: true, licence: { commercial: true } }] }) });
@@ -483,5 +484,13 @@ test("AI switched off (Ollama provider disabled): no model server is asked, the 
     assert.equal(reg.ready("chat"), false);
     assert.equal(reg.off(), true);
     assert.equal(require("../src/lib/ai").aiOff(), true);
-  } finally { [AiProvider.find, AiModel.find, providers.adapterFor] = keep; }
+    // a cloud model the Super Admin authorised (Groq): the chat may use it, so the AI is not "off"
+    PaidApiAuthorisation.exists = async () => ({ _id: "a1" });
+    AiProvider.find = (q) => ({ lean: async () => [{ key: "ollama", kind: "ollama", enabled: false }], select: () => ({ lean: async () => (q?.paid ? [{ key: "groq" }] : []) }) });
+    AiModel.find = (q) => (q?.providerKey ? { lean: async () => [{ providerKey: "groq", name: "openai/gpt-oss-120b", capabilities: ["chat", "classify"], enabled: true }] } : { sort: () => ({ lean: async () => [] }) });
+    await reg.refresh();
+    assert.equal(reg.ready("chat"), true);
+    assert.equal(reg.off(), false);
+    assert.equal(reg.ready("vision"), false);
+  } finally { [AiProvider.find, AiModel.find, providers.adapterFor, PaidApiAuthorisation.exists] = keep; }
 });
