@@ -15,9 +15,9 @@ $task = Get-ScheduledTask -TaskName "MarketingFlow AI - native" -ErrorAction Sil
 Show-Row "Watchdog task" ([bool]$task -and $task.State -ne "Disabled") $(if ($task) { "$($task.State), every minute" } else { "not installed: scripts\native\install-native.ps1" })
 if (Test-Path (Join-Path $MfRun "pause")) { Write-Host "         (paused: scripts\native-restart.ps1 -Resume)" -ForegroundColor Yellow }
 
-$ok = Test-MfOllama
-$models = if ($ok) { try { ((Invoke-RestMethod "http://127.0.0.1:11434/api/ps" -TimeoutSec 4).models | ForEach-Object { $_.name }) -join ", " } catch { "" } } else { "" }
-Show-Row "Ollama" $ok $(if ($ok) { "127.0.0.1:11434, loaded: $(if ($models) { $models } else { 'none yet' })" } else { "not answering" })
+# Ollama is switched off for good: OK = none of its processes runs
+$ol = @(Get-Process -Name "ollama*" -ErrorAction SilentlyContinue)
+Show-Row "Ollama" ($ol.Count -eq 0) $(if ($ol.Count) { "running ($($ol.Count) processes) but not used: Stop-Process -Name ollama* -Force" } else { "off (not used)" })
 
 foreach ($name in $MfServices.Keys) {
   $l = Get-MfPid $name; $c = Get-MfPid $name ".child"

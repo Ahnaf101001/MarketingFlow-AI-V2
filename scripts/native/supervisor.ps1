@@ -1,6 +1,6 @@
 # MarketingFlow AI native runtime: the watchdog. The scheduled task "MarketingFlow AI - native" runs it at sign-in and
 # every minute (hidden, as the signed-in user, no admin). Each run:
-#   1. Ollama (the tray app) answers, or it is started
+#   1. (Ollama is not started or checked: switched off for good on 16 Dec 2026)
 #   2. every service whose launcher is not running is started (redis, n8n, web, worker, ngrok; launch.js restarts a
 #      crashed service by itself within seconds)
 #   3. a service that runs but fails its health check 3 runs in a row (after its start-up grace time) is restarted
@@ -16,8 +16,6 @@ try {
   $stateFile = Join-Path $MfRun "health.json"
   $fails = @{}
   if (Test-Path $stateFile) { try { (Get-Content $stateFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $fails[$_.Name] = [int]$_.Value } } catch {} }
-
-  Start-MfOllama
 
   foreach ($name in $MfServices.Keys) {
     $launcher = Get-MfPid $name

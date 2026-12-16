@@ -17,7 +17,7 @@ const voice = require("../lib/voice");
 const photos = require("./photos");
 const { STATUS_LABEL } = require("./orders");
 const { blockedReason } = require("./account");
-const { askAI, aiReady } = require("../lib/ai");
+const { askAI, aiReady, aiOff } = require("../lib/ai");
 const V = require("../ai/validate");
 const support = require("./support");
 const knowledge = require("./knowledge");
@@ -978,7 +978,10 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   }
   if (!aiReady()) {
     if (d.status !== "awaiting_confirm" && !(d.items || []).length && (await answerFromKnowledge(org, conv, ownWords))) return;
-    // the model server may only be restarting: try again in a moment, the chat stays with the AI
+    // the model server may only be restarting: try again in a moment, the chat stays with the AI. Switched off on
+    // purpose: no waiting, the customer hears at once that the team answers this one (prices, stock, orders and approved
+    // answers keep coming from the rules)
+    if (aiOff()) return notAnsweredYet(org, conv, text, RETRY_MS.length, "the AI model is switched off", settings);
     return notAnsweredYet(org, conv, text, attempt, "No AI model is running", settings);
   }
 
@@ -1189,6 +1192,12 @@ const WAIT_TEXT = {
   banglish: "Sorry, uttor dite ektu deri hocche 🙏 ektu porei ekhane janacchi.",
   en: "Sorry, it is taking a little longer to answer 🙏 We'll reply here shortly.",
 };
+// The AI model is switched off and no rule fits: said at once (the chat stays with the rules: prices, stock, orders)
+const TEAM_TEXT = {
+  bn: "এই বিষয়টা আমাদের টিম দেখে এখানেই জানাবে 🙏 এর মধ্যে যেকোনো পণ্যের দাম, স্টক জানতে বা অর্ডার করতে এখানে লিখুন।",
+  banglish: "Ei bishoy ta amader team dekhe ekhanei janabe 🙏 Er moddhe je kono product er dam, stock janate ba order korte ekhane likhun.",
+  en: "Our team will check this and reply here 🙏 Meanwhile, ask me any product's price or stock, or place an order right here.",
+};
 // The chat stays with the AI (not paused, no "passed to the team"): the same message is tried again after 8 s, 30 s, 90 s.
 // Still nothing: the customer gets a short "a moment please" and the team sees the chat as unanswered (SLA alert).
 async function notAnsweredYet(org, conv, text, attempt, reason, settings) {
@@ -1198,9 +1207,10 @@ async function notAnsweredYet(org, conv, text, attempt, reason, settings) {
     retryLater(org, conv, text, attempt + 1, RETRY_MS[attempt]);
     return;
   }
-  messenger.addMessage(conv, "system", `AI could not answer after ${RETRY_MS.length + 1} tries (${why}). Please answer this chat.`);
+  const off = /switched off/.test(why), texts = off ? TEAM_TEXT : WAIT_TEXT;
+  messenger.addMessage(conv, "system", off ? `No rule or approved answer fits and the AI model is switched off. Please answer this chat.` : `AI could not answer after ${RETRY_MS.length + 1} tries (${why}). Please answer this chat.`);
   await support.watchUnanswered(org, conv);
-  await messenger.reply(org, conv, "ai", WAIT_TEXT[conv.language] || WAIT_TEXT[V.detectLanguage(text)] || WAIT_TEXT.bn).catch((e) => console.warn("wait text:", e.message));
+  await messenger.reply(org, conv, "ai", texts[conv.language] || texts[V.detectLanguage(text)] || texts.bn).catch((e) => console.warn("wait text:", e.message));
   await notify(org, `${conv.customerName} is waiting for an answer`, `The AI could not answer: ${why}`, `inbox?open=${conv._id}`).catch(() => {});
 }
 function retryLater(org, conv, text, attempt, ms) {
@@ -1683,7 +1693,7 @@ async function answerNow(org, conv, question) {
   const settings = await aiSettings(org);
   let error = null;
   const r = await askAgent(org, settings, conv, question, await customerHistory(org, conv)).catch((e) => { error = e; return { answer: { needsHuman: true, handoffReason: e.code === "AI_NOT_LIVE" ? "No approved answer, and the AI may not write one yet (benchmark not passed)" : e.message } }; });
-  if (error && isTransient(error)) return notAnsweredYet(org, conv, question, 0, error.message, settings); // slow, not wrong: try again
+  if (error && isTransient(error)) return notAnsweredYet(org, conv, question, aiOff() ? RETRY_MS.length : 0, aiOff() ? "the AI model is switched off" : error.message, settings); // slow, not wrong: try again
   if (r.answer.needsHuman) return handToHuman(org, conv, r.answer.handoffReason || "not sure", settings.ai.handoffMessage);
   const m = await messenger.reply(org, conv, "ai", r.answer.reply);
   m.meta = { via: "model", confidence: r.answer.confidence };

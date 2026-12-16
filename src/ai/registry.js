@@ -67,8 +67,11 @@ async function candidates(task, capability) {
 }
 
 // Cheap checks for the chat code (no waiting): did the last probe find such a model?
+// off(): every model server is switched off on purpose (Super Admin → AI, or AiProvider.enabled = false): no model will
+// come back by waiting, so the chat answers by rules at once instead of trying again in 8 s, 30 s and 90 s
+const off = () => state.at > 0 && !state.running && !Object.keys(state.providers).length;
 const ready = (capability = "chat") => state.models.some((m) => m.capabilities.includes(capability));
 const watch = () => { refresh(); setInterval(refresh, 30000).unref?.(); };
 const snapshot = () => ({ at: state.at, providers: state.providers, models: state.models.map(({ adapter, ...m }) => m) });
 
-module.exports = { seed, refresh, current, candidates, ready, watch, snapshot };
+module.exports = { seed, refresh, current, candidates, ready, off, watch, snapshot };

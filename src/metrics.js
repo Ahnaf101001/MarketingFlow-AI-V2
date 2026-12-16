@@ -68,7 +68,8 @@ async function text(service) {
     rows("publish_success_ratio_24h", [["", ops.ratio]]);
   }
   // the model server (AI-INF-03): Ollama has no metrics address, so its loaded models and memory are read from /api/ps
-  const ps = await modelServer().catch(() => null);
+  // no Ollama asked when it is switched off (AiProvider "ollama" disabled)
+  const ps = require("./ai/registry").snapshot().providers?.ollama ? await modelServer().catch(() => null) : null;
   rows("ai_server_up", [["", ps ? 1 : 0]]);
   if (ps) { rows("ai_server_model_bytes", ps.map((x) => [labels({ model: x.name, kind: "total" }), x.size || 0]).concat(ps.map((x) => [labels({ model: x.name, kind: "vram" }), x.size_vram || 0]))); }
   // this container (cgroup v2): memory and CPU time

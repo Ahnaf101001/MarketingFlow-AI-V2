@@ -10,4 +10,5 @@ async function askAI({ task = "support.reply", org, system, user, temperature, m
   return r.data;
 }
 
-module.exports = { askAI, aiReady };
+const aiOff = () => gateway.off(); // every model server switched off on purpose
+module.exports = { askAI, aiReady, aiOff };

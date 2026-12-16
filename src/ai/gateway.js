@@ -256,4 +256,4 @@ const generate = (o) => run(o);
 const classify = (o) => run({ ...o, temperature: 0 });
 const chat = (o) => run(o);
 
-module.exports = { ruleAnswer, load, cacheGet, cacheSet, run, generate, classify, chat, embed, transcribe, invalidate, promptFor, ready: registry.ready, selfHostedCost, month, forgetPrompts: () => promptCache.clear() };
+module.exports = { ruleAnswer, load, cacheGet, cacheSet, run, generate, classify, chat, embed, transcribe, invalidate, promptFor, ready: registry.ready, off: registry.off, selfHostedCost, month, forgetPrompts: () => promptCache.clear() };

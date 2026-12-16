@@ -469,3 +469,19 @@ test("photo: one banner after another (BS 55 → KS 59 → IH 21) is each its ow
     assert.ok(Date.now() - started < 2000, "the match itself is quick (OCR is the slow part)");
   }
 });
+
+test("AI switched off (Ollama provider disabled): no model server is asked, the chat knows at once (no 8/30/90 s retries)", async () => {
+  const { AiProvider, AiModel } = require("../src/models"), reg = require("../src/ai/registry"), providers = require("../src/ai/providers");
+  const keep = [AiProvider.find, AiModel.find, providers.adapterFor];
+  let asked = 0;
+  AiProvider.find = () => ({ lean: async () => [{ key: "ollama", kind: "ollama", enabled: false }, { key: "vllm", kind: "vllm", enabled: false }] });
+  AiModel.find = () => ({ sort: () => ({ lean: async () => [{ _id: "m1", providerKey: "ollama", name: "qwen3:4b", capabilities: ["chat"], enabled: true, licence: { commercial: true } }] }) });
+  providers.adapterFor = () => ({ health: async () => { asked++; return { ok: true, models: [] }; } });
+  try {
+    await reg.refresh();
+    assert.equal(asked, 0, "a switched-off provider is never probed (no 127.0.0.1:11434 calls)");
+    assert.equal(reg.ready("chat"), false);
+    assert.equal(reg.off(), true);
+    assert.equal(require("../src/lib/ai").aiOff(), true);
+  } finally { [AiProvider.find, AiModel.find, providers.adapterFor] = keep; }
+});

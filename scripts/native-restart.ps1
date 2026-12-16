@@ -1,5 +1,5 @@
 # MarketingFlow AI native runtime: restart one service or all of them (no admin).
-#   powershell -ExecutionPolicy Bypass -File scripts\native-restart.ps1 web        one of: redis n8n web worker ngrok ollama
+#   powershell -ExecutionPolicy Bypass -File scripts\native-restart.ps1 web        one of: redis n8n web worker ngrok
 #   powershell -ExecutionPolicy Bypass -File scripts\native-restart.ps1 -All       everything, in order
 #   powershell -ExecutionPolicy Bypass -File scripts\native-restart.ps1 -Stop      stop everything and pause the watchdog
 #   powershell -ExecutionPolicy Bypass -File scripts\native-restart.ps1 -Pause / -Resume   watchdog off / on
@@ -16,11 +16,7 @@ if ($Stop) {
   exit 0
 }
 
-if ($Service -eq "ollama") {
-  Get-Process | Where-Object { $_.ProcessName -like "ollama*" } | Stop-Process -Force -Confirm:$false
-  Start-Sleep 2; Start-MfOllama; Write-MfLog "ollama: restarted"; exit 0
-}
 $names = if ($All) { @($MfServices.Keys) } elseif ($MfServices.Contains($Service)) { @($Service) } else {
-  Write-Host "Which one? redis, n8n, web, worker, ngrok, ollama, or -All / -Stop / -Pause / -Resume"; exit 1 }
+  Write-Host "Which one? redis, n8n, web, worker, ngrok, or -All / -Stop / -Pause / -Resume"; exit 1 }
 foreach ($n in $names) { Stop-MfService $n; Start-MfService $n; Write-MfLog "${n}: restarted" }
 Write-Host "Restarted: $($names -join ', '). The web app needs 1-5 minutes to answer (it connects to MongoDB Atlas first)."

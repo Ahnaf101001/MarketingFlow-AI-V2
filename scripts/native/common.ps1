@@ -8,7 +8,6 @@ $MfLogs = Join-Path $MfRuntime "logs"
 New-Item -ItemType Directory -Force -Path $MfRun, $MfLogs | Out-Null
 $MfNode = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $MfNode) { $MfNode = "C:\Program Files\nodejs\node.exe" }
-$MfOllamaApp = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama app.exe"
 $MfPublicUrl = "https://backrest-steed-glimmer.ngrok-free.dev"
 $envFile = Join-Path $MfRepo ".env.native"
 if (Test-Path $envFile) {
@@ -98,16 +97,8 @@ function Test-MfService([string]$Name) {
   }
 }
 
-function Test-MfOllama { try { Invoke-RestMethod "http://127.0.0.1:11434/api/version" -TimeoutSec 4 | Out-Null; return $true } catch { return $false } }
-
-function Start-MfOllama {
-  if (Test-MfOllama) { return }
-  if (-not (Get-Process -Name "ollama app" -ErrorAction SilentlyContinue) -and (Test-Path $MfOllamaApp)) {
-    # the tray app reads OLLAMA_KEEP_ALIVE=-1 etc. from the user's environment (set once by install-native.ps1)
-    $id = Start-MfHidden "`"$MfOllamaApp`"" (Split-Path $MfOllamaApp)
-    Write-MfLog "ollama: started the Ollama app ($id)" -Quiet
-  }
-}
+# Ollama is not part of this runtime any more (16 Dec 2026): the watchdog never starts or checks it. The site answers by
+# rules, templates and approved facts; a model server, if one is wanted again, is added in Super Admin -> AI.
 
 function Get-MfDockerState {
   $procs = @(Get-Process -Name "Docker Desktop", "com.docker.backend", "com.docker.build", "vpnkit" -ErrorAction SilentlyContinue)
