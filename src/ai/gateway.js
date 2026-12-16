@@ -92,6 +92,9 @@ async function record(org, row) {
 //   validate(d) -> list of problems with the answer
 //   degraded()  -> what to use when no model worked
 // Returns { data, text, model, cache, degraded, flags }
+// org -> time until which the paid provider is not asked (after a 429 / budget answer)
+const paidRest = new Map();
+const PAID_REST_MS = 60000;
 async function run(opts) {
   opts = { ...opts, deadline: opts.deadline || Date.now() + AI.REQUEST_MS }; // one limit for the whole request (src/config.js)
   const { task, language = "any", images = [], fresh = false, cacheTags = [] } = opts;
@@ -149,12 +152,20 @@ async function run(opts) {
       const attempt = await tryModel(org, opts, task, model, params, schema, language).catch((e) => { lastError = e; return null; });
       if (attempt) return await succeed(attempt, { costType: "self_hosted", providerKey: model.providerKey, model: model.name, modelVersion: model.version });
     }
-    const allowed = await paid.activeAuthorisation(org, task);
+    // A paid provider that just said "rate limit" (Groq free tier: 8,000 tokens a minute) or "budget used up" is not asked
+    // again for a minute: the caller answers at once from rules / approved facts / its retry, instead of every customer
+    // waiting for the same 429 (Intent Spec v3 §14: the engine works the same when the model is limited or off)
+    const allowed = Date.now() < (paidRest.get(String(org)) || 0) ? null : await paid.activeAuthorisation(org, task);
+    if (!allowed && Date.now() < (paidRest.get(String(org)) || 0)) lastError = lastError || Object.assign(fail(503, "The paid AI is resting after a rate limit. Rules and approved answers reply meanwhile."), { overload: true });
     if (allowed) {
       const { AiModel } = require("../models");
       const pm = await runSystem(() => AiModel.findOne({ providerKey: allowed.provider.key, enabled: true, capabilities: t.cap }).sort({ priority: 1 }).lean());
       if (pm) {
-        const attempt = await tryModel(org, opts, task, { ...pm, adapter: { chat: (p) => paid.chat(org, task, allowed, pm.name, p, pm.costPer1k) } }, params, schema, language).catch((e) => { lastError = e; return null; });
+        const attempt = await tryModel(org, opts, task, { ...pm, adapter: { chat: (p) => paid.chat(org, task, allowed, pm.name, p, pm.costPer1k) } }, params, schema, language).catch((e) => {
+          lastError = e;
+          if (e.overload || e.status === 402 || e.status === 429 || /rate.?limit|tokens per minute|TPM|quota/i.test(e.message || "")) { paidRest.set(String(org), Date.now() + PAID_REST_MS); lastError = Object.assign(e, { overload: true }); }
+          return null;
+        });
         if (attempt) return await succeed(attempt, { costType: "paid", providerKey: pm.providerKey, model: pm.name, modelVersion: pm.version });
       }
     }

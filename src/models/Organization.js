@@ -48,6 +48,10 @@ const organizationSchema = new Schema(
     // Order, stock, payment and return policies (SRS 9.7 - 9.11)
     commerce: {
       reserveMinutes: { type: Number, default: 2880 }, // a pending order holds stock this long
+      // the shop's own order pricing for the chat quote (services/quoteEngine.js): { bulkTiers: [[minQty, pct]], coupons:
+      // { CODE: { kind, value, cap, minSubtotal } }, freeDeliveryMin, advanceOver: [minTotal, pct], advanceOutsideDelivery }.
+      // null = no tier, coupon or advance (the Intent Spec's sample values are never applied to a real shop)
+      quote: { type: Schema.Types.Mixed, default: null },
       deductAt: { type: String, default: "confirm" }, // confirm | paid | ship
       highValueOver: { type: Number, default: 20000 }, // order needs approval above this (0 = never)
       codVerify: { type: Boolean, default: false },

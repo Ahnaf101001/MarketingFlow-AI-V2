@@ -173,7 +173,7 @@ async function onMessage(page, event, { channel = "Messenger", ownId = page.acco
   }
   // the 👍 like and stickers come as "image" with a sticker_id: they are stickers, not photos
   const kind = (a) => (a.payload?.sticker_id || msg?.sticker_id ? "sticker" : a.type);
-  const text = msg?.quick_reply?.payload || msg?.text || event.postback?.title || (msg?.attachments?.length ? `[${[...new Set(msg.attachments.map(kind))].join(", ")}]` : "");
+  let text = msg?.quick_reply?.payload || msg?.text || event.postback?.title || (msg?.attachments?.length ? `[${[...new Set(msg.attachments.map(kind))].join(", ")}]` : "");
   if (!text) return;
   const eventKey = `msg:${msg?.mid || `${event.timestamp}:${psid}`}`;
   if (!(await firstTime(eventKey))) return;
@@ -191,7 +191,27 @@ async function onMessage(page, event, { channel = "Messenger", ownId = page.acco
     if (!conv) conv = new Conversation({ organizationId: org, psid, channel, pageId: page.accountId });
     if (channel !== "Simulator") await fillProfile(page, conv, channel);
     if (ad) rememberAd(conv, ad);
-    messenger.addMessage(conv, "customer", text, { mid: msg?.mid || null, image: images[0] || null });
+    const said = messenger.addMessage(conv, "customer", text, { mid: msg?.mid || null, image: images[0] || null });
+    // A message flood (Intent Spec v3 §5): "dam koto" / "XL ase?" / "ctg te delivery?" sent a second apart is ONE
+    // question. A short text waits ~2 s; when the same person wrote again meanwhile, this one is kept unanswered and the
+    // newest turn answers all of them together (below).
+    if (channel !== "Simulator" && !images.length && !audios.length && String(msg?.text || "").trim() && String(msg.text).length <= 120) {
+      if (await textsComing(org, psid, event.timestamp, FLOOD_MS)) {
+        said.meta = { batched: true };
+        if (!conv.isNew) require("../aisa/followups").cancelForConversation(org, conv._id, "customer replied").catch(() => {});
+        await conv.save();
+        return;
+      }
+    }
+    // the short messages kept unanswered just before this one (a flood) are read together with it
+    const kept = [];
+    for (let i = conv.messages.length - 2; i >= 0; i--) {
+      const m = conv.messages[i];
+      if (m.from === "system") continue;
+      if (m.from !== "customer" || !m.meta?.batched || Date.now() - new Date(m.at).getTime() > 30000) break;
+      kept.unshift(m.text); m.meta = { ...m.meta, batched: false, joined: true };
+    }
+    if (kept.length) text = [...kept, text].join("\n");
     // "And this one?" + a pasted picture are two events: the words come first, the picture ~0.5 s later at Meta (~2 s
     // here). Answered alone, the words got the PREVIOUS product's summary card and the picture was matched afterwards.
     // A short question that points at a picture waits a moment for it, and both are answered as one turn.
@@ -221,6 +241,20 @@ function pointsAtPicture(text) {
 }
 // The picture(s) the same person sent right after these words, from the saved webhook events (any worker saved them):
 // looked for until `wait` ms after the words were sent. Not handled yet: the picture's own turn sees its mid and stops.
+// Another text from the same person within `wait` ms after this one (the saved webhook events): a message flood
+const FLOOD_MS = 2000;
+async function textsComing(org, psid, sentAt, wait) {
+  const ts = Number(sentAt) || Date.now();
+  const end = Math.min(Date.now() + wait, Math.max(Date.now() + 800, ts + wait));
+  for (;;) {
+    const rows = await WebhookEvent.find({ organizationId: org, createdAt: { $gte: new Date(ts - 2000) }, "payload.entry.messaging.sender.id": psid, "payload.entry.messaging.message.text": { $exists: true } }).select("payload").lean().catch(() => []);
+    for (const r of rows) for (const e of r.payload?.entry || []) for (const ev of e.messaging || []) {
+      if (String(ev.sender?.id) === psid && !ev.message?.is_echo && ev.message?.text && Number(ev.timestamp) > ts && Number(ev.timestamp) <= ts + wait + 1000) return true;
+    }
+    if (Date.now() >= end) return false;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
 async function picturesComing(org, psid, sentAt, wait) {
   const ts = Number(sentAt) || Date.now();
   const end = Math.min(Date.now() + wait, Math.max(Date.now() + 1500, ts + wait));

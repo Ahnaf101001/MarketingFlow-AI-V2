@@ -8,6 +8,7 @@
 const { taka, normalizePhone, isValidPhone } = require("../lib/utils");
 const { normalizeText, findDistrict, DEFAULT_ZONES } = require("../lib/places");
 const { priceOf } = require("./stock");
+const Q = require("../lib/quantity");
 
 // "order korbo", "10 ta nibo", "kinte chai", "অর্ডার করতে চাই", "I want to buy", "2 ta lagbe"
 const ORDER_WORDS = /\b(?:order|odr|ordar|oder|nibo|nebo|nite chai|niteci|kinbo|kinte chai|buy|purchase)\b|অর্ডার|নিব|নেব|নিতে চাই|কিনব|কিনতে চাই/i;
@@ -47,7 +48,9 @@ function quantityIn(text) {
     if (w === "one" && !ONE_IS_COUNT(words, i)) continue;
     return n;
   }
-  return null;
+  // "x10", "10 of", "10 × KS 59", "a dozen", "৩ হালি", "দশটা", "fifteen pcs" (lib/quantity.js; never a lone number)
+  const more = Q.quantityFor(text, { bare: false }).qty;
+  return more && Number.isInteger(more) && more <= 9999 ? more : null;
 }
 
 // "10 each", "5 ta kore", "প্রতিটি ১০টি", "each 10": one quantity for every product in the message, or null
@@ -98,7 +101,8 @@ const lng = (lang) => (["en", "banglish", "bn"].includes(lang) ? lang : "bn");
 // "Order confirm korte apnar nam, phone number, delivery thikana ar jela (district) diben please 🙏"
 function askFor(missing, lang) {
   lang = lng(lang);
-  const f = CUSTOMER_FIELDS.filter((m) => missing.includes(m)).map((m) => FIELD[lang][m]);
+  // at most two details per message (Intent Spec v3 §7 slot-filling): name + phone first, then address + district
+  const f = CUSTOMER_FIELDS.filter((m) => missing.includes(m)).slice(0, 2).map((m) => FIELD[lang][m]);
   if (!f.length) return "";
   return { en: `To confirm the order, please send your ${listOf(f, lang)}.`, banglish: `Order confirm korte apnar ${listOf(f, lang)} diben please 🙏`, bn: `অর্ডার কনফার্ম করতে আপনার ${listOf(f, lang)} জানাবেন 🙏` }[lang];
 }
@@ -185,7 +189,10 @@ function summaryText(d, total, lang) {
   }[lang];
   const pcs = (d.items || []).reduce((n, i) => n + (Number(i.qty) || 0), 0);
   const count = (d.items || []).length > 1 || pcs > 1 ? ` (${{ en: `${pcs} pcs`, banglish: `${pcs} ta`, bn: `${pcs}টি` }[lang]})` : "";
-  return [L[0], ...lines, "", `${L[1]}${count}: ${taka(total.subtotal)}`, `${L[2]}: ${taka(total.fee)}`, `${L[3]}: ${taka(total.total)}`, "", ...who, "", L[4]].join("\n");
+  // a discount (the shop's own bulk tier or coupon) and an advance only when the quote has one (services/quoteEngine.js)
+  const disc = total.discount > 0 ? `${{ en: "Discount", banglish: "Chhar", bn: "ছাড়" }[lang]}${total.coupon ? ` (${total.coupon})` : ""}: −${taka(total.discount)}` : null;
+  const adv = total.advance > 0 ? `${{ en: "Advance", banglish: "Advance", bn: "অগ্রিম" }[lang]}: ${taka(total.advance)} · ${{ en: "due on delivery", banglish: "delivery te baki", bn: "ডেলিভারিতে বাকি" }[lang]}: ${taka(total.codDue)}` : null;
+  return [L[0], ...lines, "", `${L[1]}${count}: ${taka(total.gross ?? total.subtotal)}`, disc, `${L[2]}: ${taka(total.fee)}`, `${L[3]}: ${taka(total.total)}`, adv, "", ...who, "", L[4]].filter((x) => x !== null).join("\n");
 }
 const summaryLead = (lang) => ({ en: "Here is your order summary 👇", banglish: "Apnar order er summary niche dilam 👇", bn: "অর্ডারের সামারি নিচে দিলাম 👇" }[lng(lang)]);
 

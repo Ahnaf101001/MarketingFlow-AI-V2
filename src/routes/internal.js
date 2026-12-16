@@ -115,6 +115,28 @@ router.all("/n8n/catalogue", need(stepKey), handle(async (req, res) => {
   res.json({ products: r.products.map(({ name, price, stock, available }) => ({ name, price, stock, available })), ambiguous: r.ambiguous, notCarried: r.notCarried, categories: r.categories, inStock: r.top.map((p) => p.name), text: r.text });
 }));
 
+// Tool of the n8n AI Agent (calculate_order_quote, Intent Spec v3 §14/§16): which products and how many the customer's
+// words ask for, read by rules, and the quote worked out in code (lines, the shop's own tier / coupon if it set any, the
+// zone's delivery fee, total). The model only passes the customer's words; it never adds up.
+router.all("/n8n/quote", need(stepKey), handle(async (req, res) => {
+  const run = await runOf(req.body?.executionId || req.query.executionId);
+  open(run);
+  const q = String(req.body?.query || req.query.query || "").slice(0, 500);
+  const out = await runTenant(run.organizationId, async () => {
+    const agent = require("../services/agent"), quotes = require("../services/quoteEngine"), { findZone } = require("../lib/places"), { taka } = require("../lib/utils"), { priceOf } = require("../services/stock");
+    const all = (await require("../services/catalogue").onSale(run.organizationId)).map(require("../services/orderFlow").plain);
+    const found = agent.extractItems(all, q);
+    const settings = await agent.aiSettings(run.organizationId);
+    const lines = found.items.filter((i) => i.qty > 0).map((i) => { const p = all.find((x) => x._id === i.productId); const v = p.variants.length === 1 ? p.variants[0] : null; return { key: p._id, name: p.name, price: priceOf(p, v || p.variants[0]), qty: i.qty, bulk: p.bulkEligible !== false, stock: p.alwaysAvailable ? undefined : (p.variants || []).reduce((n, x) => n + (x.available || 0), 0), unit: p.unit === "kg" ? "kg" : "piece" }; });
+    const district = require("../services/orderFlow").detailsIn(q, all.flatMap((x) => [x.name, x.nameBn])).district;
+    const zone = district ? findZone(settings.zones, { district }) : null;
+    const r = quotes.quote(lines, { pricing: quotes.pricingOf(settings), zone: zone ? { name: zone.zone, fee: zone.fee, freeOver: zone.freeOver } : null, coupon: (q.match(/\b[A-Z]{3,}\d{2,4}\b/) || [])[0] || "" });
+    const text = [...r.lines.map((l) => `${l.qty} × ${l.name}: ${taka(l.unitPrice)} each = ${taka(l.gross)}${l.tierDisc ? ` (−${taka(l.tierDisc)} bulk)` : ""}`), `Products (${r.pcs} pcs): ${taka(r.grossTotal)}`, ...(r.tierDisc + r.couponDisc ? [`Discount: −${taka(r.tierDisc + r.couponDisc)}`] : []), zone ? `Delivery (${zone.zone}): ${taka(r.delivery)}` : "Delivery: depends on the district (ask for it)", `Total: ${taka(r.total)}${zone ? "" : " + delivery"}`].join("\n");
+    return { items: r.lines.map((l) => ({ name: l.name, qty: l.qty, unitPrice: l.unitPrice, lineTotal: l.net })), subtotal: r.subtotal, delivery: zone ? r.delivery : null, total: r.total, issues: [...r.issues.map((i) => i.text), ...(found.invalid ? [`quantity: ${found.invalid}`] : []), ...(found.vague ? ["quantity not given: ask how many"] : []), ...(found.unknownCode ? [`${found.unknownCode}: not in this shop`] : [])], text, note: "Say these amounts exactly; never add them up yourself." };
+  });
+  res.json(out);
+}));
+
 /* ---------- the AI Gateway in OpenAI format, for n8n's AI nodes ---------- */
 router.get("/ai/v1/models", need(aiKey), (req, res) => res.json({ object: "list", data: Object.keys(TASKS).map((id) => ({ id, object: "model", owned_by: "marketingflow-gateway" })) }));
 router.post("/ai/v1/chat/completions", need(aiKey), async (req, res) => {

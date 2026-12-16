@@ -64,7 +64,7 @@ test("multi-turn order: ৳7,920 confirmed, details asked progressively, never t
   const first = flow.startedText(d, settings.zones, missing, lang);
   assert.match(first, /Medical Face Shield 10 ta: prottekti ৳792, mot ৳7,920/);
   assert.match(first, /Delivery charge: Dhakar moddhe ৳80, Dhakar ashepashe ৳100, Dhakar baire ৳130\./);
-  assert.match(first, /apnar nam, phone number, delivery thikana ar jela \(district\) diben please/);
+  assert.match(first, /apnar nam ar phone number diben please/, "at most two details per message (spec v3 §7)");
   assert.doesNotMatch(first, /kore dekha/);
   say(conv, "ai", first);
 

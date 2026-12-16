@@ -46,6 +46,9 @@ const time = require("../lib/time");
 const gateway = require("../ai/gateway");
 const recommend = require("./recommend");
 const flow = require("./orderFlow");
+const Qty = require("../lib/quantity");
+const quotes = require("./quoteEngine");
+const intentSpec = require("./intentSpec");
 const shortCache = require("../lib/shortCache");
 const { sha256 } = require("../lib/crypto");
 const { CATEGORIES: MAIN_CATEGORIES } = require("../data/productCategories");
@@ -303,7 +306,7 @@ Return JSON only: ${ANSWER_SHAPE}`;
   // Too big for the model's context: the same question, shorter (fewer products, shorter chat), then shortest
   if (tight !== 2 && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, tight ? 2 : 1);
   // 500 tokens: a 3-4 line reply plus the draft JSON. More only lets a confused answer ramble for 30 s before it is refused.
-  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 500, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => withoutNames(d.reply, k.products), cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...productPriceProblems(d?.reply, k.products), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
+  const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 500, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => withoutNames(d.reply, k.products), cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...productPriceProblems(d?.reply, k.products), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : []), ...(typeof d?.reply === "string" ? intentSpec.verify(d.reply, { channel: "inbox", customerText: latestText }).filter((x) => !x.startsWith("R2")) : [])]; } }).catch((e) => {
     if (tight !== 2 && TOO_LONG.test(e.message)) return null;
     throw e;
   });
@@ -360,7 +363,7 @@ function draftLine(products, item) {
   const v = p.variants.find((x) => x._id === String(item.variantId || "")) || (p.variants.length === 1 ? p.variants[0] : null);
   return {
     productId: p._id, variantId: v?._id || null, name: p.name, variantName: v && v.name !== "Default" ? v.name : "",
-    qty: Math.max(1, Math.min(99, parseInt(item.qty, 10) || 1)), price: priceOf(p, v), fullPrice: activeOffer(p) ? fullPriceOf(p, v) : null, available: p.alwaysAvailable ? 999 : v ? v.available : 0, variantCount: p.variants.length,
+    qty: Math.max(1, Math.min(9999, Number(item.qty) > 0 ? (p.unit === "kg" ? Math.round(Number(item.qty) * 1000) / 1000 : Math.round(Number(item.qty))) : 1)), price: priceOf(p, v), fullPrice: activeOffer(p) ? fullPriceOf(p, v) : null, available: p.alwaysAvailable ? 999 : v ? v.available : 0, variantCount: p.variants.length,
   };
 }
 
@@ -380,20 +383,26 @@ function updateDraft(conv, settings, products, input) {
   }
   if (d.address || d.district) {
     const zone = findZone(settings.zones, { address: d.address, district: d.district });
-    const subtotal = d.items.reduce((s, i) => s + i.price * i.qty, 0);
-    d.zone = { name: zone.zone, fee: zone.freeOver && subtotal >= zone.freeOver ? 0 : zone.fee };
+    d.zone = { name: zone.zone, fee: zone.fee, baseFee: zone.fee, freeOver: zone.freeOver || 0 };
     if (!d.district && zone.district) d.district = zone.district;
   }
+  // the shop's own tiers / coupons / advance (Organization.commerce.quote), kept with the draft so the sidebar, the cart
+  // and the summary card all work out the same quote; none set = none (quoteEngine.js)
+  const pricing = quotes.pricingOf(settings);
+  if (pricing.bulkTiers.length || Object.keys(pricing.coupons).length || pricing.advanceOver[1] || pricing.freeDeliveryMin) d.pricing = pricing; else delete d.pricing;
+  if (d.zone) d.zone.fee = quotes.quoteDraft(d, { quote: d.pricing }).delivery;
   d.version = (d.version || 0) + 1;
   conv.draft = d;
   conv.markModified("draft");
   return d;
 }
 
+// The draft's quote (services/quoteEngine.js): the chat reply, the summary card, the cart and the inbox sidebar all read
+// this one, so "Order in this chat" can never show other amounts than the chat
 function draftTotal(d) {
-  const subtotal = (d.items || []).reduce((s, i) => s + i.price * i.qty, 0);
-  const fee = d.zone?.fee || 0;
-  return { subtotal, fee, total: subtotal + fee };
+  const r = quotes.quoteDraft(d || {}, { quote: d?.pricing });
+  const discount = r.tierDisc + r.couponDisc;
+  return { gross: r.grossTotal, discount, subtotal: r.grossTotal, net: r.subtotal, fee: r.delivery, total: r.total, advance: r.advance, codDue: r.codDue, pcs: r.pcs, coupon: r.coupon, lines: r.lines.map((l) => ({ productId: l.key, qty: l.qty, gross: l.gross, tierPct: l.tierPct, net: l.net, effectiveUnit: l.effectiveUnit })) };
 }
 
 // What is still missing before the order can be placed
@@ -478,6 +487,7 @@ async function placeOrderFromDraft(org, conv, settings, by) {
     customerName: d.name, phone: d.phone, address: d.address, district: d.district,
     items: d.items.map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })),
     paymentMethod: "COD", source: "ai_chat", confirmed: by !== "AI", // AI orders wait until the shop calls the customer
+    ...(draftTotal(d).discount > 0 ? { discount: draftTotal(d).discount } : {}), // the shop's own tier / coupon, as quoted
     conversationId: conv._id, psid: conv.psid, idemKey: `chat:${conv._id}:v${d.version}`,
   }, by);
   conv.draft = { ...d, status: "placed", orderNo: order.orderNo };
@@ -577,7 +587,17 @@ function recentProductIds(conv) {
 const BOTH_TWO = /\b(?:both|duita(?:i|e)?|duitai|dutoi|duto ?i|duitoi)\b|দুটোই|দুইটাই|দুটিই|দুইটিই/i;
 // The one product a part of a message names: by name, else by its model code; a code on two listings (an old copy out
 // of stock) is the one that can be sold
+// A model code names one product before any word of a name does (spec v3 E20: "KS 32 Domestic Scale" is the KS 32,
+// a Kitchen Scale, even though "Domestic" is a word of the KS 59's name)
+function productByCode(all, text) {
+  const codes = PM.codesInText(Qty.banglaCodes(text));
+  if (!codes.size) return null;
+  const hits = all.filter((p) => [...PM.codesOf(p.name)].some((c) => codes.has(c)));
+  return hits.length === 1 ? hits[0] : null;
+}
 function productInPart(all, part) {
+  const byCode = productByCode(all, part);
+  if (byCode) return byCode;
   const said = normalizeText(part);
   const h = namedProducts(all, said);
   if (h.length === 1) return h[0];
@@ -588,7 +608,16 @@ function productInPart(all, part) {
   return coded.length === 1 ? coded[0].p : sellable.length === 1 ? sellable[0].p : null;
 }
 const SPLIT_ITEMS = /[,;\n]|\.\s|\s(?:and|ar|aar|r|o|plus|with|&|\+|এবং|আর|ও)\s/i;
+// The words that name a product in a message: its name, its Bangla name, the name without the brand ("KS 32 Kitchen
+// Scale" for "Beurer KS 32 Kitchen Scale"), so the quantity reader never takes "59" of "KS 59" for 59 pieces
+const productWords = (p) => { const n = String(p?.name || "").trim(), w = n.split(/\s+/); return [n, p?.nameBn, w.length > 2 ? w.slice(1).join(" ") : ""].filter(Boolean); };
+// How many of THIS product the text asks for ("10 Beurer KS 59", "10 of …", "10 x …", "KS 59 দশটা", "a dozen KS32"), or null.
+// Every product named in the text is taken out first, not only this one.
+function qtyFor(text, p, others = []) {
+  return Qty.quantityFor(text, { strip: [...productWords(p), ...others.flatMap(productWords)], unit: p?.unit === "kg" ? "kg" : "piece", pack: Number(p?.packSize) || 0 });
+}
 function severalProducts(all, conv, t, named) {
+  t = Qty.banglaCodes(t);
   const byId = new Map(all.map((p) => [String(p._id), p]));
   let list = named.length >= 2 ? named : [];
   // each part of the message names its own product by its code ("2 ta BS 55 ar 3 ta KS 59"): the whole message found one
@@ -605,15 +634,53 @@ function severalProducts(all, conv, t, named) {
   if (list.length < 2) return null;
   const each = flow.eachQuantityIn(t);
   const per = new Map();
+  // each product with the quantity written next to it: "10 Beurer KS 59 Domestic Scale and 15 KS 32 Kitchen Scale" is 10
+  // and 15 (a number without "ta / pcs" was no quantity, and both became 1 — the screenshot of 16 Dec)
   for (const part of parts) {
     if (!part.trim() || flow.eachQuantityIn(part)) continue;
-    const n = flow.quantityIn(part);
-    const hit = n ? productInPart(list, part) : null;
-    if (hit) per.set(String(hit._id), n);
+    const hit = productInPart(list, part);
+    const n = hit ? qtyFor(part, hit, list).qty : null;
+    if (hit && n) per.set(String(hit._id), n);
   }
   if (!(flow.wantsToOrder(t) || each || per.size)) return null;
   const one = !per.size ? flow.quantityIn(t) : null;
   return { list, qtyOf: (p) => per.get(String(p._id)) || each || one || 1 };
+}
+// Which items and how many a message asks for, by rules only (spec v3 Section 16 "Extraction", E01-E25). Used by the
+// tests and by n8n's calculate step; orderTurn does the same work step by step with the chat's state.
+//   -> { items: [{ productId, qty }], remove: [ids], invalid, vague, unknownCode, ref }
+function extractItems(all, text, { recent = [], cart = [], lastOrder = null } = {}) {
+  const t = Qty.banglaCodes(String(text || ""));
+  const out = { items: [], remove: [] };
+  if (/আগেরটা|আগেরটাই|ager ?ta|same as (?:last|before)|last order/i.test(t)) { out.ref = "last_order"; out.items = (lastOrder?.items || []).map((i) => ({ productId: String(i.productId), qty: i.qty })); return out; }
+  const named = (() => { const coded = productByCode(all, t); const n = namedProducts(all, normalizeText(t)); return coded && n.length <= 1 ? [coded] : n; })();
+  const change = Qty.cartChange(t, named.flatMap(productWords));
+  if (cart.length && change) {
+    const inCart = cart.filter((i) => named.some((p) => p._id === String(i.productId)));
+    const targets = inCart.length ? inCart : cart;
+    for (const i of cart) {
+      const q = targets.includes(i) ? Qty.applyChange(i.qty, change) : i.qty;
+      if (q > 0) out.items.push({ productId: String(i.productId), qty: q }); else out.remove.push(String(i.productId));
+    }
+    return out;
+  }
+  // "KS 32 ১০টা … না না ১২টা": the last value counts
+  if (change?.op === "set" && named.length === 1 && /না|নয়|\b(?:na|noy|not|no)\b/i.test(t)) { out.items.push({ productId: named[0]._id, qty: change.n }); return out; }
+  const each = flow.eachQuantityIn(t);
+  if (each && recent.length >= 2 && named.length < 2) { out.items = recent.map((id) => ({ productId: String(id), qty: each })); return out; }
+  const parts = t.split(SPLIT_ITEMS).filter((x) => x.trim());
+  for (const part of parts) {
+    const p = productInPart(all, part);
+    if (!p) { const code = [...PM.codesInText(part)][0]; if (code && !out.unknownCode) out.unknownCode = code; continue; }
+    const r = qtyFor(part, p, all);
+    if (r.invalid) { out.invalid = r.invalid; continue; }
+    if (Qty.vague(part)) { out.vague = true; out.items.push({ productId: p._id, qty: null }); continue; }
+    const same = out.items.find((i) => i.productId === p._id);
+    const q = r.qty ?? (each || 1);
+    if (same) same.qty += q; else out.items.push({ productId: p._id, qty: q }); // the same item twice: added up (E16)
+  }
+  if (!out.items.length && named.length === 1 && !out.invalid) { const r = qtyFor(t, named[0], all); if (r.invalid) out.invalid = r.invalid; else out.items.push({ productId: named[0]._id, qty: Qty.vague(t) ? null : r.qty ?? 1 }); }
+  return out;
 }
 async function orderTurn(org, settings, conv, words, d, history) {
   const t = String(words || "").trim();
@@ -621,7 +688,9 @@ async function orderTurn(org, settings, conv, words, d, history) {
   const placed = d.status === "placed", items = placed ? [] : d.items || [];
   const want = flow.wantsToOrder(t);
   const all = (await catalogue.onSale(org)).map(flow.plain);
-  let named = namedProducts(all, normalizeText(t));
+  let named = namedProducts(all, normalizeText(Qty.banglaCodes(t)));
+  const coded = productByCode(all, t);
+  if (coded && named.length <= 1 && named[0]?._id !== coded._id) named = [coded];
   if (!named.length && THIS_ONE.test(t) && (conv.lastProductIds || []).length === 1) named = all.filter((p) => p._id === String(conv.lastProductIds[0]));
   const qty = flow.quantityIn(t);
   // the option they tapped or wrote after "which option?" ("Blue", "M / Black"): exactly one option of that item
@@ -642,9 +711,31 @@ async function orderTurn(org, settings, conv, words, d, history) {
   // several products in one message: "I want both of them. 10 each." (the products the chat was just about), "2 ta BS 55
   // ar 3 ta KS 59", "I want both the KS 59 Domestic Scale and the BS 55 Mirror. 10 each."
   const several = severalProducts(all, conv, t, named);
+  // the quantity written next to the one product named ("10 Beurer KS 59 Domestic Scale", "KS 59 x10", "KS 59 দশটা")
+  const qtyNamed = named.length === 1 ? qtyFor(t, named[0], all.filter((p) => p._id !== named[0]._id && namedProducts([p], normalizeText(t)).length)).qty : null;
+  const qtyOne = qtyNamed ?? qty;
+  // A change to the cart already open (spec v3 16 + E15-E18): "আরও ৫টা যোগ করেন" adds 5, "৩টা কমিয়ে দেন" takes 3 off,
+  // "না না, ১০টা না ১২টা" sets 12, "দুইটাই ডাবল করে দেন" doubles both, "KS 59 বাদ দেন" takes that line out. The quote is
+  // worked out again in code.
+  const change = items.length && !placed && !several ? Qty.cartChange(t, named.flatMap(productWords)) : null;
+  if (change) {
+    const inCartNamed = items.filter((i) => named.some((p) => p._id === String(i.productId)));
+    const all2 = flow.BOTH.test(t) || /\b(?:all|sob|shob)\b|সব/i.test(t);
+    const targets = named.length ? inCartNamed : items.length === 1 || all2 ? items : [];
+    if (targets.length && (named.length === inCartNamed.length || !named.length)) {
+      const lang = flow.chatLanguage(conv, t, writtenIn);
+      const next = items.map((i) => (targets.includes(i) ? { productId: i.productId, variantId: i.variantId, qty: Qty.applyChange(i.qty, change) } : { productId: i.productId, variantId: i.variantId, qty: i.qty })).filter((i) => i.qty > 0);
+      if (!next.length) { await dropDraft(org, conv, d); await sendOrderText(org, conv, flow.cancelledText(d, lang), { intent: "cancel" }); return true; }
+      if (next.length < items.length) messenger.addMessage(conv, "system", `Removed from the order by the customer: ${targets.filter((x) => !next.some((n) => n.productId === x.productId)).map((x) => x.name).join(", ")}`);
+      const draft = updateDraft(conv, settings, all, { items: next });
+      if (next.length < items.length) { draft.items = draft.items.filter((i) => next.some((n) => n.productId === i.productId)); conv.markModified("draft"); }
+      await saveCart(org, conv, draft);
+      return askNext(org, conv, settings, all, draft, lang, { started: true });
+    }
+  }
   // the product they name after "which product?" (its quantity was kept)
   const picking = !items.length && d.pendingQty && named.length === 1;
-  if (!want && !picking && !several && !(items.length && named.length === 1 && qty)) return false;
+  if (!want && !picking && !several && !(items.length && named.length === 1 && qtyOne)) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
 
   if (!items.length && named.length !== 1 && !several) {
@@ -676,7 +767,7 @@ async function orderTurn(org, settings, conv, words, d, history) {
     return { productId: p._id, variantId: variant?._id || same?.variantId || null, qty: n || same?.qty || 1 };
   };
   const chosen = several ? several.list : [named[0]];
-  const lines = several ? several.list.map((p) => lineOf(p, several.qtyOf(p))) : [lineOf(named[0], qty || d.pendingQty)];
+  const lines = several ? several.list.map((p) => lineOf(p, several.qtyOf(p))) : [lineOf(named[0], qtyOne || d.pendingQty)];
   // the others stay when they add one ("aro", "also") or change one already in the cart ("KS 59 20 ta"): a cart of two
   // products lost the other one when the quantity of one changed
   const inCart = lines.every((l) => items.some((i) => i.productId === l.productId));
@@ -730,6 +821,11 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   const t = String(words || "").trim();
   if (!t) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
+  // "KS 59 বাদ দেন" / "KS 59 bad din" with more in the cart: only that line goes, not the whole order (spec v3 E17)
+  if ((d.items || []).length > 1 && /বাদ|\bbaa?d d|\bremove\b|\bdelete\b|lagbe na|লাগবে না|chai na|চাই না/i.test(t)) {
+    const inCart = namedProducts((await catalogue.onSale(org)).map(flow.plain), normalizeText(t)).filter((p) => d.items.some((i) => String(i.productId) === p._id));
+    if (inCart.length && inCart.length < d.items.length && (await orderTurn(org, settings, conv, t, d, null))) return true;
+  }
   if (flow.cancelsDraft(t)) {
     const again = flow.restarts(t) || flow.wantsToOrder(flow.afterCancel(t));
     await dropDraft(org, conv, d);
@@ -824,7 +920,10 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     conv.unread = (conv.unread || 0) + 1;
   }
   if (conv.status === "closed") conv.status = "open";
-  if (require("./crm").OPT_OUT.test(String(text || "").trim())) {
+  // Intent Spec v3: what the message is, by rules (no model, no tokens: works when the paid model is limited or off)
+  const spec = intentSpec.classify(ATTACHMENT_ONLY.test(String(text || "").trim()) ? "" : String(text || ""), { channel: "inbox" });
+  const lane = intentSpec.decide(spec);
+  if (require("./crm").OPT_OUT.test(String(text || "").trim()) || lane === "opt_out") {
     await lead; // the consent belongs to the customer record
     const address = conv.channel === "WhatsApp" ? conv.psid.replace(/^wa_/, "+") : conv.draft?.phone || conv.psid;
     await require("./crm").setConsent(org, { customerId: conv.customerId, address, channel: "all", granted: false, source: conv.channel, basis: "customer wrote stop" });
@@ -893,6 +992,24 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     return;
   }
   if (HUMAN_WORDS.test(text) && !POLICY_QUESTION(text)) return handToHuman(org, conv, `Customer said: "${text.slice(0, 80)}"`, settings.ai.handoffMessage);
+  // The lanes the spec decides without a model (§8 mandatory hand-off, R5, §15 out of scope): a legal threat or a health /
+  // safety problem goes to a person as urgent; a refund, a double charge, a wrong / damaged item to a person; an "OTP" call
+  // gets the safety warning; "today's match score?" a polite redirect. A policy QUESTION ("refund policy ki?") is answered.
+  if (lane && ownWords.trim() && !POLICY_QUESTION(ownWords)) {
+    const lang = flow.chatLanguage(conv, ownWords, writtenIn);
+    const own = (key) => intentSpec.LANE_TEXT[key][lang] || intentSpec.LANE_TEXT[key].bn;
+    const why = `${spec.intents.map((i) => i.id).join(" + ")}${spec.sentiment !== "neutral" ? ` (${spec.sentiment})` : ""}: "${ownWords.slice(0, 80)}"`;
+    if (lane === "handoff_urgent") { conv.priority = "urgent"; return handToHuman(org, conv, `URGENT ${why}`, settings.ai.handoffMessage || own("handoff_urgent")); }
+    if (lane === "handoff") return handToHuman(org, conv, why, settings.ai.handoffMessage || own("handoff"));
+    if (lane === "safety") { messenger.addMessage(conv, "system", "⚠️ Possible OTP / PIN scam reported by the customer."); return handToHuman(org, conv, `Security ${why}`, own("safety")); }
+    if (lane === "out_of_scope" && !(d.items || []).length) {
+      gateway.ruleAnswer(org, "support.reply");
+      const m = await messenger.reply(org, conv, "ai", own("out_of_scope"));
+      m.meta = { via: "rules", intent: "out_of_scope", confidence: 90 };
+      conv.slaDueAt = null;
+      return;
+    }
+  }
   // The customer came from an ad (in the last day): find the product it shows, so "Price?" gets a real answer
   const ad = conv.adContext;
   const adFresh = ad && !ad.used && Date.now() - new Date(ad.at).getTime() < 24 * 3600e3;
@@ -1260,8 +1377,11 @@ function romanOf(said) {
   return out.length ? ` ${out.join(" ")} ` : "";
 }
 const NAME_FILLER = new Set("set new pcs piece pieces the and with for of in by men women kids baby full half".split(" "));
+// three-letter words that never tell one product from another ("mug", "cap", "bag" do)
+const SHORT_FILLER = new Set("the and for set new pcs box kit top one two big men man kid all any pro max usb led oil red tan".split(" "));
 function namedProducts(all, said) {
-  const names = (p) => [p.name, p.nameBn].filter(Boolean).map(normalizeText).filter((n) => n.trim().length > 2);
+  // a short Bangla name ("মগ", "ডিম") counts as a whole word; a short English one ("TV") would match too much
+  const names = (p) => [p.name, p.nameBn].filter(Boolean).map(normalizeText).filter((n) => n.trim().length > 2 || (/[\u0980-\u09FF]/.test(n) && n.trim().length > 1));
   const full = all.filter((p) => names(p).some((n) => said.includes(n)));
   if (full.length) return full;
   const both = said + romanOf(said);
@@ -1269,7 +1389,7 @@ function namedProducts(all, said) {
   if (roman.length) return roman;
   // a word of a name that no other product's name has ("jamdani", "tangail", "frock")
   const owners = new Map();
-  for (const p of all) for (const w of new Set(names(p).join(" ").trim().split(/\s+/))) if (w.length > 3 && !NAME_FILLER.has(w)) owners.set(w, (owners.get(w) || 0) + 1);
+  for (const p of all) for (const w of new Set(names(p).join(" ").trim().split(/\s+/))) if ((w.length > 3 || (/[\u0980-\u09FF]/.test(w) && w.length > 2) || (/^[a-z]{3}$/.test(w) && !SHORT_FILLER.has(w))) && !NAME_FILLER.has(w)) owners.set(w, (owners.get(w) || 0) + 1);
   const hit = all.filter((p) => names(p).join(" ").trim().split(/\s+/).some((w) => owners.get(w) === 1 && both.includes(` ${w} `)));
   if (hit.length === 1) return hit;
   // a model code written another way ("BY40", "by-40", "hs30" for "HS 30 Hair Straightener"): that product, when only it
@@ -1682,7 +1802,7 @@ async function checkAndSend(org, conv, aiText, question) {
   if (!d || typeof d !== "object" || (typeof d.reply !== "string" && !d.needsHuman)) { await answerNow(org, conv, question); return { sent: true, by: "backend", reason: "the agent's text was not in the agreed format" }; }
   const reply = String(d.reply || "").trim().slice(0, 1500);
   const given = `${facts.text}\n${found.facts.map((f) => f.text).join("\n")}`;
-  const bad = !reply ? (d.needsHuman ? [] : ["empty"]) : groundingProblems({ reply }, given, `${given}\n${question}`);
+  const bad = !reply ? (d.needsHuman ? [] : ["empty"]) : [...groundingProblems({ reply }, given, `${given}\n${question}`), ...intentSpec.verify(reply, { channel: "inbox", customerText: question }).filter((x) => !x.startsWith("R2"))];
   if (d?.needsHuman || bad.length) { await handToHuman(org, conv, bad.length ? `Answer rejected: ${bad.join("; ")}` : "The AI asked for a person", settings.ai.handoffMessage); return { sent: false, reason: bad.join("; ") || "handoff" }; }
   const m = await messenger.reply(org, conv, "ai", reply);
   m.meta = { via: "n8n agent", sources: found.facts.slice(0, 3).map((f) => f.id) };
@@ -1890,4 +2010,4 @@ async function suggestReply(org, conv) {
 }
 
 module.exports = { _test: { orderTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer,
-  photoTurn, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };
+  photoTurn, severalProducts, qtyFor, productWords, extractItems, productByCode, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };
