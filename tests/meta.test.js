@@ -652,6 +652,35 @@ test("comment \"Price koto?\": answered right under the comment with the product
   } finally { await dropShop2(); }
 });
 
+test("chat: two products asked about, then \"I want both of them. 10 each.\": both lines in the order, the cart and the summary, totals by code", { timeout: 120000 }, async () => {
+  const s = await chatShop();
+  try {
+    await runTenant(shop2, async () => {
+      const mk = (name, price) => M.Product.create({ organizationId: shop2, name, price, mainCategory: "Health & Wellness", variants: [{ name: "Default", sku: `${name}-${shop2}`, onHand: 100, available: 100 }] });
+      await mk("BS 55 Illuminated Cosmetic Mirror", 2286);
+      await mk("KS 59 Domestic Scale", 4572);
+      const conv = new M.Conversation({ organizationId: shop2, psid: `psid${Date.now()}`, channel: "Messenger", pageId: s.page.accountId, customerName: "Ahnaf", lastCustomerAt: new Date(),
+        draft: { items: [], status: "collecting", version: 1, name: "Ahnaf", phone: "01725315443", address: "House 5, Road 3, Mirpur 10, Dhaka", district: "Dhaka" } });
+      await conv.save();
+      const a = await say(conv, "How much is the BS 55 Illuminated Cosmetic Mirror?");
+      assert.match(a.join(" | "), /৳2,286/);
+      const b = await say(conv, "And the KS 59 Domestic Scale price?");
+      assert.match(b.join(" | "), /৳4,572/);
+      const saved = await M.Conversation.findById(conv._id).lean();
+      assert.equal(saved.recentProductIds.length >= 2, true, JSON.stringify(saved.recentProductIds));
+      const c = await say(conv, "I want both of them. 10 each.");
+      const card = c.find((x) => /^🧾/u.test(x)) || "";
+      assert.match(card, /KS 59 Domestic Scale × 10 = ৳45,720/, c.join(" | "));
+      assert.match(card, /BS 55 Illuminated Cosmetic Mirror × 10 = ৳22,860/);
+      assert.match(card, /\(20 pcs\): ৳68,580/);
+      const after = await M.Conversation.findById(conv._id).lean();
+      assert.deepEqual(after.draft.items.map((i) => `${i.name} × ${i.qty}`).sort(), ["BS 55 Illuminated Cosmetic Mirror × 10", "KS 59 Domestic Scale × 10"]);
+      const cart = await M.Cart.findOne({ organizationId: shop2, conversationId: conv._id, status: "open" }).lean();
+      assert.equal(cart.subtotal, 68580, "the cart has both lines too");
+    });
+  } finally { await dropShop2(); }
+});
+
 test("comment \"inbox e order korbo\": one private reply (shop setting on); an order the customer is building in Messenger stays as it is", { timeout: 60000 }, async () => {
   const s = await chatShop();
   try {

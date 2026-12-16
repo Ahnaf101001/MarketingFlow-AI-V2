@@ -15,7 +15,12 @@ const ORDER_WORDS = /\b(?:order|odr|ordar|oder|nibo|nebo|nite chai|niteci|kinbo|
 const NEED_WORDS = /\blagbe\b|লাগবে/i;
 // About an order that exists or how ordering works: not a new order ("amar order kothay?", "how do I order?")
 const NOT_NEW_ORDER = /\b(?:my order|amar order|order (?:status|kothay|kothai|kobe|ta kothay|cancel)|track(?:ing)?|cancel|kivabe|kibhabe|how (?:to|do|can|long)|koto din|kotodin|kobe pabo|delivery time|minimum)\b|কিভাবে|কীভাবে|কবে পাব|কত দিন|আমার অর্ডার|বাতিল|ক্যানসেল/i;
-const wantsToOrder = (t) => { const s = String(t || ""); return (ORDER_WORDS.test(s) || (NEED_WORDS.test(s) && quantityIn(s) !== null)) && !NOT_NEW_ORDER.test(s); };
+// "I want / I need / I'll take / give me": an order only with a quantity or "both / all of them" ("I want both of them. 10
+// each."), never alone ("I want to know the price")
+const WANT_WORDS = /\bi(?:'d| would)? (?:want|need|like)\b|\bi(?:'ll| will) take\b|\b(?:give|send) me\b/i;
+// "both of them", "duitai", "দুটোই", "all of them", "shobgula": every product the chat was just about
+const BOTH = /\b(?:both|all of (?:them|these|those)|all (?:these|those|three|3)|duita(?:i|e)?|duitai|dutoi|duto ?i|duitoi|sob ?gula|shob ?gula|sobgulo|shobgulo)\b|দুটোই|দুইটাই|দুটিই|দুইটিই|সবগুলো|সবগুলোই|সবকটা/i;
+const wantsToOrder = (t) => { const s = String(t || ""); return (ORDER_WORDS.test(s) || ((NEED_WORDS.test(s) || WANT_WORDS.test(s)) && (quantityIn(s) !== null || BOTH.test(s)))) && !NOT_NEW_ORDER.test(s); };
 // "o", "aro", "also", "সাথে": one more product, not another instead
 const ADDS = /\b(?:aro|also|plus|sathe|shathe|soho|with)\b|আরও|আরো|সাথে|সহ/i;
 
@@ -31,7 +36,7 @@ const ONE_AFTER = new Set(["piece", "pieces", "pcs", "pc", "unit", "units", "ite
 const ONE_IS_COUNT = (words, i) => words.length === 1 || ONE_BEFORE.has(words[i - 1]) || ONE_AFTER.has(words[i + 1]);
 function quantityIn(text) {
   const t = enDigits(text);
-  const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:ta|ti|to|pcs?|piece|pieces|pis|units?|টা|টি|পিস|খানা)(?![a-z])/i) || t.match(/\b(?:qty|quantity|x)\s*:?\s*(\d{1,3})\b/i);
+  const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:ta|ti|to|pcs?|piece|pieces|pis|units?|each|kore|টা|টি|পিস|খানা|করে)(?![a-z])/i) || t.match(/\b(?:qty|quantity|x)\s*:?\s*(\d{1,3})\b/i) || t.match(/\b(?:each|prottekta|prottek ?ta|protita)\s*(\d{1,3})\b/i);
   if (m) { const n = parseInt(m[1], 10); return n >= 1 && n <= 999 ? n : null; }
   const words = normalizeText(text).split(" ").filter(Boolean);
   for (const [i, w] of words.entries()) {
@@ -43,6 +48,15 @@ function quantityIn(text) {
     return n;
   }
   return null;
+}
+
+// "10 each", "5 ta kore", "প্রতিটি ১০টি", "each 10": one quantity for every product in the message, or null
+function eachQuantityIn(text) {
+  const t = enDigits(text);
+  const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:(?:ta|ti|pcs?|pieces?|units?|টা|টি|পিস)\s*)?(?:each|of each|kore|korey|করে)(?![a-z])/i) || t.match(/\b(?:each|prottekta|prottek ?ta|protita|protiti)\s*(\d{1,3})\b/i) || t.match(/(?:প্রতিটি|প্রত্যেকটি|প্রতিটা)\s*(\d{1,3})/);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return n >= 1 && n <= 999 ? n : null;
 }
 
 // The details a customer wrote: a valid phone, a district (from any place name), a labelled name or address
@@ -169,7 +183,9 @@ function summaryText(d, total, lang) {
     banglish: ["🧾 Order summary", "Product er dam", `Delivery (${d.zone?.name || "-"})`, "Mot (cash on delivery)", 'Sob thik thakle "Confirm" likhun ba nicher button e chapun.'],
     en: ["🧾 Order summary", "Products", `Delivery (${d.zone?.name || "-"})`, "Total (cash on delivery)", 'If everything is right, write "Confirm" or tap the button below.'],
   }[lang];
-  return [L[0], ...lines, "", `${L[1]}: ${taka(total.subtotal)}`, `${L[2]}: ${taka(total.fee)}`, `${L[3]}: ${taka(total.total)}`, "", ...who, "", L[4]].join("\n");
+  const pcs = (d.items || []).reduce((n, i) => n + (Number(i.qty) || 0), 0);
+  const count = (d.items || []).length > 1 || pcs > 1 ? ` (${{ en: `${pcs} pcs`, banglish: `${pcs} ta`, bn: `${pcs}টি` }[lang]})` : "";
+  return [L[0], ...lines, "", `${L[1]}${count}: ${taka(total.subtotal)}`, `${L[2]}: ${taka(total.fee)}`, `${L[3]}: ${taka(total.total)}`, "", ...who, "", L[4]].join("\n");
 }
 const summaryLead = (lang) => ({ en: "Here is your order summary 👇", banglish: "Apnar order er summary niche dilam 👇", bn: "অর্ডারের সামারি নিচে দিলাম 👇" }[lng(lang)]);
 
@@ -266,4 +282,4 @@ function politeAddress(text, conv, current = "") {
     .replace(/ +([!?.,।])/g, "$1").replace(/([!?.,।])\1+/g, "$1").replace(/^[ ,]+/gm, "").replace(/ {2,}/g, " ");
 }
 
-module.exports = { cancelsDraft, afterCancel, restarts, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, quantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };
+module.exports = { cancelsDraft, afterCancel, restarts, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, BOTH, quantityIn, eachQuantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };

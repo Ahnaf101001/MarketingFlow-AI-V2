@@ -56,6 +56,7 @@ const conversationSchema = new Schema(
     lastOrderNo: { type: String, default: null },
     adContext: { type: Mixed, default: undefined }, // the Facebook / Instagram ad the customer came from: { adId, title, photoUrl, postId, at, used }
     lastProductIds: { type: [String], default: undefined }, // products this chat is about (shared post, photo, AI reply): "ছবি দেন" sends these
+    recentProductIds: { type: [String], default: undefined }, // the products the chat was about before, newest first ("I want both of them")
     // DIT-AISA-SRS-001 FR-M17-02: a human takeover adds 1 (atomic $inc in src/aisa/generation.js). An AI run remembers the number it
     // started with and sends or commits nothing when it changed meanwhile (AC-M17-01). Unset reads as 0.
     // No default on purpose: a default would be written back by every later save of an older copy and undo a takeover's $inc.
@@ -72,6 +73,14 @@ conversationSchema.index({ organizationId: 1, status: 1 });
 // only what is different. The rows are written after the chat itself: when that fails, the next save does it.
 const COPY = ["from", "text", "at", "mid", "error", "image", "buttons", "meta", "reviewed"];
 const sign = (m) => JSON.stringify([m.text, m.mid, m.error, m.image, m.meta, m.reviewed]);
+// Each time the chat turns to ONE product (a photo, a question, an order), it is kept at the front of recentProductIds:
+// "I want both of them. 10 each." after a BS 55 photo and a KS 59 photo is those two
+conversationSchema.pre("save", function rememberProducts() {
+  if (!this.isModified("lastProductIds")) return;
+  const now = (this.lastProductIds || []).map(String);
+  if (now.length !== 1) return;
+  this.recentProductIds = [...new Set([...now, ...(this.recentProductIds || []).map(String)])].slice(0, 6);
+});
 conversationSchema.post("init", function remember() { this.$locals.known = new Map((this.messages || []).map((m) => [m.id, sign(m)])); });
 conversationSchema.post("save", async function copyMessages() {
   if (!this.messages) return; // loaded without them

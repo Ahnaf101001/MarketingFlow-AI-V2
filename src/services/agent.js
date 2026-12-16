@@ -177,7 +177,7 @@ async function knowledgeFor(org, settings, recentText, draft, focusIds = [], tig
   // Send the 40 products that best match the chat (and everything already in the draft)
   const words = normalizeText(recentText).split(" ").filter((w) => w.length > 1);
   const inDraft = new Set([...(draft?.items || []).map((i) => i.productId), ...(focusIds || []).map(String)]); // always sent
-  const limit = tight ? 15 : 40;
+  const limit = tight === 2 ? 6 : tight ? 15 : 40;
   // When every product fits, they keep one fixed order: the start of the request is then the same for every chat of
   // this shop, and the model server reuses what it already read (the first word comes seconds sooner)
   const scored = all
@@ -197,7 +197,7 @@ async function knowledgeFor(org, settings, recentText, draft, focusIds = [], tig
     policyLine(settings),
     `PRODUCTS (productId | name | options as variantId=name price stock | details written by the shop). Products with "options (summary)" are shown short: once the customer picks one, its full option list comes with the next message; to order it now, ask which option they want:\n${productLines(ranked, full, tight, await time.tzOf(org)) || "(no products yet)"}`,
     // after the products: the sections chosen for this question differ from chat to chat
-    settings.ai.knowledge ? `BUSINESS INFO / POLICIES / FAQ:\n${relevantKnowledge(settings.ai.knowledge, recentText, tight ? 1000 : 2500)}` : "",
+    settings.ai.knowledge ? `BUSINESS INFO / POLICIES / FAQ:\n${relevantKnowledge(settings.ai.knowledge, recentText, tight === 2 ? 500 : tight ? 1000 : 2500)}` : "",
   ].filter(Boolean).join("\n\n");
   return { text, products: all };
 }
@@ -242,14 +242,16 @@ const BANGLISH_STYLE = `BANGLISH STYLE: write the way a polite Bangladeshi shop 
 "Order confirm korte apnar nam ar phone number ta diben please."`;
 
 // About how many tokens a text is (Bangla takes more tokens per letter than English)
-const tokensOf = (s) => Math.ceil(String(s).replace(/[^\x00-\x7F]/g, "").length / 4 + String(s).replace(/[\x00-\x7F]/g, "").length / 1.6);
+// ids, prices and Banglish cost more than English prose: ~3 characters a token (4 let a 6,439-token request through)
+const tokensOf = (s) => Math.ceil(String(s).replace(/[^\x00-\x7F]/g, "").length / 3 + String(s).replace(/[\x00-\x7F]/g, "").length / 1.3);
+const TOO_LONG = /too large|reduce your message|context length|context size|maximum context|exceeds the available context/i;
 const PROMPT_TOKENS = Number(process.env.AI_PROMPT_TOKENS) || 4200; // the model's context, minus the answer
 
 async function askAgent(org, settings, conv, latestText, history = { orders: [], known: null }, introSent = false, tight = false) {
   const photoNote = (m) => m.from === "system" && /^📷 AI saw:/.test(m.text || "");
   const recent = conv.messages.filter((m) => m.from === "customer" || photoNote(m)).slice(-6).map((m) => m.text).join(" ");
   const k = await knowledgeFor(org, settings, `${recent} ${latestText}`, conv.draft, conv.lastProductIds, tight);
-  const chat = conv.messages.slice(tight ? -8 : -16).filter((m) => (m.from !== "system" && !isIntro(m)) || photoNote(m))
+  const chat = conv.messages.slice(tight === 2 ? -4 : tight ? -8 : -16).filter((m) => (m.from !== "system" && !isIntro(m)) || photoNote(m))
     .map((m) => (photoNote(m) ? `(THE CUSTOMER'S PHOTO SHOWED: ${m.text.replace(/^📷 AI saw:\s*/, "")})` : `${m.from === "customer" ? "CUSTOMER" : m.from === "agent" ? "SHOP STAFF" : "YOU"}: ${m.text}`)).join("\n");
   const about = (conv.lastProductIds || []).map((id) => k.products.find((p) => p._id === String(id))).filter(Boolean);
   const d = conv.draft || {};
@@ -298,14 +300,14 @@ Return JSON only: ${ANSWER_SHAPE}`;
   const suggestions = picks && (picks.matches.length || picks.crossSell.length || picks.upsell.length) ? `SUGGESTIONS (chosen by rules, in stock): ${[...new Set([...picks.crossSell, ...picks.matches, ...picks.upsell].map(line))].slice(0, 6).join("; ")}` : "";
   const facts = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org))].join("\n"); // what an answer may be based on
   const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHANNEL: ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}${introSent ? ". This is your first answer in this chat: do not introduce yourself, answer the question directly (a short salam back is fine if they gave one)" : ""}`, `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`, replyLanguage(latestText)].filter(Boolean).join("\n\n");
-  // Too big for the AI plan's limit: the same question, shorter (fewer products, shorter chat)
-  if (!tight && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, true);
+  // Too big for the model's context: the same question, shorter (fewer products, shorter chat), then shortest
+  if (tight !== 2 && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, tight ? 2 : 1);
   // 500 tokens: a 3-4 line reply plus the draft JSON. More only lets a confused answer ramble for 30 s before it is refused.
   const answer = await askAI({ task: "support.reply", org, system, user, temperature: 0.3, maxTokens: 500, language: /^\[/.test(latestText) ? "any" : V.detectLanguage(latestText), checkText: (d) => withoutNames(d.reply, k.products), cacheTags: ["products", "support", "knowledge"], noCache: !!conv.messages?.length && /^sim_/.test(conv.psid), validate: (d) => { if (typeof d?.reply === "string") { const r = V.inject(d.reply, factValues(settings, k.products)); d.reply = V.liveNumbers(r.text, liveNumbersOf(k.products)).text; if (r.missing.length) return [`unknown value: ${r.missing.join(", ")}`]; } return [...groundingProblems(d, `${user}\n${system}`), ...productPriceProblems(d?.reply, k.products), ...(typeof d?.reply === "string" ? V.unsupported(d.reply, `${facts}\n${latestText}`) : []), ...(/AI সহকারী|AI assistant/i.test(d?.reply || "") && String(d.reply).length < 160 ? ["don't greet or introduce yourself: answer the customer's question"] : [])]; } }).catch((e) => {
-    if (!tight && /too large|reduce your message|context length|maximum context/i.test(e.message)) return null;
+    if (tight !== 2 && TOO_LONG.test(e.message)) return null;
     throw e;
   });
-  if (!answer) return askAgent(org, settings, conv, latestText, history, introSent, true);
+  if (!answer) return askAgent(org, settings, conv, latestText, history, introSent, tight ? 2 : 1);
   // the sources of the answer, for the shop (never shown to the customer)
   answer.sourceIds = [].concat(answer.sources || []).map((n) => found.facts[Number(n) - 1]?.id).filter(Boolean);
   if (found.conflict && answer.intent === "question" && !answer.sourceIds.length) Object.assign(answer, { needsHuman: true, handoffReason: "two approved facts contradict each other" });
@@ -562,6 +564,57 @@ async function askNext(org, conv, settings, products, draft, lang, { started = f
 //   - "Ami 10 ta Medical Face Shield order korte chai" -> that item, its price × quantity, the delivery fees, the details
 //   - "Ami 10 ta product order korte chai" again while the draft has it -> what is still missing, in other words
 // Anything else (an address, a question in the middle of an order) goes to the model, and its answer is checked below.
+// The products this chat was about, newest first: the one it is about now, then the ones before (kept by the
+// Conversation model each time the chat turns to one product)
+function recentProductIds(conv) {
+  const now = (conv.lastProductIds || []).length === 1 ? conv.lastProductIds : [];
+  return [...new Set([...now, ...(conv.recentProductIds || [])].map(String))];
+}
+// Several products in one message, with a quantity for each, or null:
+//   - two or more named ("2 ta BS 55 ar 3 ta KS 59", "both the KS 59 Domestic Scale and the BS 55 Mirror")
+//   - "both of them" / "duitai" / "all of them": the products the chat was just about (both = exactly the last two)
+// Quantities: per product when written next to it, else "10 each" / "5 ta kore" for all, else one quantity for all
+const BOTH_TWO = /\b(?:both|duita(?:i|e)?|duitai|dutoi|duto ?i|duitoi)\b|দুটোই|দুইটাই|দুটিই|দুইটিই/i;
+// The one product a part of a message names: by name, else by its model code; a code on two listings (an old copy out
+// of stock) is the one that can be sold
+function productInPart(all, part) {
+  const said = normalizeText(part);
+  const h = namedProducts(all, said);
+  if (h.length === 1) return h[0];
+  if (h.length) return null;
+  const r = PM.resolve(said, all, { max: 5 });
+  const coded = (r.candidates || []).filter((c) => c.code && c.score >= (r.candidates[0]?.score || 0) - 0.01);
+  const sellable = coded.filter((c) => c.p.alwaysAvailable || (c.p.variants || []).some((v) => (v.available ?? 0) > 0));
+  return coded.length === 1 ? coded[0].p : sellable.length === 1 ? sellable[0].p : null;
+}
+const SPLIT_ITEMS = /[,;\n]|\.\s|\s(?:and|ar|aar|r|o|plus|with|&|\+|এবং|আর|ও)\s/i;
+function severalProducts(all, conv, t, named) {
+  const byId = new Map(all.map((p) => [String(p._id), p]));
+  let list = named.length >= 2 ? named : [];
+  // each part of the message names its own product by its code ("2 ta BS 55 ar 3 ta KS 59"): the whole message found one
+  const parts = t.split(SPLIT_ITEMS).filter((x) => x.trim());
+  if (!list.length && parts.length > 1) {
+    const hits = parts.map((x) => productInPart(all, x)).filter(Boolean);
+    if (new Set(hits.map((h) => String(h._id))).size >= 2) list = hits;
+  }
+  if (!list.length && flow.BOTH.test(t)) {
+    const recent = recentProductIds(conv).map((id) => byId.get(id)).filter(Boolean);
+    list = BOTH_TWO.test(t) ? (recent.length >= 2 ? recent.slice(0, 2) : []) : recent.slice(0, 5);
+  }
+  list = [...new Map(list.map((p) => [String(p._id), p])).values()];
+  if (list.length < 2) return null;
+  const each = flow.eachQuantityIn(t);
+  const per = new Map();
+  for (const part of parts) {
+    if (!part.trim() || flow.eachQuantityIn(part)) continue;
+    const n = flow.quantityIn(part);
+    const hit = n ? productInPart(list, part) : null;
+    if (hit) per.set(String(hit._id), n);
+  }
+  if (!(flow.wantsToOrder(t) || each || per.size)) return null;
+  const one = !per.size ? flow.quantityIn(t) : null;
+  return { list, qtyOf: (p) => per.get(String(p._id)) || each || one || 1 };
+}
 async function orderTurn(org, settings, conv, words, d, history) {
   const t = String(words || "").trim();
   if (!t || t.length > 300) return false;
@@ -586,12 +639,15 @@ async function orderTurn(org, settings, conv, words, d, history) {
       return askNext(org, conv, settings, all, draft, lang, { started: true });
     }
   }
+  // several products in one message: "I want both of them. 10 each." (the products the chat was just about), "2 ta BS 55
+  // ar 3 ta KS 59", "I want both the KS 59 Domestic Scale and the BS 55 Mirror. 10 each."
+  const several = severalProducts(all, conv, t, named);
   // the product they name after "which product?" (its quantity was kept)
   const picking = !items.length && d.pendingQty && named.length === 1;
-  if (!want && !picking && !(items.length && named.length === 1 && qty)) return false;
+  if (!want && !picking && !several && !(items.length && named.length === 1 && qty)) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
 
-  if (!items.length && named.length !== 1) {
+  if (!items.length && named.length !== 1 && !several) {
     const choices = named.length > 1 ? named : all;
     conv.draft = { ...(placed ? { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version } : d), items: [], status: "collecting", pendingQty: qty || d.pendingQty || null };
     conv.markModified("draft");
@@ -599,7 +655,7 @@ async function orderTurn(org, settings, conv, words, d, history) {
     if (named.length > 1) conv.lastProductIds = named.map((p) => p._id);
     return true;
   }
-  if (items.length && !named.length) {
+  if (items.length && !named.length && !several) {
     // the quantity of the one item changes ("na, 5 ta dibo"), or they only said again that they want to order
     if (qty && items.length === 1 && qty !== items[0].qty) {
       const draft = updateDraft(conv, settings, all, { items: [{ productId: items[0].productId, variantId: items[0].variantId, qty }] });
@@ -609,24 +665,33 @@ async function orderTurn(org, settings, conv, words, d, history) {
     return askNext(org, conv, settings, all, conv.draft, lang, { remind: true });
   }
 
-  // one product named: that item (another one when they say "aro / also / sathe"), the quantity they wrote or kept
-  const p = named[0];
+  // one product named: that item (another one when they say "aro / also / sathe"), the quantity they wrote or kept.
+  // Several: every one of them, each with its own quantity ("10 each" for all). Prices × quantities and the total are
+  // worked out in code from the database (FR-COM-PAY-02), never by the model.
   const colour = askedColour(normalizeText(t)), size = askedSize(t);
-  const fits = p.variants.filter((v) => (!colour || colour.words.some((w) => normalizeText(v.name).includes(w))) && (!size || ` ${normalizeText(v.name)} `.includes(` ${String(size).toLowerCase()} `)));
-  const variant = p.variants.length === 1 ? p.variants[0] : fits.length === 1 && (colour || size) ? fits[0] : null;
-  const same = items.find((i) => i.productId === p._id);
-  const line = { productId: p._id, variantId: variant?._id || same?.variantId || null, qty: qty || d.pendingQty || same?.qty || 1 };
-  const keep = items.length && flow.ADDS.test(t) ? items.filter((i) => i.productId !== p._id).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })) : [];
+  const lineOf = (p, n) => {
+    const fits = p.variants.filter((v) => (!colour || colour.words.some((w) => normalizeText(v.name).includes(w))) && (!size || ` ${normalizeText(v.name)} `.includes(` ${String(size).toLowerCase()} `)));
+    const variant = p.variants.length === 1 ? p.variants[0] : fits.length === 1 && (colour || size) ? fits[0] : null;
+    const same = items.find((i) => i.productId === p._id);
+    return { productId: p._id, variantId: variant?._id || same?.variantId || null, qty: n || same?.qty || 1 };
+  };
+  const chosen = several ? several.list : [named[0]];
+  const lines = several ? several.list.map((p) => lineOf(p, several.qtyOf(p))) : [lineOf(named[0], qty || d.pendingQty)];
+  // the others stay when they add one ("aro", "also") or change one already in the cart ("KS 59 20 ta"): a cart of two
+  // products lost the other one when the quantity of one changed
+  const inCart = lines.every((l) => items.some((i) => i.productId === l.productId));
+  const keep = items.length && (flow.ADDS.test(t) || inCart) ? items.filter((i) => !lines.some((l) => l.productId === i.productId)).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })) : [];
+  const merged = inCart && !flow.ADDS.test(t) ? items.map((i) => lines.find((l) => l.productId === i.productId) || keep.find((k) => k.productId === i.productId)).filter(Boolean) : [...keep, ...lines];
   if (placed) conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" };
   const names = all.flatMap((x) => [x.name, x.nameBn]);
-  let draft = updateDraft(conv, settings, all, { items: [...keep, line], ...flow.detailsIn(t, names) });
+  let draft = updateDraft(conv, settings, all, { items: merged, ...flow.detailsIn(t, names) });
   delete draft.pendingQty;
   history = history || (await customerHistory(org, conv));
   if (history.known &&(!draft.name || !draft.phone || !draft.address)) {
     const k = history.known;
     draft = updateDraft(conv, settings, all, { name: draft.name || k.name, phone: draft.phone || k.phone, address: draft.address || k.address, district: draft.district || k.district });
   }
-  conv.lastProductIds = [p._id];
+  conv.lastProductIds = chosen.map((p) => p._id);
   await saveCart(org, conv, draft);
   const regulated = await taxonomy.orderBlocks(org, draft.items.map((i) => i.productId), draft.phone || "").catch(() => []);
   if (regulated.length) { await handToHuman(org, conv, `Regulated product: ${regulated.map((r) => r.name).join(", ")}`, settings.ai.handoffMessage); return true; }
@@ -676,7 +741,7 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
     return true;
   }
   // a new order while one waits for Confirm: the rules take it (that product instead, or the same one again)
-  if (d.status === "awaiting_confirm" && !adFresh && flow.wantsToOrder(t) && (await orderTurn(org, settings, conv, t, d, null))) return true;
+  if (d.status === "awaiting_confirm" && !adFresh && (flow.wantsToOrder(t) || flow.quantityIn(t) !== null || flow.BOTH.test(t)) && !flow.detailsIn(t).phone && (await orderTurn(org, settings, conv, t, d, null))) return true;
   // the details for the order ("Amar nam …, phone 017…, thikana: …"): kept by rules, then what comes next. The model took
   // 18 s for this and then asked the open option again without a word about the details.
   if (d.status === "collecting" && !/[?？]/.test(t) && !flow.wantsToOrder(t)) {
@@ -1814,5 +1879,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { putAsideOldCart, deliveryFeeAnswer,
+module.exports = { _test: { orderTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer,
   photoTurn, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

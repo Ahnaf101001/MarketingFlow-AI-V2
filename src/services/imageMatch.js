@@ -140,7 +140,22 @@ async function identify(org, source, products, { vision = true } = {}) {
   // a look-alike alone (the same banner template) is never the answer: it is a candidate to ask about
   const sure = top && top.via.some((v) => ["code", "picture", "price", "ocr", "vision"].includes(v));
   if (sure && (!second || top.score - second.score >= 2.5 || (top.via.includes("code") && !second.via.includes("code")) || (top.via.includes("picture") && !second.via.includes("picture") && !second.via.includes("code")))) out.best = top.p;
+  // the same model code on two listings (an old copy out of stock, "KS 59 Domestic Scale" in stock): the one that can be
+  // sold, else the one whose name the picture prints ("DOMESTIC SCALE"). The customer was asked to choose between copies.
+  if (!out.best && top?.via.includes("code")) {
+    const twins = ranked.filter((c) => c.via.includes("code") && top.score - c.score < 2.5);
+    const sellable = twins.filter((c) => inStock(c.p));
+    if (twins.length > 1 && sellable.length === 1) out.best = sellable[0].p;
+    else if (twins.length > 1) {
+      const printed = new Set(PM.tokens(out.text || "").filter((w) => w.length >= 4));
+      const fit = (c) => PM.tokens(c.p.name).filter((w) => w.length >= 4 && printed.has(w)).length;
+      const pool = sellable.length ? sellable : twins, most = Math.max(...pool.map(fit));
+      const tops = pool.filter((c) => fit(c) === most);
+      if (most > 0 && tops.length === 1) out.best = tops[0].p;
+    }
+  }
   return out;
 }
 
+const inStock = (p) => !!p.alwaysAvailable || (p.variants || []).some((v) => (v.available ?? 0) > 0) || (!(p.variants || []).length && (p.stock ?? 0) > 0);
 module.exports = { identify, dhash, distance, bufferOf, photoHashes };

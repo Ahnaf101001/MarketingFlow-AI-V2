@@ -379,3 +379,93 @@ test("comment \"How much?\": the public reply and the private Messenger reply go
     assert.equal(conv.messages.length, before);
   } finally { [Organization.findById, Comment.create, Comment.updateOne, Conversation.findOne, catalogue.onSale, gateway.ruleAnswer] = keep; }
 });
+
+/* ---------- 16 Dec live chat (Youth Extract): BS 55 + KS 59 photos, "I want both of them. 10 each." ---------- */
+const bs55 = item("bs55", "BS 55 Illuminated Cosmetic Mirror", 2286, 100, { category: "Mirror", mainCategory: "Beauty" });
+const ks59 = item("ks59", "KS 59 Domestic Scale", 4572, 100, { category: "Kitchen Scale", mainCategory: "Home" });
+const ks59old = item("ks59old", "Beurer KS 59 – উচ্চ ক্ষমতাসম্পন্ন ডিজিটাল ওজন মাপার যন্ত্র", 4572, 0, { category: "Kitchen Scale", mainCategory: "Home" });
+const SHOP = [bs55, ks59, ks59old, ks32];
+async function orderChat(fn) {
+  const agent = require("../src/services/agent"), messenger = require("../src/services/messenger"), catalogue = require("../src/services/catalogue");
+  const taxonomy = require("../src/services/taxonomy");
+  const keep = [catalogue.onSale, messenger.reply, taxonomy.orderBlocks];
+  const sent = [];
+  catalogue.onSale = async () => SHOP;
+  messenger.reply = async (org, conv, from, text) => { sent.push(text); return messenger.addMessage(conv, from, text); };
+  taxonomy.orderBlocks = async () => [];
+  const { DEFAULT_ZONES } = require("../src/lib/places");
+  const settings = { zones: DEFAULT_ZONES, ai: {} };
+  const conv = { _id: "c3", psid: "sim_order", language: "en", markModified() {}, messages: [{ from: "customer", text: "And this one? Price?" }], lastProductIds: ["ks59"], recentProductIds: ["ks59", "bs55"],
+    draft: { items: [], status: "collecting", version: 3, name: "Ahnaf", phone: "01725315443", address: "House 5, Road 3, Mirpur 10, Dhaka", district: "Dhaka" } };
+  const say = async (t) => { sent.length = 0; conv.messages.push({ from: "customer", text: t }); const ok = await agent._test.orderTurn("shop", settings, conv, t, conv.draft, { orders: [], known: null }); return { ok, sent: [...sent] }; };
+  try { await fn({ agent, conv, say }); } finally { [catalogue.onSale, messenger.reply, taxonomy.orderBlocks] = keep; }
+}
+const lines = (conv) => conv.draft.items.map((i) => `${i.name} × ${i.qty} = ${i.price * i.qty}`).sort();
+
+test("order: \"I want both of them. 10 each.\" orders BOTH products the chat was about, each × 10, and the code adds it up (৳68,580 + delivery)", async () => {
+  const { taka } = require("../src/lib/utils");
+  await orderChat(async ({ agent, conv, say }) => {
+    const r = await say("I want both of them. 10 each.");
+    assert.equal(r.ok, true);
+    assert.deepEqual(lines(conv), ["BS 55 Illuminated Cosmetic Mirror × 10 = 22860", "KS 59 Domestic Scale × 10 = 45720"]);
+    const t = agent.draftTotal(conv.draft);
+    assert.equal(t.subtotal, 68580);
+    assert.ok(t.fee > 0);
+    assert.equal(t.total, 68580 + t.fee);
+    const card = r.sent.find((x) => /^🧾/u.test(x)) || "";
+    assert.match(card, /KS 59 Domestic Scale × 10 = ৳45,720/);
+    assert.match(card, /BS 55 Illuminated Cosmetic Mirror × 10 = ৳22,860/);
+    assert.match(card, /Products \(20 pcs\): ৳68,580/);
+    assert.ok(card.includes(`Total (cash on delivery): ${taka(68580 + t.fee)}`), card);
+    assert.equal(conv.draft.status, "awaiting_confirm");
+    assert.deepEqual([...conv.lastProductIds].sort(), ["bs55", "ks59"]);
+  });
+});
+
+test("order: both named in full, \"10 each\"; per-product quantities; one quantity changes and the other line stays", async () => {
+  await orderChat(async ({ conv, say }) => {
+    await say("I want both the Beurer KS 59 Domestic Scale and the BS 55 Illuminated Cosmetic Mirror. 10 each.");
+    assert.deepEqual(lines(conv), ["BS 55 Illuminated Cosmetic Mirror × 10 = 22860", "KS 59 Domestic Scale × 10 = 45720"], "the out-of-stock copy of KS 59 is not added");
+    conv.draft = { ...conv.draft, items: [], status: "collecting" };
+    await say("2 ta BS 55 ar 3 ta KS 59");
+    assert.deepEqual(lines(conv), ["BS 55 Illuminated Cosmetic Mirror × 2 = 4572", "KS 59 Domestic Scale × 3 = 13716"]);
+    await say("KS 59 Domestic Scale 20 ta");
+    assert.deepEqual(lines(conv), ["BS 55 Illuminated Cosmetic Mirror × 2 = 4572", "KS 59 Domestic Scale × 20 = 91440"], "the other item is kept, its quantity too");
+    await say("duita e lagbe 5 ta kore");
+    assert.deepEqual(lines(conv), ["BS 55 Illuminated Cosmetic Mirror × 5 = 11430", "KS 59 Domestic Scale × 5 = 22860"]);
+  });
+});
+
+test("order: \"both\" with only one product talked about is no guess; quantity parsing for each / kore", async () => {
+  const flow = require("../src/services/orderFlow");
+  await orderChat(async ({ agent, conv }) => {
+    conv.recentProductIds = ["ks59"];
+    assert.equal(agent._test.severalProducts(SHOP.map(flow.plain), conv, "I want both of them. 10 each.", []), null);
+  });
+  for (const [t, n] of [["10 each", 10], ["5 ta kore", 5], ["each 3", 3], ["প্রতিটি ১০টি", 10], ["2 ta", null]]) assert.equal(flow.eachQuantityIn(t), n, t);
+  for (const t of ["I want both of them. 10 each.", "I need 3 pcs", "give me 2 pcs"]) assert.ok(flow.wantsToOrder(t), t);
+  for (const t of ["I want to know the price", "I need help", "And this one? Price?"]) assert.ok(!flow.wantsToOrder(t), t);
+});
+
+test("photo: KS 59 on two listings (one out of stock): the one that can be sold is the answer, not a 3-way question", async () => {
+  const IM = require("../src/services/imageMatch");
+  const r = await withOcr("New Arrival DOMESTIC SCALE 4,572 TK Product Code: KS 59", (b) => IM.identify("shop", b, [...SHOP, picSol], { vision: false }));
+  assert.equal(r.best?.name, "KS 59 Domestic Scale");
+});
+
+test("AI prompt: \"exceeds the available context size\" is a too-long prompt (shorter retry), never 4 failed tries", () => {
+  const src = require("fs").readFileSync(require("path").join(__dirname, "../src/services/agent.js"), "utf8");
+  const TOO_LONG = new RegExp(src.match(/const TOO_LONG = \/(.+)\/i;/)[1], "i");
+  assert.ok(TOO_LONG.test("AI server: request (6439 tokens) exceeds the available context size (6144 tokens), try increasing it"));
+});
+
+test("photo: one banner after another (BS 55 → KS 59 → IH 21) is each its own product, never the one before", async () => {
+  const IM = require("../src/services/imageMatch");
+  const all = [...SHOP, ...NEB];
+  for (const [text, name] of [["New Arrival ILLUMINATED MIRROR 2,286 TK Product Code: BS 55", "BS 55 Illuminated Cosmetic Mirror"], ["New Arrival DOMESTIC SCALE 4,572 TK Product Code: KS 59", "KS 59 Domestic Scale"], ["New Arrival Nebulizer PRICE 7,286 TK Product Code : IH 21", "IH 21 Nebulizer"]]) {
+    const started = Date.now();
+    const r = await withOcr(text, (b) => IM.identify("shop", b, all, { vision: false }));
+    assert.equal(r.best?.name, name, text);
+    assert.ok(Date.now() - started < 2000, "the match itself is quick (OCR is the slow part)");
+  }
+});
