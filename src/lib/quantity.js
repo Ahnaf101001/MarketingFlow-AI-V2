@@ -42,7 +42,8 @@ const WORD_OF = Object.fromEntries(Object.entries(WORDS).map(([k, v]) => [k.norm
 
 // A word ends where no letter or Bangla sign follows (\b does not know Bangla)
 const END = "(?![\\p{L}\\p{M}\\p{N}])", START = "(?<![\\p{L}\\p{M}\\p{N}])";
-const UNIT = "(?:টা|টি|টো|খানা|খান|পিস|পিচ|ta|ti|to|pcs|pc|pieces|piece|pis|nos|units|unit|item|items)";
+// every count word (FIX 1, 17 Dec): "12 units of KS 32", "KS 32 12 units", "2 sets", "3 packs", "qty 12", "১২ পিস"
+const UNIT = "(?:টা|টি|টো|খানা|খান|পিস|পিচ|সেট|ইউনিট|ta|ti|to|pcs|pc|pieces|piece|pis|nos|units|unit|items|item|sets|set|packs|pack|qty|quantity)";
 const MULT = { "ডজন": 12, dozen: 12, dozens: 12, dojon: 12, dozon: 12, "হালি": 4, hali: 4, "জোড়া": 2, jora: 2, joda: 2, pair: 2, pairs: 2 };
 const MULT_WORD = Object.keys(MULT).map((w) => esc(w.normalize("NFC"))).join("|");
 const PACK_WORD = "কার্টন|কার্টুন|বক্স|carton|cartons|ctn|box|boxes|packet|packets|প্যাকেট";
@@ -63,7 +64,11 @@ const valueOf = (s) => {
 // The spec's reference reader (orderMath.ts parseQuantity), for one quantity phrase
 function parseQuantity(raw, packSize) {
   let s = enDigits(String(raw || "")).trim().toLowerCase().normalize("NFC")
-    .replace(/(টা|টি)/g, " ").replace(/(?<![a-z])(ta|pcs?|pis|pieces?)\b/g, " ").replace(/^x\s*(?=\d)|(?<=\d)\s*x$|×/g, " ").replace(/\s+/g, " ").trim();
+    .replace(/(টা|টি|পিস|সেট|ইউনিট)/g, " ").replace(/(?<![a-z])(ta|ti|pcs?|pis|pieces?|units?|items?|sets?|packs?|nos|qty|quantity)\b/g, " ").replace(/^of\b|\bof$/g, " ").replace(/^x\s*(?=\d)|(?<=\d)\s*x$|×/g, " ").replace(/\s+/g, " ").trim();
+  // a weight: "5 kg" / "৫ কেজি" = 5, "500 gm" / "৫০০ গ্রাম" = 0.5 (kg items are priced per kg)
+  const gram = s.match(/^(\d{1,5})\s*(?:গ্রাম|grams?|gm|g)$/u);
+  if (gram) return Number(gram[1]) / 1000;
+  s = s.replace(/\s*(?:কেজি|kgs?|kilo|কিলো)$/u, "").trim();
   let factor = 1;
   for (const [w, m] of Object.entries(MULT)) { const k = w.normalize("NFC"); if (s.includes(k)) { factor = m; s = s.replace(k, "").trim(); } }
   if (new RegExp(PACK_WORD).test(s)) { if (!packSize) return null; factor = packSize; s = s.replace(new RegExp(PACK_WORD), "").trim(); }

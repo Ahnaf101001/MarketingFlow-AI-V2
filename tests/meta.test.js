@@ -670,8 +670,8 @@ test("chat: two products asked about, then \"I want both of them. 10 each.\": bo
       assert.equal(saved.recentProductIds.length >= 2, true, JSON.stringify(saved.recentProductIds));
       const c = await say(conv, "I want both of them. 10 each.");
       const card = c.find((x) => /^🧾/u.test(x)) || "";
-      assert.match(card, /KS 59 Domestic Scale × 10 = ৳45,720/, c.join(" | "));
-      assert.match(card, /BS 55 Illuminated Cosmetic Mirror × 10 = ৳22,860/);
+      assert.match(card, /KS 59 Domestic Scale: 10 × ৳4,572 = ৳45,720/, c.join(" | "));
+      assert.match(card, /BS 55 Illuminated Cosmetic Mirror: 10 × ৳2,286 = ৳22,860/);
       assert.match(card, /\(20 pcs\): ৳68,580/);
       const after = await M.Conversation.findById(conv._id).lean();
       assert.deepEqual(after.draft.items.map((i) => `${i.name} × ${i.qty}`).sort(), ["BS 55 Illuminated Cosmetic Mirror × 10", "KS 59 Domestic Scale × 10"]);
@@ -726,7 +726,7 @@ test("chat: an order waiting for Confirm is not looped for \"kiki product ase? G
         draft: { items: [], status: "collecting", version: 1, name: "Ahnaf", phone: "01725315443", address: "233, Model School Rd, Gopalganj Sadar", district: "Gopalganj", zone: { name: "Outside Dhaka", fee: 130 } } });
       await conv.save();
       const card = await say(conv, "Ami 10 ta Medical Face Shield order korte chai");
-      assert.ok(card.some((t) => /^🧾/u.test(t) && /Medical Face Shield × 10 = ৳7,920/.test(t)), card.join(" | "));
+      assert.ok(card.some((t) => /^🧾/u.test(t) && /Medical Face Shield: 10 × ৳792 = ৳7,920/.test(t)), card.join(" | "));
       assert.equal(conv.draft.status, "awaiting_confirm");
 
       // the question comes first, from the database: no Gaming product (honest), what the shop has, real prices; one line about the order
@@ -746,10 +746,14 @@ test("chat: an order waiting for Confirm is not looped for \"kiki product ase? G
       assert.ok(!again.some((t) => /^🧾/u.test(t)), again.join(" | "));
       assert.equal(conv.messages.filter((m) => /^🧾/u.test(m.text || "")).length, 1);
 
-      // another product instead: chat card and sidebar (conv.draft) name the same item
-      const sw = await say(conv, "Ami 10 ta KS 32 Kitchen Scale order korte chai");
+      // another product while one waits (PREVIOUS_ORDER_GUARD): previous / new / both is asked, nothing replaced yet
+      const ask = await say(conv, "Ami 10 ta KS 32 Kitchen Scale order korte chai");
+      assert.match(ask.join(" | "), /Medical Face Shield: 10 × ৳792 = ৳7,920[\s\S]*KS 32 Kitchen Scale: 10 × ৳1,858 = ৳18,580[\s\S]*duita eksathe/i);
+      assert.deepEqual(conv.draft.items.map((i) => i.name), ["Medical Face Shield"]);
+      // the new order instead: chat card and sidebar (conv.draft) name the same item
+      const sw = await say(conv, "Notun order");
       const card2 = sw.find((t) => /^🧾/u.test(t));
-      assert.match(card2 || "", /KS 32 Kitchen Scale × 10 = ৳18,580/);
+      assert.match(card2 || "", /KS 32 Kitchen Scale: 10 × ৳1,858 = ৳18,580/);
       assert.deepEqual(conv.draft.items.map((i) => `${i.name} × ${i.qty}`), ["KS 32 Kitchen Scale × 10"]);
       assert.doesNotMatch(card2, /Medical Face Shield/);
       const cart = await M.Cart.findOne({ organizationId: shop2, conversationId: conv._id, status: "open" }).lean();
@@ -798,11 +802,11 @@ test("chat: the customer's details for an open order are taken by rules (no mode
       const conv = new M.Conversation({ organizationId: shop2, psid: `psid${Date.now()}`, channel: "Messenger", pageId: s.page.accountId, customerName: "Ahnaf", lastCustomerAt: new Date() });
       await conv.save();
       const first = await say(conv, "Ami 10 ta Medical Face Shield order korte chai");
-      assert.match(first[0], /Medical Face Shield 10 ta: prottekti ৳792, mot ৳7,920/);
+      assert.match(first[0], /Medical Face Shield: 10 × ৳792 = ৳7,920/);
       const t0 = Date.now();
       const next = await say(conv, "Amar nam Ahnaf, phone 01725315443, thikana: 233 Model School Rd, Gopalganj Sadar, Gopalganj");
       assert.ok(Date.now() - t0 < 15000, "no model turn");
-      assert.ok(next.some((t) => /^🧾/u.test(t) && /Medical Face Shield × 10 = ৳7,920/.test(t) && /01725315443/.test(t)), next.join(" | "));
+      assert.ok(next.some((t) => /^🧾/u.test(t) && /Medical Face Shield: 10 × ৳792 = ৳7,920/.test(t) && /01725315443/.test(t)), next.join(" | "));
       assert.deepEqual([conv.draft.status, conv.draft.name, conv.draft.phone, conv.draft.district], ["awaiting_confirm", "Ahnaf", "01725315443", "Gopalganj"]);
       assert.ok(conv.messages.filter((m) => m.from === "ai").every((m) => m.meta?.via !== "model"));
       // another product with options while this one waits for Confirm: its option is asked, and the order is no longer
@@ -811,7 +815,7 @@ test("chat: the customer's details for an open order are taken by rules (no mode
       assert.match(sw.join(" | "), /Kids Frock er kon option ta niben\?/);
       assert.deepEqual([conv.draft.status, conv.draft.items.map((i) => i.name)], ["collecting", ["Kids Frock"]]);
       const pick = await say(conv, "Blue");
-      assert.ok(pick.some((x) => /^🧾/u.test(x) && /Kids Frock \(Blue\) × 1 = ৳780/.test(x)), pick.join(" | "));
+      assert.ok(pick.some((x) => /^🧾/u.test(x) && /Kids Frock \(Blue\): 1 × ৳780 = ৳780/.test(x)), pick.join(" | "));
       assert.equal(conv.draft.status, "awaiting_confirm");
     });
   } finally { await dropShop2(); }

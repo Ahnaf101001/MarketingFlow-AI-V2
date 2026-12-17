@@ -186,11 +186,136 @@ test("the screenshot: '10 … KS 59 … and 15 … KS 32' gives 10 × and 15 × 
     const total = agent.draftTotal(d);
     assert.equal(total.gross, 73590, t); assert.equal(total.pcs, 25); assert.equal(total.total, 73650);
     const card = flow.summaryText({ ...d, name: "A", phone: "01700000000", address: "House 1", district: "Dhaka" }, total, "en");
-    assert.match(card, /Beurer KS 59 Domestic Scale × 10 = ৳45,720/); assert.match(card, /Beurer KS 32 Kitchen Scale × 15 = ৳27,870/);
+    assert.match(card, /Beurer KS 59 Domestic Scale: 10 × ৳4,572 = ৳45,720/); assert.match(card, /Beurer KS 32 Kitchen Scale: 15 × ৳1,858 = ৳27,870/);
     assert.match(card, /Products \(25 pcs\): ৳73,590/); assert.doesNotMatch(card, /Discount|Advance/, "no invented discount");
-    assert.match(flow.itemsText(d, "en"), /10 × Beurer KS 59 Domestic Scale: ৳4,572 each = ৳45,720\n15 × Beurer KS 32 Kitchen Scale: ৳1,858 each = ৳27,870/);
+    assert.match(flow.itemsText(d, "en"), /Beurer KS 59 Domestic Scale: 10 × ৳4,572 = ৳45,720\nBeurer KS 32 Kitchen Scale: 15 × ৳1,858 = ৳27,870/);
   }
   assert.equal(agent.qtyFor("I would like to order 10 Beurer KS 59 Domestic Scale", ks59).qty, 10);
   assert.equal(agent.qtyFor("KS 59 er dam koto?", ks59).qty, null, "the model code is no quantity");
   assert.equal(flow.quantityIn("10 x KS 59"), 10); assert.equal(flow.quantityIn("KS 59 er dam koto?"), null); assert.equal(flow.quantityIn("a dozen please"), 12);
+});
+
+// ---------- FIX 1-4 (17 Dec, Youth Extract chat): unit words, line totals, the previous-order guard ----------
+test("every unit word, before or after the product: unit/units/item/items/qty/set/pack/pc/piece/ta/ti/pis/টা/টি/পিস/dozen/hali/carton/box/pair/kg/gm", () => {
+  for (const [t, n] of Object.entries({ "12 units": 12, "12 unit": 12, "12 items": 12, "12 item": 12, "qty 12": 12, "quantity 12": 12, "2 sets": 2, "1 set": 1, "3 packs": 3, "3 pack": 3,
+    "5 pc": 5, "5 pcs": 5, "5 piece": 5, "5 pieces": 5, "5 ta": 5, "5 ti": 5, "5 pis": 5, "৫টা": 5, "৫টি": 5, "৫ পিস": 5, "1 dozen": 12, "এক ডজন": 12, "2 hali": 8, "২ হালি": 8, "3 pair": 6, "২ জোড়া": 4, "5 kg": 5, "৫ কেজি": 5, "500 gm": 0.5, "৫০০ গ্রাম": 0.5 }))
+    assert.equal(Q.parseQuantity(t), n, t);
+  assert.equal(Q.parseQuantity("2 carton", 24), 48); assert.equal(Q.parseQuantity("২ কার্টন", 12), 24); assert.equal(Q.parseQuantity("2 box", 6), 12); assert.equal(Q.parseQuantity("২ বক্স", 6), 12);
+  for (const t of ["12 units of KS 32 Kitchen Scale", "KS 32 Kitchen Scale 12 units", "KS 32 12 units", "12 items of KS 32", "KS 32 qty 12", "quantity: 12 KS 32", "12 pcs KS 32", "KS 32 ১২টা", "১২ পিস KS 32", "a dozen KS 32", "12 sets of KS 32", "12 packs KS 32"])
+    assert.equal(Q.quantityFor(t, { strip: KS32 }).qty, 12, t);
+  const flow = require("../src/services/orderFlow");
+  for (const t of ["12 units of KS 32 Kitchen Scale", "KS 32 12 units", "2 sets of KS 32", "3 packs KS 32"]) assert.ok(flow.quantityIn(t) > 0, t);
+});
+
+test("extractItems: '10 of Beurer KS 59 and 15 of KS 32', '12 units of KS 32', 'KS 32 12 units' (quantity before or after the product)", () => {
+  process.env.TOKEN_ENC_KEY ||= "a".repeat(64);
+  const agent = require("../src/services/agent");
+  const p = (id, name, price) => ({ _id: id, name, price, variants: [{ _id: id + "v", name: "Default", price, available: 100 }] });
+  const all = [p("k32", "KS 32 Kitchen Scale", 1858), p("k59", "Beurer KS 59 Domestic Scale", 4572)];
+  assert.deepEqual(agent.extractItems(all, "10 of Beurer KS 59 and 15 of KS 32").items, [{ productId: "k59", qty: 10 }, { productId: "k32", qty: 15 }]);
+  for (const t of ["12 units of KS 32 Kitchen Scale", "KS 32 12 units", "12 items of KS 32", "KS 32 qty 12", "KS 32 Kitchen Scale 12 pcs"]) assert.deepEqual(agent.extractItems(all, t).items, [{ productId: "k32", qty: 12 }], t);
+});
+
+// The 17 Dec chat replayed through the rules (agent.draftTurn / orderTurn), no database, no model
+async function ytChat(fn) {
+  process.env.TOKEN_ENC_KEY ||= "a".repeat(64);
+  const agent = require("../src/services/agent"), messenger = require("../src/services/messenger"), catalogue = require("../src/services/catalogue");
+  const taxonomy = require("../src/services/taxonomy"), gateway = require("../src/ai/gateway"), { Cart } = require("../src/models");
+  const item = (id, name, price) => ({ _id: id, name, price, variants: [{ _id: id + "v", name: "Default", price, available: 100 }] });
+  const SHOP = [item("ks32", "KS 32 Kitchen Scale", 1858), item("ks59", "Beurer KS 59 Domestic Scale", 4572)];
+  const keep = [catalogue.onSale, messenger.reply, taxonomy.orderBlocks, gateway.ruleAnswer, Cart.updateMany];
+  const sent = [];
+  catalogue.onSale = async () => SHOP; taxonomy.orderBlocks = async () => []; gateway.ruleAnswer = () => {}; Cart.updateMany = async () => ({});
+  messenger.reply = async (org, conv, from, text, buttons) => { sent.push({ text, buttons: buttons || [] }); return messenger.addMessage(conv, from, text); };
+  const settings = { zones: require("../src/lib/places").DEFAULT_ZONES, ai: {} };
+  const conv = { _id: "c-yt", psid: "sim_yt", language: "en", markModified() {}, messages: [], draft: { items: [], status: "collecting", version: 1 } };
+  const say = async (t) => {
+    sent.length = 0; conv.messages.push({ from: "customer", text: t });
+    let ok = (conv.draft.items || []).length ? await agent._test.draftTurn("shop", settings, conv, t, conv.draft, false) : false;
+    if (!ok) ok = await agent._test.orderTurn("shop", settings, conv, t, conv.draft, { orders: [], known: null });
+    return { ok, text: sent.map((s) => s.text).join("\n---\n"), buttons: sent.flatMap((s) => s.buttons) };
+  };
+  const items = () => conv.draft.items.map((i) => `${i.name} × ${i.qty}`);
+  try { await fn({ agent, conv, say, items }); } finally { [catalogue.onSale, messenger.reply, taxonomy.orderBlocks, gateway.ruleAnswer, Cart.updateMany] = keep; }
+}
+
+test("FIX 1/3: '12 units of KS 32 Kitchen Scale' after 'forget the previous ones' is 12 × ৳1,858 = ৳22,296; 'What am I ordering now?' says it line by line", async () => {
+  await ytChat(async ({ agent, conv, say, items }) => {
+    await say("10 of KS 32 and 10 of Beurer KS 59");
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 10", "Beurer KS 59 Domestic Scale × 10"]);
+    const c = await say("I want to make a new order, so forget the previous ones");
+    assert.match(c.text, /cancelled that order/); assert.deepEqual(items(), []);
+    const r = await say("12 units of KS 32 Kitchen Scale");
+    assert.equal(r.ok, true, "the rules answer it (it went to the model before)");
+    assert.match(r.text, /KS 32 Kitchen Scale: 12 × ৳1,858 = ৳22,296/);
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 12"], "no old item leaks in");
+    assert.equal(agent.draftTotal(conv.draft).gross, 22296);
+    const w = await say("What am I ordering now?");
+    assert.match(w.text, /You are ordering:\n• KS 32 Kitchen Scale: 12 × ৳1,858 = ৳22,296\nProducts \(12 pcs\): ৳22,296/);
+    assert.doesNotMatch(w.text, /each\)|KS 59/, "never a unit price without the quantity, never the old order");
+    // with the delivery zone known: the delivery fee and the total
+    conv.draft = { ...conv.draft, name: "Test", phone: "01712345678", address: "House 1, Mirpur 10", district: "Dhaka", zone: { name: "Inside Dhaka", fee: 80, baseFee: 80 } };
+    const z = await say("what's in my cart?");
+    assert.match(z.text, /Delivery \(Inside Dhaka\): ৳80\nTotal: ৳22,376/);
+    for (const t of ["ami ki order korchi?", "আমি কী অর্ডার করছি?"]) assert.match((await say(t)).text, /KS 32 Kitchen Scale: 12 × ৳1,858 = ৳22,296/, t);
+  });
+});
+
+test("FIX 1: a price question with a quantity stays a question ('12 units of KS 32 er dam koto?' starts no order)", async () => {
+  await ytChat(async ({ conv, say }) => {
+    const r = await say("12 units of KS 32 er dam koto?");
+    assert.equal(r.ok, false); assert.deepEqual(conv.draft.items, []);
+  });
+});
+
+test("FIX 2/4 PREVIOUS_ORDER_GUARD: another product while an order is open asks previous / new / both; 'new' drops the old draft completely", async () => {
+  await ytChat(async ({ conv, say, items }) => {
+    await say("10 of KS 32 Kitchen Scale");
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 10"]);
+    const ask = await say("I need 15 pcs Beurer KS 59");
+    assert.match(ask.text, /unconfirmed order:\n• KS 32 Kitchen Scale: 10 × ৳1,858 = ৳18,580\nAnd now you asked for:\n• Beurer KS 59 Domestic Scale: 15 × ৳4,572 = ৳68,580/);
+    assert.match(ask.text, /continue the previous order, make this a new order .*or combine both/);
+    assert.deepEqual(ask.buttons, ["↩️ Previous order", "🆕 New order", "➕ Combine both"]);
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 10"], "nothing replaced or mixed before they choose");
+    assert.ok(conv.draft.pendingNew);
+    const n = await say("🆕 New order");
+    assert.deepEqual(items(), ["Beurer KS 59 Domestic Scale × 15"], "the old draft is gone completely");
+    assert.match(n.text, /Beurer KS 59 Domestic Scale: 15 × ৳4,572 = ৳68,580/); assert.doesNotMatch(n.text, /KS 32/);
+    assert.equal(conv.draft.pendingNew, undefined);
+    assert.ok(conv.messages.some((m) => m.from === "system" && /Previous unconfirmed order discarded/.test(m.text)));
+    const w = await say("What am I ordering now?");
+    assert.doesNotMatch(w.text, /KS 32/); assert.match(w.text, /Products \(15 pcs\): ৳68,580/);
+  });
+});
+
+test("PREVIOUS_ORDER_GUARD: 'previous' keeps the old order, 'combine both' adds up, 'aro / also' adds without asking, Bangla/Banglish answers", async () => {
+  await ytChat(async ({ conv, say, items }) => {
+    await say("10 pcs KS 32 Kitchen Scale");
+    await say("I need 15 pcs Beurer KS 59");
+    await say("continue the previous one");
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 10"]); assert.equal(conv.draft.pendingNew, undefined);
+    await say("I need 15 pcs Beurer KS 59");
+    const c = await say("Combine both");
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 10", "Beurer KS 59 Domestic Scale × 15"]);
+    assert.match(c.text, /KS 32 Kitchen Scale: 10 × ৳1,858 = ৳18,580\nBeurer KS 59 Domestic Scale: 15 × ৳4,572 = ৳68,580/);
+  });
+  await ytChat(async ({ say, items }) => {
+    await say("10 pcs KS 32 Kitchen Scale");
+    const a = await say("aro 2 ta Beurer KS 59 nibo");
+    assert.doesNotMatch(a.text, /unconfirmed/); assert.deepEqual(items(), ["KS 32 Kitchen Scale × 10", "Beurer KS 59 Domestic Scale × 2"]);
+  });
+  await ytChat(async ({ conv, say, items }) => {
+    await say("KS 32 10 ta nibo");
+    const ask = await say("Beurer KS 59 5 ta nibo");
+    assert.match(ask.text, /Apnar ekta order ekhono confirm hoyni/); assert.deepEqual(ask.buttons, ["↩️ Ager order", "🆕 Notun order", "➕ Duita eksathe"]);
+    await say("agerta bad den");
+    assert.deepEqual(items(), ["Beurer KS 59 Domestic Scale × 5"]);
+    await say("KS 32 ৩টা নিব");
+    await say("দুটো একসাথে");
+    assert.deepEqual(items(), ["Beurer KS 59 Domestic Scale × 5", "KS 32 Kitchen Scale × 3"]);
+    // a bare "cancel" while the question is open drops everything (no guess)
+    await say("KS 32 Kitchen Scale 4 ta nibo"); // the same product: a quantity change, no question
+    assert.deepEqual(items(), ["Beurer KS 59 Domestic Scale × 5", "KS 32 Kitchen Scale × 4"]);
+    assert.equal(conv.draft.pendingNew, undefined);
+  });
 });

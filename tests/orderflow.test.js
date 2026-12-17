@@ -62,7 +62,7 @@ test("multi-turn order: ৳7,920 confirmed, details asked progressively, never t
   let missing = agent.draftMissing(d);
   assert.deepEqual(missing, ["name", "phone", "address", "district"]);
   const first = flow.startedText(d, settings.zones, missing, lang);
-  assert.match(first, /Medical Face Shield 10 ta: prottekti ৳792, mot ৳7,920/);
+  assert.match(first, /Medical Face Shield: 10 × ৳792 = ৳7,920/);
   assert.match(first, /Delivery charge: Dhakar moddhe ৳80, Dhakar ashepashe ৳100, Dhakar baire ৳130\./);
   assert.match(first, /apnar nam ar phone number diben please/, "at most two details per message (spec v3 §7)");
   assert.doesNotMatch(first, /kore dekha/);
@@ -90,7 +90,7 @@ test("multi-turn order: ৳7,920 confirmed, details asked progressively, never t
   const t = agent.draftTotal(d);
   assert.deepEqual([t.subtotal, t.fee, t.total], [7920, 130, 8050]);
   const s = flow.summaryText(d, t, "banglish");
-  assert.match(s, /Medical Face Shield × 10 = ৳7,920/);
+  assert.match(s, /Medical Face Shield: 10 × ৳792 = ৳7,920/);
   assert.match(s, /Delivery \(Outside Dhaka\): ৳130/);
   assert.match(s, /Mot \(cash on delivery\): ৳8,050/);
   assert.match(flow.summaryText(d, t, "bn"), /🧾 অর্ডার সামারি[\s\S]*মোট \(ক্যাশ অন ডেলিভারি\): ৳8,050/);

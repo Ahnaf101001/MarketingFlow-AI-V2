@@ -245,7 +245,7 @@ const INBOX_RULES = [
   ["INB_PRICE", (t) => PRICE.test(t)],
   ["INB_STOCK", (t) => STOCK.test(t)],
   ["INB_PAYMENT_METHOD", (t) => PAYMENT.test(t) && (/\?|যাবে|হবে|\b(?:jabe|hobe|hbe|accept)\b/i.test(t))],
-  ["INB_ORDER_CREATE", (t, raw, e) => !!e.ref || (!!Q.quantityFor(raw, { bare: false }).qty && /পাঠাবেন|পাঠিয়ে দিন|\b(?:pathaben|pathiye din|send)\b/i.test(raw)) || (e.line_items || 0) >= 2 || /অর্ডার করব|অর্ডার দিব|নিব(?![\p{L}\p{M}])|নেব(?![\p{L}\p{M}])|শাড়িটা নিব|চাই(?![\p{L}\p{M}])|লাগবে|দেন(?![\p{L}\p{M}])|\b(?:order korbo|nibo|nebo|kinbo|would like to order|want to order|i want)\b/iu.test(t)],
+  ["INB_ORDER_CREATE", (t, raw, e) => !!e.ref || (!!Q.quantityFor(raw, { bare: false }).qty && /পাঠাবেন|পাঠিয়ে দিন|\b(?:pathaben|pathiye din|send)\b/i.test(raw)) || (e.line_items || 0) >= 2 || (/(?<![\p{L}\p{N}])[\d০-৯]{1,5}\s*(?:units?|items?|pcs?|pieces?|sets?|packs?|টা|টি|পিস)\s+(?:of\s+)?\p{L}/iu.test(raw) && !/[?？]|\b(?:koto|price|dam|how much)\b|কত|দাম/iu.test(raw)) || /অর্ডার করব|অর্ডার দিব|নিব(?![\p{L}\p{M}])|নেব(?![\p{L}\p{M}])|শাড়িটা নিব|চাই(?![\p{L}\p{M}])|লাগবে|দেন(?![\p{L}\p{M}])|\b(?:order korbo|nibo|nebo|kinbo|would like to order|want to order|i want)\b/iu.test(t)],
   ["INB_QUOTE", () => false], // set below from the order's shape
 ];
 const CATEGORY = {

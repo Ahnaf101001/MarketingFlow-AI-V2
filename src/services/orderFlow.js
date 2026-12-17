@@ -37,7 +37,7 @@ const ONE_AFTER = new Set(["piece", "pieces", "pcs", "pc", "unit", "units", "ite
 const ONE_IS_COUNT = (words, i) => words.length === 1 || ONE_BEFORE.has(words[i - 1]) || ONE_AFTER.has(words[i + 1]);
 function quantityIn(text) {
   const t = enDigits(text);
-  const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:ta|ti|to|pcs?|piece|pieces|pis|units?|each|kore|টা|টি|পিস|খানা|করে)(?![a-z])/i) || t.match(/\b(?:qty|quantity|x)\s*:?\s*(\d{1,3})\b/i) || t.match(/\b(?:each|prottekta|prottek ?ta|protita)\s*(\d{1,3})\b/i);
+  const m = t.match(/(?:^|[^\d])(\d{1,3})\s*(?:ta|ti|to|pcs?|piece|pieces|pis|units?|items?|sets?|packs?|nos|each|kore|টা|টি|পিস|সেট|খানা|করে)(?![a-z])/i) || t.match(/\b(?:qty|quantity|x)\s*:?\s*(\d{1,3})\b/i) || t.match(/\b(?:each|prottekta|prottek ?ta|protita)\s*(\d{1,3})\b/i);
   if (m) { const n = parseInt(m[1], 10); return n >= 1 && n <= 999 ? n : null; }
   const words = normalizeText(text).split(" ").filter(Boolean);
   for (const [i, w] of words.entries()) {
@@ -118,12 +118,12 @@ function feeLine(zones, lang, zone = null) {
   return `${head}: ${body}${lang === "bn" ? "।" : "."}`;
 }
 
+// One line of the quote, the same in every language and every message (FIX 1/3, 17 Dec): "KS 32 Kitchen Scale: 12 × ৳1,858
+// = ৳22,296". A unit price is never shown without its quantity and its subtotal (the chat said "(৳1,858 each)" for 12).
+const lineName = (i) => `${i.name}${i.variantName ? ` (${i.variantName})` : ""}`;
+const lineCalc = (i) => `${lineName(i)}: ${i.qty} × ${taka(i.price)} = ${taka(i.price * i.qty)}`;
 function itemsText(d, lang) {
-  lang = lng(lang);
-  return (d.items || []).map((i) => {
-    const n = `${i.name}${i.variantName ? ` (${i.variantName})` : ""}`, each = taka(i.price), sum = taka(i.price * i.qty);
-    return { en: `${i.qty} × ${n}: ${each} each = ${sum}`, banglish: `${n} ${i.qty} ta: prottekti ${each}, mot ${sum}`, bn: `${n} ${i.qty}টি: প্রতিটি ${each}, মোট ${sum}` }[lang];
-  }).join("\n");
+  return (d.items || []).map(lineCalc).join("\n");
 }
 
 // The first answer once the product and the quantity are known: the item, its exact price and subtotal, the delivery
@@ -180,7 +180,7 @@ function whichProductText(products, lang, qty = null, firstIds = []) {
 
 function summaryText(d, total, lang) {
   lang = lng(lang);
-  const lines = (d.items || []).map((i) => `• ${i.name}${i.variantName ? ` (${i.variantName})` : ""} × ${i.qty} = ${taka(i.price * i.qty)}${i.fullPrice > i.price ? ` 🏷️ (${lang === "bn" ? "অফার, আগে" : "offer, was"} ${taka(i.fullPrice * i.qty)})` : ""}`);
+  const lines = (d.items || []).map((i) => `• ${lineCalc(i)}${i.fullPrice > i.price ? ` 🏷️ (${lang === "bn" ? "অফার, আগে" : "offer, was"} ${taka(i.fullPrice * i.qty)})` : ""}`);
   const who = [`👤 ${d.name}`, `📞 ${d.phone}`, `📍 ${d.address}, ${d.district}`];
   const L = {
     bn: ["🧾 অর্ডার সামারি", "পণ্যের দাম", `ডেলিভারি (${d.zone?.name || "-"})`, "মোট (ক্যাশ অন ডেলিভারি)", 'সব ঠিক থাকলে "Confirm" লিখুন বা নিচের বাটনে চাপুন।'],
@@ -245,7 +245,7 @@ function unrepeat(conv, text, { draft = null, missing = [], lang = "bn" } = {}) 
 // "ar kichu lagbe na" (nothing else) is no cancel. A placed order is never cancelled by words: a person does that.
 const CANCEL_WORDS = /\b(?:cancel|cancle|cansel|cancell?ed|batil|bad din|baad din|bad dao|baad dao|bad den|baad den|bad diye din)\b|বাতিল|ক্যান্সেল|ক্যানসেল|বাদ দিন|বাদ দাও/i;
 const DONT_WANT = /\b(?:order|eta|ota|oita|eita|ta)\s+(?:lagbe na|chai na|korbo na|nibo na|nebo na)\b|\b(?:nibo na|nebo na|order korbo na)\b|অর্ডার লাগবে না|অর্ডার করব না|নেব না|নিব না/i;
-const RESTART = /\b(?:notun kore|new order|start over|abar notun|onno product|onno ta|another product)\b|নতুন করে|নতুন অর্ডার|অন্য পণ্য/i;
+const RESTART = /\b(?:notun kore|new order|start over|abar notun|onno product|onno ta|another product|forget (?:the |my |about )?(?:previous|old|earlier|last|other)(?: ones?| orders?| items?)?|forget (?:it|that|everything)|ager(?: ?ta| ?gula| ?gulo)? (?:bad|baad|batil|lagbe na))\b|নতুন করে|নতুন অর্ডার|অন্য পণ্য|আগের(?:টা|গুলো|টি)? (?:বাদ|বাতিল|লাগবে না)/i;
 const NOTHING_ELSE = /\b(?:ar kichu|aro kichu|r kichu|anything else|something else|nothing else)\b|আর কিছু/i;
 function cancelsDraft(text) {
   const s = String(text || "");
@@ -293,4 +293,57 @@ function politeAddress(text, conv, current = "") {
     .replace(/ +([!?.,।])/g, "$1").replace(/([!?.,।])\1+/g, "$1").replace(/^[ ,]+/gm, "").replace(/ {2,}/g, " ");
 }
 
-module.exports = { cancelsDraft, afterCancel, restarts, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, BOTH, quantityIn, eachQuantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };
+// "What am I ordering now?", "amar order e ki ache?", "আমি কী অর্ডার করছি?": the open order, line by line, from the draft's
+// own quote (agent.draftTotal) — never the model (it answered "KS 32 Kitchen Scale (৳1,858 each)" for 12 pieces)
+const ASK_CURRENT = /\bwhat (?:am i|i am|i'm) (?:ordering|buying|getting)\b|\bwhat(?:'s|s| is| are)? (?:in )?my (?:current )?(?:order|cart)\b|\bwhat (?:did|have) i (?:order(?:ed)?|add(?:ed)?)\b|\bmy (?:current )?(?:order|cart) (?:now|details|so far)\b|\bami ki(?: ki)? (?:order|nicchi|nichi|kinchi)|\bki (?:ki )?order (?:korchi|korsi|korteci|kortesi|korlam|dilam|disi)\b|\bamar (?:order|cart)(?: e| a)? ki(?: ki)? (?:ache|ase|ace)\b|আমি (?:কী|কি) (?:অর্ডার|নিচ্ছি|কিনছি)|(?:কী|কি) (?:কী |কি )?অর্ডার কর(?:ছি|লাম)|আমার (?:অর্ডারে|কার্টে) (?:কী|কি)/i;
+const asksCurrentOrder = (text) => { const s = String(text || ""); return s.length <= 120 && ASK_CURRENT.test(s); };
+function currentOrderText(d, total, missing, lang, zones = null) {
+  lang = lng(lang);
+  if (!(d.items || []).length) return { en: "You have no order open right now 🙂", banglish: "Apnar kono order ekhon khola nei 🙂", bn: "আপনার এখন কোনো অর্ডার খোলা নেই 🙂" }[lang];
+  const head = { en: "You are ordering:", banglish: "Apni order korchen:", bn: "আপনি অর্ডার করছেন:" }[lang];
+  const pcs = (d.items || []).reduce((n, i) => n + (Number(i.qty) || 0), 0);
+  const sub = `${{ en: "Products", banglish: "Product er dam", bn: "পণ্যের দাম" }[lang]} (${{ en: `${pcs} pcs`, banglish: `${pcs} ta`, bn: `${pcs}টি` }[lang]}): ${taka(total.gross ?? total.subtotal)}`;
+  const disc = total.discount > 0 ? `${{ en: "Discount", banglish: "Chhar", bn: "ছাড়" }[lang]}${total.coupon ? ` (${total.coupon})` : ""}: −${taka(total.discount)}` : null;
+  const known = !!d.zone?.name;
+  const fee = !known ? feeLine(zones, lang)
+    : total.surcharge > 0 ? `${{ en: "Delivery", banglish: "Delivery", bn: "ডেলিভারি" }[lang]} (${d.zone.name}): ${taka(total.standardFee)} + ${taka(total.surcharge)} = ${taka(total.fee)}`
+      : `${{ en: "Delivery", banglish: "Delivery", bn: "ডেলিভারি" }[lang]} (${d.zone.name}): ${taka(total.fee)}`;
+  const sum = known ? `${{ en: "Total", banglish: "Mot", bn: "মোট" }[lang]}: ${taka(total.total)}` : `${{ en: "Total before delivery", banglish: "Delivery charara mot", bn: "ডেলিভারি ছাড়া মোট" }[lang]}: ${taka(total.net ?? total.subtotal)}`;
+  const adv = total.advance > 0 ? `${{ en: "Advance", banglish: "Advance", bn: "অগ্রিম" }[lang]}: ${taka(total.advance)} · ${{ en: "due on delivery", banglish: "delivery te baki", bn: "ডেলিভারিতে বাকি" }[lang]}: ${taka(total.codDue)}` : null;
+  const next = d.status === "awaiting_confirm" && !missing.length ? { en: 'Write "Confirm" to place it 🙏', banglish: 'Confirm korte "Confirm" likhun 🙏', bn: 'কনফার্ম করতে "Confirm" লিখুন 🙏' }[lang] : askFor(missing, lang);
+  return [head, ...(d.items || []).map((i) => `• ${lineCalc(i)}`), sub, disc, fee, sum, adv, next].filter(Boolean).join("\n");
+}
+
+// PREVIOUS_ORDER_GUARD (FIX 2/4, 17 Dec): an unconfirmed order is open and the customer orders ANOTHER product without
+// "add / also" or "cancel / new order". Nothing is replaced or mixed silently: they choose.
+const PREVIOUS_BUTTONS = {
+  en: ["↩️ Previous order", "🆕 New order", "➕ Combine both"],
+  banglish: ["↩️ Ager order", "🆕 Notun order", "➕ Duita eksathe"],
+  bn: ["↩️ আগের অর্ডার", "🆕 নতুন অর্ডার", "➕ দুটো একসাথে"],
+};
+function previousOrderText(oldItems, newItems, lang) {
+  lang = lng(lang);
+  const rows = (list) => list.map((i) => `• ${lineCalc(i)}`).join("\n");
+  return {
+    en: `You already have an unconfirmed order:\n${rows(oldItems)}\nAnd now you asked for:\n${rows(newItems)}\nShall I continue the previous order, make this a new order (the previous one is dropped), or combine both? 🙂`,
+    banglish: `Apnar ekta order ekhono confirm hoyni:\n${rows(oldItems)}\nAr ekhon chaichen:\n${rows(newItems)}\nAger order ta continue korbo, eta notun order hobe (ager ta batil), naki duita eksathe korbo? 🙂`,
+    bn: `আপনার একটি অর্ডার এখনো কনফার্ম হয়নি:\n${rows(oldItems)}\nআর এখন চাইছেন:\n${rows(newItems)}\nআগের অর্ডারটি চালিয়ে যাব, এটি নতুন অর্ডার হবে (আগেরটি বাতিল), নাকি দুটো একসাথে করব? 🙂`,
+  }[lang];
+}
+// The answer to that question: "new" (the old items go), "previous" (the new ones go), "combine", or null
+const CHOOSE_COMBINE = /\b(?:combine|merge|together|both|all|duita|duitai|duitoi|dutoi|duto|eksathe|ek sathe|sob ?gula|shob ?gula|milie|miliye)\b|দুটো|দুইটা|দুটোই|দুইটাই|একসাথে|এক সাথে|মিলিয়ে|সবগুলো|^\s*(?:3|৩)\s*$/i;
+const CHOOSE_NEW = /\b(?:new|notun|latest|this one|second|2nd)\b|নতুন|এটা|এটি|^\s*(?:2|২)\s*$/i;
+// "forget / drop / cancel / batil … the previous one" is the new order; a bare "cancel" drops everything (cancelsDraft)
+const DROP_WORD = /\b(?:forget|discard|drop|cancel|batil|bad|baad|replace|remove)\b|বাতিল|বাদ|ভুলে/i;
+const CHOOSE_OLD = /\b(?:previous|old|older|ager|agerta|agertai|aager|first|1st|continue|keep|same)\b|আগের|আগেরটা|পুরনো|পুরোনো|প্রথম|^\s*(?:1|১)\s*$/i;
+function previousChoice(text) {
+  const s = String(text || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  if (!s || s.length > 120) return null;
+  if (s === PREVIOUS_BUTTONS.en[2].slice(3) || CHOOSE_COMBINE.test(s)) return "combine";
+  if (CHOOSE_NEW.test(s) || (DROP_WORD.test(s) && CHOOSE_OLD.test(s))) return "new";
+  if (DROP_WORD.test(s)) return null;
+  if (CHOOSE_OLD.test(s)) return "previous";
+  return null;
+}
+
+module.exports = { cancelsDraft, afterCancel, restarts, lineCalc, asksCurrentOrder, currentOrderText, PREVIOUS_BUTTONS, previousOrderText, previousChoice, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, BOTH, quantityIn, eachQuantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };

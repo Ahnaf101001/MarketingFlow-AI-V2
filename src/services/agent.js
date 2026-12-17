@@ -767,7 +767,11 @@ async function orderTurn(org, settings, conv, words, d, history) {
   }
   // the product they name after "which product?" (its quantity was kept)
   const picking = !items.length && d.pendingQty && named.length === 1;
-  if (!want && !picking && !several && !(items.length && named.length === 1 && qtyOne)) return false;
+  // one product with a counted quantity and no order word: "12 units of KS 32 Kitchen Scale" right after "forget the
+  // previous ones" went to the model, which asked for the name and phone and never said 12 × ৳1,858 (Youth Extract, 17 Dec).
+  // A price question ("10 ta KS 32 er dam koto?") stays a question.
+  const counted = named.length === 1 && !!qtyOne && flow.quantityIn(t) !== null && !/[?？]/.test(t) && !PRICE_ASK.test(t);
+  if (!want && !picking && !several && !counted && !(items.length && named.length === 1 && qtyOne)) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
 
   if (!items.length && named.length !== 1 && !several) {
@@ -805,6 +809,10 @@ async function orderTurn(org, settings, conv, words, d, history) {
   const inCart = lines.every((l) => items.some((i) => i.productId === l.productId));
   const keep = items.length && (flow.ADDS.test(t) || inCart) ? items.filter((i) => !lines.some((l) => l.productId === i.productId)).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })) : [];
   const merged = inCart && !flow.ADDS.test(t) ? items.map((i) => lines.find((l) => l.productId === i.productId) || keep.find((k) => k.productId === i.productId)).filter(Boolean) : [...keep, ...lines];
+  // PREVIOUS_ORDER_GUARD: another product while an unconfirmed order is open, without "aro / also / add": the customer
+  // chooses (previous / new / both), the old items never leak into the new quote silently
+  const fresh = lines.filter((l) => !items.some((i) => i.productId === l.productId));
+  if (items.length && !placed && fresh.length && !flow.ADDS.test(t)) return askPrevious(org, conv, all, d, lines, lang, flow.detailsIn(t, all.flatMap((x) => [x.name, x.nameBn])));
   if (placed) conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" };
   const names = all.flatMap((x) => [x.name, x.nameBn]);
   let draft = updateDraft(conv, settings, all, { items: merged, ...flow.detailsIn(t, names) });
@@ -819,6 +827,62 @@ async function orderTurn(org, settings, conv, words, d, history) {
   const regulated = await taxonomy.orderBlocks(org, draft.items.map((i) => i.productId), draft.phone || "").catch(() => []);
   if (regulated.length) { await handToHuman(org, conv, `Regulated product: ${regulated.map((r) => r.name).join(", ")}`, settings.ai.handoffMessage); return true; }
   return askNext(org, conv, settings, all, draft, lang, { started: true });
+}
+
+const PRICE_ASK = /\b(?:price|prices|dam|daam|koto|how much|cost|rate)\b|দাম|কত/i;
+// The question of the guard: both orders line by line, and three buttons. The new items wait in draft.pendingNew (not in
+// draft.items, so the sidebar, the cart and the quote still show only the order that is really open).
+async function askPrevious(org, conv, all, d, lines, lang, details = {}) {
+  const shown = (list) => list.map((l) => draftLine(all, l) || l).filter((l) => l && l.name);
+  conv.draft = { ...d, status: "collecting", pendingNew: { items: lines.map((l) => ({ productId: l.productId, variantId: l.variantId || null, qty: l.qty })), details, at: new Date() } };
+  conv.markModified("draft");
+  messenger.addMessage(conv, "system", `Customer asked for another product while an order is open (${flow.itemsShort(d)}): asked previous / new / both`);
+  await sendOrderText(org, conv, flow.previousOrderText(d.items, shown(lines), lang), { intent: "order" }, flow.PREVIOUS_BUTTONS[lang] || flow.PREVIOUS_BUTTONS.bn);
+  return true;
+}
+// Their choice: "new" = the old draft is gone completely (items, cart, quote) and the new items are the order; "previous"
+// = the new items are dropped; "combine" = both, the same product's quantities added up
+async function choosePrevious(org, settings, conv, d, pick, lang) {
+  const all = (await catalogue.onSale(org)).map(flow.plain);
+  const { pendingNew, ...rest } = d;
+  const old = (d.items || []).map((i) => ({ productId: String(i.productId), variantId: i.variantId || null, qty: i.qty }));
+  const add = pendingNew.items.map((i) => ({ ...i, productId: String(i.productId) }));
+  let items;
+  if (pick === "new") {
+    messenger.addMessage(conv, "system", `Previous unconfirmed order discarded by the customer (${flow.itemsShort(d)}); new order started`);
+    await Cart.updateMany({ organizationId: org, conversationId: conv._id, status: "open" }, { status: "cancelled", lastActiveAt: new Date() }).catch(() => {});
+    conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, urgency: d.urgency, version: (d.version || 0) + 1, items: [], status: "collecting" };
+    items = add;
+  } else if (pick === "combine") {
+    conv.draft = { ...rest, items: [], status: "collecting" };
+    items = old.map((i) => ({ ...i }));
+    for (const n of add) {
+      const same = items.find((i) => i.productId === n.productId && String(i.variantId || "") === String(n.variantId || ""));
+      if (same) same.qty += n.qty; else items.push(n);
+    }
+  } else {
+    conv.draft = { ...rest, status: "collecting" };
+    items = old;
+  }
+  conv.markModified("draft");
+  const draft = updateDraft(conv, settings, all, { items, ...(pick === "previous" ? {} : pendingNew.details || {}) });
+  delete draft.pendingNew;
+  if (pick !== "previous") conv.lastProductIds = add.map((i) => i.productId);
+  await saveCart(org, conv, draft);
+  return askNext(org, conv, settings, all, draft, lang, { started: true });
+}
+// "What am I ordering now?": the open order line by line with the quote, from rules
+async function currentOrderAnswer(org, settings, conv, d, lang) {
+  const all = d.pendingNew?.items?.length ? (await catalogue.onSale(org)).map(flow.plain) : [];
+  const text = d.pendingNew?.items?.length
+    ? flow.previousOrderText(d.items, d.pendingNew.items.map((l) => draftLine(all, l)).filter(Boolean), lang)
+    : flow.currentOrderText(d, draftTotal(d), (d.items || []).length ? draftMissing(d) : [], lang, settings.zones);
+  gateway.ruleAnswer(org, "support.reply");
+  const buttons = d.pendingNew?.items?.length ? flow.PREVIOUS_BUTTONS[lang] || flow.PREVIOUS_BUTTONS.bn : d.status === "awaiting_confirm" ? BUTTONS : [];
+  const m = await messenger.reply(org, conv, "ai", text, buttons);
+  if (m) m.meta = { via: "rules", intent: "order_status", confidence: 100 };
+  conv.slaDueAt = null;
+  return true;
 }
 
 // The order being put together is dropped: the items go, the customer's details stay (for a next order), its cart is
@@ -853,6 +917,13 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   const t = String(words || "").trim();
   if (!t) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
+  // the answer to "previous order, new order, or both?" (PREVIOUS_ORDER_GUARD); anything else and the question lapses
+  if (d.pendingNew?.items?.length) {
+    const pick = flow.previousChoice(t);
+    if (pick) return choosePrevious(org, settings, conv, d, pick, lang);
+    if (!flow.asksCurrentOrder(t)) { const { pendingNew, ...rest } = d; conv.draft = rest; conv.markModified("draft"); d = rest; }
+  }
+  if (flow.asksCurrentOrder(t)) return currentOrderAnswer(org, settings, conv, d, lang);
   // "KS 59 বাদ দেন" / "KS 59 bad din" with more in the cart: only that line goes, not the whole order (spec v3 E17)
   if ((d.items || []).length > 1 && /বাদ|\bbaa?d d|\bremove\b|\bdelete\b|lagbe na|লাগবে না|chai na|চাই না/i.test(t)) {
     const inCart = namedProducts((await catalogue.onSale(org)).map(flow.plain), normalizeText(t)).filter((p) => d.items.some((i) => String(i.productId) === p._id));
@@ -1078,6 +1149,7 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   if (d.status !== "awaiting_confirm") {
     const canned = await support.cannedAnswer(org, ownWords);
     if (canned) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", canned.answer); m.meta = { via: "quick answer", id: canned._id }; return; }
+    if (flow.asksCurrentOrder(ownWords)) return currentOrderAnswer(org, settings, conv, d, flow.chatLanguage(conv, ownWords, writtenIn));
     // "10 ta order korbo" / "Medical Face Shield nibo": the order by rules (which product, price × quantity, details)
     if (!adFresh && (await orderTurn(org, settings, conv, ownWords, d, null))) return;
     const empty = !(d.items || []).length;
@@ -2049,5 +2121,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { _test: { orderTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
+module.exports = { _test: { orderTurn, draftTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
   photoTurn, severalProducts, qtyFor, productWords, extractItems, productByCode, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

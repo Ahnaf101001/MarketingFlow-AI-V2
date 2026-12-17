@@ -413,8 +413,8 @@ test("order: \"I want both of them. 10 each.\" orders BOTH products the chat was
     assert.ok(t.fee > 0);
     assert.equal(t.total, 68580 + t.fee);
     const card = r.sent.find((x) => /^🧾/u.test(x)) || "";
-    assert.match(card, /KS 59 Domestic Scale × 10 = ৳45,720/);
-    assert.match(card, /BS 55 Illuminated Cosmetic Mirror × 10 = ৳22,860/);
+    assert.match(card, /KS 59 Domestic Scale: 10 × ৳4,572 = ৳45,720/);
+    assert.match(card, /BS 55 Illuminated Cosmetic Mirror: 10 × ৳2,286 = ৳22,860/);
     assert.match(card, /Products \(20 pcs\): ৳68,580/);
     assert.ok(card.includes(`Total (cash on delivery): ${taka(68580 + t.fee)}`), card);
     assert.equal(conv.draft.status, "awaiting_confirm");
