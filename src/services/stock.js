@@ -87,7 +87,7 @@ async function reserveAll(org, lines, { orderNo, orderId = null, minutes = 0, wa
     }
     return true;
   }).catch((e) => { if (e.noStock) return false; throw e; });
-  if (done) await afterChange(org, lines);
+  if (done) await afterChange(org, lines, "reserve");
   return done ? { ok: true } : { ok: false, line: missing.line };
 }
 
@@ -108,7 +108,7 @@ async function closeReservations(org, orderNo, outcome, { reason, refId = null, 
       touched.push(r);
     }
   });
-  if (touched.length) await afterChange(org, touched);
+  if (touched.length) await afterChange(org, touched, outcome === "deducted" ? "confirm" : outcome || "release");
   return touched;
 }
 
@@ -185,7 +185,7 @@ async function adjust(org, productId, variantId, change, reason, note = "", { wa
     await logMovement(org, product, variantId, { onHandChange: change, reason, note, warehouseId: w, by, refId }, session);
     return product;
   });
-  await afterChange(org, [{ productId, variantId }]);
+  await afterChange(org, [{ productId, variantId }], "adjust");
   return p;
 }
 
@@ -225,7 +225,7 @@ async function expireReservations() {
 }
 
 // After stock moved: forget AI answers about these products, and tell the shop when it is low
-async function afterChange(org, lines) {
+async function afterChange(org, lines, moment = "") {
   const ids = [...new Set(lines.flatMap(partsOf).map((l) => l.productId))];
   require("../ai/gateway").invalidate(org, ...ids.map((i) => `product:${i}`)).catch(() => {});
   const rows = await Product.find({ organizationId: org, _id: { $in: ids }, alwaysAvailable: { $ne: true } }).select("name lowStockAt variants").lean();
@@ -233,6 +233,8 @@ async function afterChange(org, lines) {
     const available = p.variants.reduce((s, v) => s + (v.available || 0), 0);
     if (available <= (p.lowStockAt ?? 5)) await require("../platform/events").emit(org, "stock.low", { productId: p._id, name: p.name, available, reorderPoint: p.lowStockAt ?? 5 }, { id: `low:${p._id}:${new Date().toISOString().slice(0, 10)}` });
   }
+  // the dashboard's "Low Stock & Urgent Refill" card (one card, deduplicated): services/inventory.js
+  await require("./inventory").checkLowStock(org, ids, { moment }).catch((e) => console.warn("low stock card:", e.message));
 }
 
 /* ---------- lines ---------- */

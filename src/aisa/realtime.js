@@ -5,7 +5,7 @@
 const M = require("../models");
 const { runSystem } = require("../lib/tenant");
 
-const EVENTS = ["message.created", "message.status", "conversation.updated", "order.updated", "usage.updated"];
+const EVENTS = ["message.created", "message.status", "conversation.updated", "order.updated", "usage.updated", "notification.created"];
 let io = null, timer = null, counter = 0;
 const seq = () => Date.now() * 1000 + (counter = (counter + 1) % 1000); // ordered cursor: ms × 1000 + counter
 let lastSeq = seq();

@@ -37,7 +37,8 @@ const pctTaka = (amount, pct) => Math.floor(M.percent(amount, pct) + 0.5 - 1e-9)
 const outside = (zone) => /outside|baire|বাইরে/i.test(String(zone?.key || zone?.name || ""));
 
 // items: [{ key, name, price, qty, unit, bulk, stock, variantName }]; zone: { name, fee, freeOver }; coupon: "EID10"
-function quote(items, { pricing = NO_PRICING, zone = null, coupon = "" } = {}) {
+// express: { surcharge } from evaluateOrderPriority -> delivery = standard fee (or 0 when free) + the fast-delivery surcharge
+function quote(items, { pricing = NO_PRICING, zone = null, coupon = "", express = null } = {}) {
   const cfg = { ...NO_PRICING, ...pricing };
   const issues = [];
   const lines = (items || []).map((it) => {
@@ -70,14 +71,16 @@ function quote(items, { pricing = NO_PRICING, zone = null, coupon = "" } = {}) {
   const afterCoupon = M.sub(subtotal, couponDisc);
   const fee = Number(zone?.fee) || 0;
   const free = (cfg.freeDeliveryMin > 0 && afterCoupon >= cfg.freeDeliveryMin) || (Number(zone?.freeOver) > 0 && afterCoupon >= Number(zone.freeOver));
-  const delivery = !zone || free ? 0 : fee;
+  const standardDelivery = !zone || free ? 0 : fee;
+  const expressSurcharge = zone && express && Number(express.surcharge) > 0 ? Number(express.surcharge) : 0;
+  const delivery = M.add(standardDelivery, expressSurcharge);
   const total = M.add(afterCoupon, delivery);
 
   const [advMin, advPct] = cfg.advanceOver;
   let advance = advMin > 0 && advPct > 0 && total >= advMin ? Math.ceil(M.percent(total, advPct) / 10) * 10 : 0;
   if (cfg.advanceOutsideDelivery && outside(zone) && delivery > 0) advance = Math.max(advance, delivery);
   const pcs = lines.reduce((n, l) => n + (l.unit === "kg" ? 0 : l.qty > 0 ? l.qty : 0), 0);
-  return { lines, pcs, grossTotal, tierDisc: M.sub(grossTotal, subtotal), subtotal, couponDisc, coupon: couponDisc ? code : "", afterCoupon, delivery, total, advance, codDue: M.sub(total, advance), issues };
+  return { lines, pcs, grossTotal, tierDisc: M.sub(grossTotal, subtotal), subtotal, couponDisc, coupon: couponDisc ? code : "", afterCoupon, standardDelivery, expressSurcharge, delivery, total, advance, codDue: M.sub(total, advance), issues };
 }
 
 // "15 hajar takay koyta KS 32 hobe?": the most whole pieces the budget buys, tiers included, and what is left
@@ -102,7 +105,56 @@ const draftItems = (d, products = []) => (d?.items || []).map((i) => {
   return { key: String(i.productId), name: i.name, variantName: i.variantName || "", price: Number(i.price) || 0, qty: Number(i.qty) || 0, unit: p?.unit === "kg" ? "kg" : "piece", bulk: p ? p.bulkEligible !== false : true, stock: i.available ?? undefined };
 });
 function quoteDraft(d, settings = {}, products = []) {
-  return quote(draftItems(d, products), { pricing: pricingOf(settings), zone: d?.zone ? { name: d.zone.name, fee: d.zone.baseFee ?? d.zone.fee, freeOver: d.zone.freeOver || 0 } : null, coupon: d?.coupon || "" });
+  return quote(draftItems(d, products), { pricing: pricingOf(settings), zone: d?.zone ? { name: d.zone.name, fee: d.zone.baseFee ?? d.zone.fee, freeOver: d.zone.freeOver || 0 } : null, coupon: d?.coupon || "", express: d?.urgency?.tier === "URGENT_EXPRESS" ? { surcharge: d.urgency.surcharge } : null });
 }
 
-module.exports = { quote, quoteDraft, maxForBudget, changeDue, pricingOf, draftItems, NO_PRICING };
+/* ---------- Urgency: evaluateOrderPriority (deterministic, no AI) ----------
+   URGENT_EXPRESS when the customer asks for speed (urgent, emergency, ajkei lagbe, আজকেই লাগবে, কাল সকালের মধ্যে, same day,
+   express, fast delivery, তাড়াতাড়ি, a gift for today / tomorrow) or the total reaches the shop's VIP threshold.
+   The surcharge is the shop's own per zone class (Setup → Policies): inside Dhaka / suburbs / outside Dhaka. */
+const URGENT = [
+  ["urgent", /\burgent(?:ly)?\b|\burgnt\b|\bkhub (?:dorkar|joruri)\b/i],
+  ["emergency", /\bemergency\b|\bimargency\b|জরুরি|জরুরী|\bjoruri\b|\bjorur[iy]\b/i],
+  ["today", /\baj(?:k[ei]|ke|kei)?\s*(?:i\s*)?(?:lagbe|dorkar|chai|pathan|deliver)|আজ(?:কে|কেই|কের মধ্যে|ই)\s*(?:লাগবে|দরকার|চাই|পাঠান|ডেলিভারি)|আজকের মধ্যে|\btoday(?:'s)? (?:delivery|lagbe|dorkar|need|within)|\bneed (?:it )?today\b|\bajker moddhe\b|\baj(?:ker)? moddhe\b/i],
+  ["tomorrow_morning", /কাল(?:কে)? সকালের মধ্যে|\bkal(?:ke)? sokal(?:er)? moddhe\b|\bby tomorrow morning\b/i],
+  ["same_day", /\bsame[\s-]?day\b|একই দিনে|সেম ডে/i],
+  ["express", /\bexpress\b|এক্সপ্রেস|\bexpres\b/i],
+  ["fast", /\bfast (?:delivery|deliver|pathan|shipping)\b|\bquick delivery\b|\btara ?tari\b|\btaratari\b|তাড়াতাড়ি|তারাতারি|দ্রুত|\bdruto\b|\basap\b/i],
+  ["gift_today", /\bgift\b.{0,25}\b(?:today|tomorrow|aj|kal)\b|\b(?:today|tomorrow|aj|kal)\b.{0,25}\bgift\b|গিফট.{0,20}(?:আজ|কাল)|(?:আজ|কাল).{0,20}গিফট|উপহার.{0,20}(?:আজ|কাল)/i],
+];
+const NOT_URGENT = /\b(?:not|no|na|nai|nei)\s+(?:urgent|rush|hurry|joruri|taratari)\b|\b(?:urgent|joruri|taratari)\s+(?:na|nai|nei|noy)\b|জরুরি না|জরুরি নয়|তাড়া নেই|তাড়াহুড়ো নেই|\bno rush\b|\bslowly\b|ধীরে/i;
+
+const expressOf = (settings) => {
+  const c = settings?.commerce || settings || {};
+  const num = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : d);
+  return { enabled: c.expressEnabled !== false, inside_dhaka: num(c.expressInside, 100), sub_dhaka: num(c.expressSub, 150), outside_dhaka: num(c.expressOutside, 200), chargeVip: !!c.expressChargeVip, vipThreshold: num(c.vipThreshold, 20000) };
+};
+const notUrgent = (text) => NOT_URGENT.test(String(text || "").normalize("NFC"));
+function urgencySignals(text) {
+  const t = String(text || "").normalize("NFC");
+  if (!t.trim() || NOT_URGENT.test(t)) return [];
+  return URGENT.filter(([, re]) => re.test(t)).map(([k]) => k);
+}
+// input: { text, total, zone, district, address, zoneClass }; settings: the org (or its commerce)
+function evaluateOrderPriority(input = {}, settings = {}) {
+  const cfg = expressOf(settings);
+  const signals = urgencySignals(input.text);
+  const zoneClass = input.zoneClass || require("../lib/places").zoneClassOf({ zone: input.zone?.name || input.zone, district: input.district, address: input.address });
+  const vip = cfg.vipThreshold > 0 && Number(input.total) >= cfg.vipThreshold;
+  const asked = signals.length > 0 || !!input.asked;
+  if (!asked && !vip) return { tier: "STANDARD", priority: "normal", deliverySpeed: "standard", surcharge: 0, signals: [], vip: false, zoneClass, reason: "" };
+  const charge = cfg.enabled && (asked || cfg.chargeVip);
+  const surcharge = charge ? cfg[zoneClass] || 0 : 0;
+  const reason = [asked ? `customer asked for fast delivery (${signals.join(", ") || "express"})` : "", vip ? `VIP total ${input.total} ≥ ${cfg.vipThreshold}` : ""].filter(Boolean).join(" · ");
+  return { tier: "URGENT_EXPRESS", priority: "urgent", deliverySpeed: cfg.enabled ? "express" : "standard", surcharge, signals, vip, zoneClass, reason, asked };
+}
+// "Standard Delivery ৳80 + Fast/Urgent Surcharge ৳100 = Total Delivery ৳180" (Bangla or English)
+function deliveryBreakdown(q, lang = "bn") {
+  const tk = (n) => `৳${Number(n || 0).toLocaleString("en-IN")}`;
+  if (!q?.expressSurcharge) return null;
+  return lang === "en"
+    ? `Standard Delivery ${tk(q.standardDelivery)} + Fast/Urgent Surcharge ${tk(q.expressSurcharge)} = Total Delivery ${tk(q.delivery)}`
+    : `স্ট্যান্ডার্ড ডেলিভারি ${tk(q.standardDelivery)} + দ্রুত/আর্জেন্ট চার্জ ${tk(q.expressSurcharge)} = মোট ডেলিভারি ${tk(q.delivery)}`;
+}
+
+module.exports = { quote, quoteDraft, maxForBudget, changeDue, pricingOf, draftItems, NO_PRICING, evaluateOrderPriority, urgencySignals, notUrgent, expressOf, deliveryBreakdown };

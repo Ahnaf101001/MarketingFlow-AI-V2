@@ -1,5 +1,5 @@
 // Home: what to do now, sales, what the AI did for you, the last 7 days, the latest orders.
-import { get } from "../api.js";
+import { get, post } from "../api.js";
 import { esc, taka, num, onAction, greeting, icon } from "../ui.js";
 import { session } from "../app.js";
 import { showDay } from "../tz.js";
@@ -15,8 +15,45 @@ export async function render(root) {
   onAction(root, {
     period: (el) => { period = el.dataset.p; draw(root); },
     open: (el) => { location.hash = `orders?open=${el.dataset.id}`; },
+    seen: async (el) => { await post(`/api/alerts/${el.dataset.id}/read`); draw(root); },
   });
   await draw(root);
+  live(root);
+}
+
+/* ---------- live alerts: urgent orders and low stock arrive over Socket.IO (aisa/realtime.js, "notification.created") ---------- */
+let socket = null, liveRoot = null, redraw = null;
+function live(root) {
+  liveRoot = root;
+  const start = () => {
+    if (socket) return;
+    socket = window.io("/", { path: "/api/v1/socket", transports: ["websocket", "polling"], auth: { cursor: Date.now() * 1000 } });
+    socket.on("event", (e) => {
+      if (e.type !== "notification.created" || !liveRoot?.isConnected) return;
+      clearTimeout(redraw);
+      redraw = setTimeout(() => draw(liveRoot).catch(() => {}), 400); // several at once: one redraw
+    });
+    socket.on("revoked", () => { socket?.close(); socket = null; });
+  };
+  if (window.io) return start();
+  if (document.querySelector("script[data-rt]")) return;
+  const s = document.createElement("script");
+  s.src = "/api/v1/socket/socket.io.min.js"; s.dataset.rt = "1"; s.onload = start;
+  document.head.append(s);
+}
+
+// ⚡ urgent orders (each links to the order and names its courier) and the one "Low Stock & Urgent Refill" card
+function alertCards(a) {
+  if (!a) return "";
+  const urgent = (a.urgent || []).map((n) => `<div class="m-row"><div class="m-row-main"><a href="#${esc(n.view || "orders")}"><b>${esc(n.title)}</b></a><div class="small muted">${esc(n.message || "")}</div></div>
+      <div class="row">${n.data?.orderId ? `<a class="btn sm" href="#orders?open=${esc(n.data.orderId)}">${esc(t("Open order"))}</a>` : ""}<a class="btn sm light" href="#fulfilment">${esc(n.data?.courier ? `${t("Courier")}: ${n.data.courier}` : t("Pick courier"))}</a><button class="btn sm light" data-action="seen" data-id="${esc(n._id)}">${esc(t("Seen"))}</button></div></div>`).join("");
+  const low = a.lowStock?.count ? `<div class="card alert-card low-card"><div class="row between"><h3>📉 ${esc(t("Low Stock & Urgent Refill"))}</h3><span class="m-count tone-pink">${a.lowStock.count}</span></div>
+      <p class="small muted">${esc(t("At or below their refill level, sold out first."))}</p>
+      <div class="m-list">${a.lowStock.items.slice(0, 6).map((i) => `<div class="m-row"><div class="m-row-main"><b>${esc(i.sku || i.name)}</b> <span class="small muted">${esc(i.sku ? i.name : "")}</span></div><span class="${i.available <= 0 ? "down" : ""}">${num(i.available)} / ${num(i.threshold)}</span></div>`).join("")}</div>
+      ${a.lowStock.count > 6 ? `<p class="small muted">+${a.lowStock.count - 6} ${esc(t("more"))}</p>` : ""}
+      <div class="row mt"><a class="btn sm" href="#inventory?low=1">${esc(t("Restock / Stock +/-"))}</a></div></div>` : "";
+  const up = urgent ? `<div class="card alert-card urgent-card"><div class="row between"><h3>⚡ ${esc(t("Urgent orders"))}</h3><span class="m-count tone-red">${a.urgent.length}</span></div><div class="m-list">${urgent}</div></div>` : "";
+  return up || low ? `<div class="grid2 home-grid">${up}${low}</div>` : "";
 }
 
 // Shown to a new shop until the four first steps are done
@@ -94,7 +131,7 @@ function doNow(todo, pageConnected) {
 }
 
 async function draw(root) {
-  const o = await get(`/api/overview?period=${period}`);
+  const [o, alerts] = await Promise.all([get(`/api/overview?period=${period}`), get("/api/alerts").catch(() => null)]);
   const label = { today: "today", "7d": "in the last 7 days", "30d": "in the last 30 days" }[period];
   const first = String(session.me?.user?.name || "").split(" ")[0];
   const setup = gettingStarted(o.setup);
@@ -102,7 +139,8 @@ async function draw(root) {
     <div class="page-head home-head"><div><h1>${greeting()}${first ? `, ${esc(first)}` : ""} 👋</h1><p>Here is your shop ${label}. Cancelled orders are not counted.</p></div>
       <div class="tabs">${[["today", "Today"], ["7d", "7 days"], ["30d", "30 days"]].map(([k, l]) => `<button class="tab ${k === period ? "on" : ""}" data-action="period" data-p="${k}">${l}</button>`).join("")}</div></div>
     ${setup}
-    <div class="kpis ${setup ? "mt" : ""}">
+    ${alertCards(alerts)}
+    <div class="kpis ${setup || alerts?.urgent?.length || alerts?.lowStock?.count ? "mt" : ""}">
       <div class="kpi"><div class="label">Sales</div><div class="value">${taka(o.sales.revenue)}</div><p>${label} ${changeText(o.sales.revenueChange)}</p></div>
       <div class="kpi"><div class="label">Orders</div><div class="value">${num(o.sales.orders)}</div><p>${label} ${changeText(o.sales.ordersChange)}</p></div>
       <div class="kpi"><div class="label">Taken by the AI</div><div class="value">${num(o.sales.aiOrders)}</div><p>orders from chats & comments</p></div>

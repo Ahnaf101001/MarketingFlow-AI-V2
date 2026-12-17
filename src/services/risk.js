@@ -2,7 +2,7 @@
 // the score only decides whether a person looks at the order first.
 const { RiskRule, RiskAssessment, Order, ReturnRequest, Payment, Customer } = require("../models");
 const { fail } = require("../lib/errors");
-const { addressKey } = require("../lib/places");
+const { addressKey, districtMismatch, findDistrict } = require("../lib/places");
 const { isValidPhone } = require("../lib/utils");
 const { audit } = require("../platform/audit");
 
@@ -75,6 +75,122 @@ const CHECKS = {
   contact: async (o) => (!isValidPhone(o.phone) || /(\d)\1{6,}/.test(o.phone) || /0123456|1234567|9876543/.test(o.phone)) && "The phone number has an unusual pattern",
 };
 
+/* ---------- Fake-order guard (scoreOrderFraud) ----------
+   A deterministic score 0-100 from facts about the order, worked out in code (never by an AI):
+   LOW < 35 goes on by itself · MEDIUM 35-69 = requires_verification + a Risk Center review item ·
+   HIGH 70-89 / FAKE >= 90 = suspected_fake, on hold, no courier until a person releases it. */
+const BD_PHONE = /^(?:\+?88)?01[3-9]\d{8}$/;
+const FRAUD_LEVELS = [[90, "FAKE"], [70, "HIGH"], [35, "MEDIUM"], [0, "LOW"]];
+const fraudLevelOf = (score) => FRAUD_LEVELS.find(([min]) => score >= min)[1];
+const PLACEHOLDER_NAME = /^(?:test(?:ing)?\d*|asdf\w*|qwer\w*|xyz|abc|abcd|aaa+|xxx+|zzz+|na|n\/a|none|nil|null|demo|fake|dummy|sample|customer|name|unknown|\.+|-+|\d+|টেস্ট|নাম)$/i;
+const ADDRESS_HINT = /\d|house|home|road|rd\b|lane|block|sector|flat|floor|holding|para|bazar|bazaar|market|mor\b|more\b|near|opposite|beside|behind|school|mosque|masjid|college|hospital|station|stand|village|vill|post|upazila|thana|বাসা|বাড়ি|রোড|লেন|ব্লক|সেক্টর|ফ্ল্যাট|তলা|পাড়া|বাজার|মোড়|পাশে|কাছে|সামনে|মসজিদ|স্কুল|গ্রাম|থানা|উপজেলা/i;
+
+function digitsOf(phone) { return String(phone || "").replace(/\D/g, "").replace(/^88(?=01)/, ""); }
+function phoneProblem(phone) {
+  const raw = String(phone || "").replace(/[\s-]/g, "");
+  if (!BD_PHONE.test(raw)) return { points: 40, reason: "The phone number is not a valid Bangladeshi mobile number" };
+  const d = digitsOf(raw), tail = d.slice(3);
+  if (/(\d)\1{5,}/.test(tail) || new Set(tail).size <= 2 || /12345678|23456789|87654321|98765432|01234567/.test(d)) return { points: 35, reason: "The phone number looks made up (repeated or running digits)" };
+  return null;
+}
+function nameProblem(name) {
+  const n = String(name || "").trim();
+  const words = n.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!n || PLACEHOLDER_NAME.test(n) || words.some((w) => /^(test|asdf|qwerty|fake|dummy)$/.test(w))) return { points: 30, reason: `The name "${n.slice(0, 30)}" looks like a placeholder` };
+  if (/^[^\p{L}]+$/u.test(n) || /(.)\1{3,}/i.test(n)) return { points: 20, reason: "The name has no real letters or repeats one letter" };
+  return null;
+}
+// Keyboard mash: long Latin words without vowels, "asdf"-rows, one letter many times
+function gibberish(text) {
+  const t = String(text || "").toLowerCase();
+  if (/(asdf|qwer|zxcv|hjkl|sdfg|dfgh|jkjk|abcabc)/.test(t) || /([a-z])\1{3,}/.test(t)) return true;
+  const latin = t.match(/[a-z]{5,}/g) || [];
+  const noVowel = latin.filter((w) => !/[aeiouy]/.test(w));
+  return latin.length > 0 && noVowel.length / latin.length >= 0.5;
+}
+function addressProblems2(address, district) {
+  const a = String(address || "").trim(), out = [];
+  if (gibberish(a)) out.push({ rule: "address_gibberish", points: 30, reason: "The address looks like random letters" });
+  else if (a.length < 12) out.push({ rule: "address_short", points: 15, reason: "The address is very short" });
+  if (!ADDRESS_HINT.test(a)) out.push({ rule: "address_landmark", points: 10, reason: "No house, road or landmark in the address" });
+  const mismatch = districtMismatch(a, district);
+  if (mismatch) out.push({ rule: "district_mismatch", points: 20, reason: mismatch });
+  if (!district && !findDistrict(a)) out.push({ rule: "district_unknown", points: 5, reason: "The district is not known" });
+  return out;
+}
+
+// Pure: the order + what the database knows -> { score, level, reasonFactors }. Tested without a database.
+// ctx: { history: { returned, fakes, doorstep, flagged }, velocity: { psid, phone, ip }, vipThreshold, codVerified }
+function fraudFactors(order, ctx = {}) {
+  const f = [];
+  const push = (rule, points, reason) => f.push({ rule, points, reason });
+  const ph = phoneProblem(order.phone);
+  if (ph) push(ph.points === 40 ? "phone_invalid" : "phone_dummy", ph.points, ph.reason);
+  const nm = nameProblem(order.customerName);
+  if (nm) push("name_placeholder", nm.points, nm.reason);
+  if (order.fulfilment?.mode !== "pickup" && order.fulfilment?.mode !== "digital") for (const x of addressProblems2(order.address, order.district)) push(x.rule, x.points, x.reason);
+  const h = ctx.history || {};
+  const bad = (h.fakes || 0) + (h.doorstep || 0);
+  if (bad) push("history_fake", Math.min(45, 25 * bad), `${bad} earlier order(s) from this phone were fake or refused at the door`);
+  if (h.returned) push("history_rto", Math.min(30, 12 * h.returned), `${h.returned} earlier parcel(s) to this phone came back (RTO)`);
+  if (h.flagged) push("customer_flagged", 30, "The customer is marked as fake / blacklisted in the CRM");
+  const v = ctx.velocity || {};
+  const burst = Math.max(v.psid || 0, v.phone || 0, v.ip || 0);
+  if (burst >= 5) push("velocity", 40, `${burst} orders from the same chat / phone / connection in the last hour`);
+  else if (burst >= 3) push("velocity", 25, `${burst} orders from the same chat / phone / connection in the last hour`);
+  const vip = Number(ctx.vipThreshold) || 0;
+  if (vip && order.paymentMethod === "COD" && !order.paid && !(order.codVerified || ctx.codVerified) && Number(order.total) >= vip) push("cod_unverified_high", 20, `Cash on delivery of ${order.total} (at or above ${vip}) and the customer is not verified`);
+  const score = Math.min(100, f.reduce((s, x) => s + x.points, 0));
+  return { score, level: fraudLevelOf(score), reasonFactors: f };
+}
+
+// What the database knows about this phone / chat / connection
+async function fraudContext(org, order, { ip = "" } = {}) {
+  const phone = order.phone, hour = new Date(Date.now() - 3600e3), not = { $ne: order._id };
+  const [returned, fakes, doorstep, customer, byPhone, byPsid, byIp, o] = await Promise.all([
+    phone ? Order.countDocuments({ organizationId: org, phone, _id: not, status: "returned" }) : 0,
+    phone ? Order.countDocuments({ organizationId: org, phone, _id: not, suspected_fake: true, status: "cancelled" }) : 0,
+    phone ? Order.countDocuments({ organizationId: org, phone, _id: not, status: "cancelled", "history.note": /doorstep|refused|rejected at|fake|ফেক|নেয়নি|রিসিভ করেনি/i }) : 0,
+    phone ? Customer.findOne({ organizationId: org, phone }).select("tags").lean() : null,
+    phone ? Order.countDocuments({ organizationId: org, phone, createdAt: { $gte: hour } }) : 0,
+    order.psid ? Order.countDocuments({ organizationId: org, psid: order.psid, createdAt: { $gte: hour } }) : 0,
+    ip ? Order.countDocuments({ organizationId: org, clientIp: ip, createdAt: { $gte: hour } }) : 0,
+    require("../models").Organization.findById(org).select("commerce").lean(),
+  ]);
+  const flagged = (customer?.tags || []).some((t) => /fake|fraud|blacklist|black list|scam/i.test(t));
+  const vipThreshold = Number(o?.commerce?.vipThreshold) || Number(o?.commerce?.highValueOver) || 20000;
+  return { history: { returned, fakes, doorstep, flagged }, velocity: { phone: byPhone, psid: byPsid, ip: byIp }, vipThreshold };
+}
+
+async function scoreOrderFraud(org, order, opts = {}) {
+  const o = order.toObject?.() || order;
+  return fraudFactors(o, await fraudContext(org, o, opts));
+}
+
+// Writes the outcome on the order (a mongoose document) and the Risk Center. Returns the fraud result.
+async function applyFraud(org, order, result, { assessmentId = null } = {}) {
+  order.fraud = { score: result.score, level: result.level, reasonFactors: result.reasonFactors, screenedAt: new Date() };
+  order.reasonFactors = result.reasonFactors.map((f) => f.reason);
+  if (result.level === "LOW") return result;
+  const status = result.level === "MEDIUM" ? "verify" : "needs_review";
+  const factors = result.reasonFactors.map((f) => ({ rule: `fraud.${f.rule}`, name: "Fake-order guard", points: f.points, reason: f.reason }));
+  const existing = assessmentId && (await RiskAssessment.findOne({ _id: assessmentId, organizationId: org }));
+  let row = existing;
+  if (existing) {
+    const keep = (existing.factors || []).filter((x) => !String(x.rule).startsWith("fraud."));
+    Object.assign(existing, { factors: [...keep, ...factors], score: Math.max(existing.score, result.score), level: result.level === "MEDIUM" ? (existing.level === "Low" ? "Medium" : existing.level) : "Critical", status: existing.status === "needs_review" ? "needs_review" : status });
+    await existing.save();
+  } else {
+    row = await RiskAssessment.create({ organizationId: org, orderId: order._id, orderNo: order.orderNo, phone: order.phone, score: result.score, level: result.level === "MEDIUM" ? "Medium" : "Critical", factors, status });
+  }
+  order.fraud.assessmentId = row._id;
+  if (result.level === "MEDIUM") order.requires_verification = true;
+  else { order.suspected_fake = true; order.requires_verification = true; }
+  return result;
+}
+// A person released the order in the Risk Center: it may go to a courier now
+const fraudBlocks = (order) => !!order?.suspected_fake && !order?.fraud?.releasedAt;
+
 async function assess(org, order) {
   const factors = [];
   for (const r of await rulesOf(org)) {
@@ -97,7 +213,10 @@ async function review(org, id, { decision, note = "", user }) {
   await r.save();
   await audit(org, `risk.${decision}`, { entity: "Order", entityId: r.orderId, summary: `#${r.orderNo} score ${r.score} ${r.level}`, actor: user });
   const orders = require("./orders");
-  if (decision === "release") await orders.tryRelease(org, r.orderId, user.name, `Risk review: released${note ? ` (${note})` : ""}`);
+  if (decision === "release") {
+    await Order.updateOne({ _id: r.orderId, organizationId: org }, { $set: { suspected_fake: false, requires_verification: false, "fraud.releasedAt": new Date(), "fraud.releasedBy": user.name } });
+    await orders.tryRelease(org, r.orderId, user.name, `Risk review: released${note ? ` (${note})` : ""}`);
+  }
   if (decision === "reject") await orders.changeStatus(org, r.orderId, "cancelled", { by: user.name, note: `Risk review: ${note}`, tell: false });
   if (decision === "verify") await sendVerification(org, r.orderId);
   return r.toObject();
@@ -130,4 +249,4 @@ async function returnPatterns(org) {
   return Customer.find({ organizationId: org, returns: { $gte: 3 } }).select("name phone orderCount returns").sort({ returns: -1 }).limit(50).lean();
 }
 
-module.exports = { RULES, rulesOf, assess, review, analytics, levelOf, returnPatterns, sendVerification };
+module.exports = { RULES, rulesOf, assess, review, analytics, levelOf, returnPatterns, sendVerification, scoreOrderFraud, fraudFactors, fraudContext, applyFraud, fraudBlocks, fraudLevelOf, phoneProblem, nameProblem, gibberish, BD_PHONE };

@@ -24,7 +24,7 @@ const WORKFLOWS = [
   { key: "WF-COM-001", name: "CRM Data Processing", event: "customer.created", steps: ["crm.normalise", "crm.segment"] },
   { key: "WF-COM-002", name: "Email Notifications", event: "notify.email", steps: ["notify.email"] },
   { key: "WF-COM-003", name: "WhatsApp Notifications", event: "notify.whatsapp", steps: ["notify.whatsapp"] },
-  { key: "WF-COM-004", name: "Order Confirmation", event: "order.confirmed", steps: ["order.check_stock", "order.invoice", "order.notify"] },
+  { key: "WF-COM-004", name: "Order Confirmation", event: "order.confirmed", steps: ["order.check_stock", "order.invoice", "order.notify", "courier.assign"] },
   { key: "WF-COM-005", name: "Reservation Expiry", event: "order.reservation_expired", steps: ["order.notify_expired"] },
   { key: "WF-COM-006", name: "Payment Confirmation", event: "payment.confirmed", steps: ["payment.verify", "payment.fulfil"] },
   { key: "WF-COM-007", name: "Shipment & Tracking", event: "order.shipped", steps: ["shipment.tracking", "shipment.notify"] },
@@ -39,6 +39,10 @@ const WORKFLOWS = [
   // a person pressed "Scan & add automatically": the step adds nothing without that one-time approval
   { key: "WF-COM-017", name: "Meta Product Discovery", event: "meta.products_scan", steps: ["products.discover_meta", "products.popularity"] },
   { key: "WF-COM-018", name: "Product Popularity", event: "products.popularity_refresh", schedule: "daily", steps: ["products.popularity"] },
+  // every new order: fake-order guard -> urgency -> best courier / rider -> urgent alert -> refill check (all in code, no AI)
+  { key: "WF-COM-019", name: "Order Screening & Dispatch", event: "order.created", steps: ["fraud.screen", "order.prioritize", "courier.assign", "notify.urgent_order", "inventory.check_refill"] },
+  // Zone 5 timer: the low-stock card rebuilt, and orders that wait too long (to call, on hold, packed but not sent) raised
+  { key: "WF-COM-020", name: "Low Stock & Stale Order Sweep", schedule: "1h", steps: ["inventory.sweep_low", "orders.sweep_stale"] },
   { key: "WF-COM-016", name: "AI Support Reply", event: "message.needs_reply", steps: ["support.context", "support.answer"], ai: { before: "support.answer", task: "agent.chat", agent: true } },
   { key: "WF-SYS-001", name: "Webhook Recovery", schedule: "15m", steps: ["webhooks.recover"] },
   { key: "WF-SYS-002", name: "Knowledge Sync", schedule: "6h", steps: ["knowledge.sync"] },

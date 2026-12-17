@@ -1,0 +1,165 @@
+# MarketingFlow AI V2 on a small cloud VPS, 24/7 and independent of any PC (docs/PC_INDEPENDENT_24_7_CLOUD.md).
+#   bash scripts/deploy-cloud-24-7.sh root@203.0.113.10                 from your PC: copies, installs, starts, verifies
+#   docker compose -f docker-compose.cloud.yml --env-file .env.cloud up -d --build      (on the VPS, by hand)
+#
+# Made for a 1-2 GB VPS: no Ollama, no MongoDB container (the database is MongoDB Atlas, DATABASE_URL), no MinIO
+# (uploads stay in a volume), n8n in regular mode on SQLite (no Postgres, no n8n worker). The AI is the self-sufficient
+# deterministic engine plus whatever the Super Admin AI registry allows (no paid API is turned on by this file).
+#   web        the app (127.0.0.1:3000 inside Docker; the internet comes in only through Caddy)
+#   worker     BullMQ jobs, timers, courier polling
+#   redis      append-only file (AOF): queued jobs survive a restart
+#   n8n        MfAiV2Workflow01; n8n-init imports the 4 credentials + the workflow and publishes it before n8n starts
+#   caddy      HTTPS with Let's Encrypt for APP_DOMAIN (your domain, or <ip>.sslip.io without one)
+#   ngrok      profile "ngrok": the same free ngrok domain as today, so the live link does not change
+# Every service restarts by itself ("always") and Docker itself starts at boot: the VPS can reboot without anyone.
+name: marketingflow-ai-cloud
+
+x-app: &app
+  image: marketingflow-ai-app:cloud
+  restart: always
+  init: true
+  stop_grace_period: 40s
+  env_file: [.env.cloud]
+  networks: [cloud]
+  logging: &logs { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+x-app-env: &app-env
+  NODE_ENV: production
+  PORT: "3000"
+  REDIS_URL: redis://redis:6379
+  # zero Ollama: nothing listens there, the gateway answers with the deterministic engine / the registry's allowed provider
+  OLLAMA_URL: http://127.0.0.1:9
+  OLLAMA_BASE_URL: http://127.0.0.1:9
+  AI_WARMUP: "off"
+  AI_FULL_GPU_MODELS: ""
+  S3_ENDPOINT: ""
+  UPLOADS_DIR: /app/uploads
+  ORCHESTRATION_ENGINE: n8n
+  N8N_BASE_URL: http://n8n:5678
+  N8N_WEBHOOK_URL: http://n8n:5678/webhook/marketingflow-v2
+  N8N_HEALTH_URL: http://n8n:5678/healthz
+  LISTEN_HOST: 0.0.0.0
+  INTERNAL_LOCAL_ONLY: "on" # /internal only from inside Docker (n8n); Caddy also answers 404 for it
+  HSTS: "off" # Caddy sends it
+  TRUST_PROXY: loopback, linklocal, uniquelocal
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: mfc-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "${REDIS_MAXMEMORY:-128mb}", "--maxmemory-policy", "noeviction"]
+    volumes: [redis_data:/data]
+    networks: [cloud]
+    logging: *logs
+    healthcheck: { test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"], interval: 5s, timeout: 5s, retries: 20 }
+
+  web:
+    <<: *app
+    build: .
+    container_name: mfc-web
+    environment: { <<: *app-env, JOBS: "off", NODE_OPTIONS: "--max-old-space-size=${WEB_HEAP_MB:-384}" }
+    volumes: [uploads:/app/uploads]
+    depends_on: { redis: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "node", "docker/healthcheck.js"], interval: 15s, timeout: 5s, retries: 20, start_period: 120s }
+
+  worker:
+    <<: *app
+    container_name: mfc-worker
+    command: ["node", "worker.js"]
+    environment: { <<: *app-env, NODE_OPTIONS: "--max-old-space-size=${WORKER_HEAP_MB:-320}" }
+    volumes: [uploads:/app/uploads]
+    depends_on: { web: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "node", "docker/healthcheck.js"], interval: 15s, timeout: 5s, retries: 20, start_period: 120s }
+
+  # Runs once per start, before n8n: the 4 credentials (MfV2TriggerHmac1, MfV2CallbackHmac, MfV2StepKeyHdr01,
+  # MfV2AiGateway001, made from N8N_TRIGGER_SECRET / N8N_CALLBACK_SECRET) and MfAiV2Workflow01, imported and published.
+  n8n-init:
+    image: &n8n-image n8nio/n8n:2.47.3
+    container_name: mfc-n8n-init
+    restart: "no"
+    entrypoint: ["node", "/init/n8n-init.js"]
+    environment: &n8n-env
+      DB_TYPE: sqlite
+      DB_SQLITE_POOL_SIZE: "2"
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?N8N_ENCRYPTION_KEY is needed in .env.cloud}
+      N8N_TRIGGER_SECRET: ${N8N_TRIGGER_SECRET:?}
+      N8N_CALLBACK_SECRET: ${N8N_CALLBACK_SECRET:?}
+      N8N_BACKEND_URL: http://web:3000
+      GENERIC_TIMEZONE: Asia/Dhaka
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "72"
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: "5000"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      NODE_OPTIONS: --max-old-space-size=${N8N_HEAP_MB:-384}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./docker/n8n-init.js:/init/n8n-init.js:ro
+      - ./n8n/MarketingFlow-AI-V2.json:/init/MarketingFlow-AI-V2.json:ro
+    networks: [cloud]
+    logging: *logs
+
+  n8n:
+    image: *n8n-image
+    container_name: mfc-n8n
+    restart: always
+    stop_grace_period: 45s
+    environment:
+      <<: *n8n-env
+      N8N_HOST: ${N8N_DOMAIN:-n8n.localhost}
+      N8N_PROTOCOL: https
+      N8N_EDITOR_BASE_URL: https://${N8N_DOMAIN:-n8n.localhost}/
+      WEBHOOK_URL: https://${N8N_DOMAIN:-n8n.localhost}/
+      N8N_PROXY_HOPS: "1"
+      N8N_SECURE_COOKIE: "true"
+    volumes: [n8n_data:/home/node/.n8n]
+    networks: [cloud]
+    logging: *logs
+    depends_on:
+      n8n-init: { condition: service_completed_successfully }
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz/readiness >/dev/null"], interval: 10s, timeout: 5s, retries: 30, start_period: 60s }
+
+  # The only published ports. Let's Encrypt certificates stay in caddy_data.
+  caddy:
+    image: caddy:2.10-alpine
+    container_name: mfc-caddy
+    restart: always
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      APP_DOMAIN: "${APP_DOMAIN:?APP_DOMAIN is needed, your domain or ip-with-dashes.sslip.io}"
+      N8N_DOMAIN: ${N8N_DOMAIN:?}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER:-admin}
+      N8N_BASIC_AUTH_HASH: "${N8N_BASIC_AUTH_HASH:?a bcrypt hash, made by deploy-cloud-24-7.sh}"
+      N8N_ALLOWED_IPS: ${N8N_ALLOWED_IPS:-0.0.0.0/0 ::/0}
+    volumes:
+      - ./docker/Caddyfile.cloud:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [cloud]
+    logging: *logs
+    depends_on: { web: { condition: service_healthy } }
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null"], interval: 10s, timeout: 5s, retries: 12, start_period: 10s }
+
+  # --profile ngrok: the free ngrok domain you use today points at this VPS (stop the PC's ngrok first: one agent per domain)
+  ngrok:
+    profiles: [ngrok]
+    image: ngrok/ngrok:3.39.13-debian
+    container_name: mfc-ngrok
+    restart: always
+    command: ["http", "caddy:8080", "--url", "https://${NGROK_DOMAIN:-}", "--log", "stdout", "--log-format", "json"]
+    environment: { NGROK_AUTHTOKEN: "${NGROK_AUTHTOKEN:-}" }
+    networks: [cloud]
+    logging: *logs
+    depends_on: { caddy: { condition: service_healthy } }
+
+networks:
+  cloud:
+
+volumes:
+  redis_data:
+  uploads:
+  n8n_data:
+  caddy_data:
+  caddy_config:

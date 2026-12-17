@@ -123,6 +123,124 @@ async function choose(org, order, weightKg = order.weightKg || 0.5) {
   return quoted.sort((a, b) => a.cost - b.cost || a.courier.slaDays - b.courier.slaDays || a.courier.rank - b.courier.rank);
 }
 
+/* ---------- assignOptimalCourier: the best courier or own rider for an order, worked out in code ----------
+   Candidates: the shop's enabled couriers (Fulfilment → Couriers), connected courier accounts, its own riders
+   (DeliveryAgent); a shop with none gets the four national couriers as a recommendation to book by hand.
+   Factors: zone match (inside_dhaka / sub_dhaka / outside_dhaka), success rate in this district, the customer's earlier
+   deliveries (affinity), load (activeAssignedCount against capacity), same-day / express for urgent orders, cost. */
+const PROVIDERS = {
+  pathao: { name: "Pathao", sameDay: ["inside_dhaka"], express: ["inside_dhaka", "sub_dhaka"], cost: 70 },
+  steadfast: { name: "Steadfast", sameDay: [], express: ["inside_dhaka"], cost: 60 },
+  redx: { name: "RedX", sameDay: ["inside_dhaka"], express: ["inside_dhaka", "sub_dhaka"], cost: 65 },
+  paperfly: { name: "Paperfly", sameDay: [], express: ["inside_dhaka"], cost: 65 },
+  manual: { name: "Own rider", sameDay: ["inside_dhaka", "sub_dhaka"], express: ["inside_dhaka", "sub_dhaka"], cost: 60 },
+  sandbox: { name: "Sandbox courier", sameDay: [], express: [], cost: 70 },
+};
+const ZONE_WORDS = { inside_dhaka: /inside|city|dhaka city|ভিতরে|ভেতরে/i, sub_dhaka: /sub|suburb|শহরতলি/i, outside_dhaka: /outside|বাইরে|national|সারা দেশ/i };
+const ACTIVE_LOAD = ["pending", "confirmed", "processing", "packed", "shipped"];
+const courierKeyOf = (name) => { const n = String(name || "").toLowerCase(); return Object.keys(PROVIDERS).find((k) => n.includes(k)) || (/own|rider|manual|hand/.test(n) ? "manual" : n.replace(/\s+/g, "_")); };
+
+// Does the candidate serve this zone? zones = zone names ("Inside Dhaka") or classes ("inside_dhaka"); empty = everywhere
+function servesZone(c, { zoneClass, zoneName, areaText }) {
+  const zones = (c.zones || []).filter(Boolean);
+  const areas = (c.areas || []).filter(Boolean);
+  const inArea = areas.some((a) => String(areaText || "").toLowerCase().includes(String(a).toLowerCase()));
+  if (!zones.length && !areas.length) return { ok: true, area: false };
+  const byZone = zones.some((z) => z === zoneClass || String(z).toLowerCase() === String(zoneName || "").toLowerCase() || ZONE_WORDS[zoneClass]?.test(z));
+  return { ok: byZone || inArea, area: inArea };
+}
+
+// Pure. cands: [{ id, kind: courier|connection|rider|suggested, key, name, zones, areas, sameDay[], express[], cost, maxActive, byHand }]
+// ctx: { zoneClass, zoneName, areaText, urgent, stats: { id: { ok, bad } }, affinity: { id: { ok, bad } }, load: { id: n } }
+function rankCouriers(cands, ctx = {}) {
+  const out = [];
+  for (const c of cands) {
+    const zone = servesZone(c, ctx);
+    if (!zone.ok) continue;
+    const load = ctx.load?.[c.id] || 0, cap = c.maxActive || (c.kind === "rider" ? 15 : 500);
+    if (c.kind === "rider" && load >= cap) continue; // a rider with a full bag gets nothing more
+    const why = [];
+    let score = 30; why.push(`serves ${ctx.zoneClass}`);
+    if (zone.area) { score += 5; why.push("rides this area"); }
+    const st = ctx.stats?.[c.id] || { ok: 0, bad: 0 };
+    const rate = (st.ok + 1) / (st.ok + st.bad + 2);
+    score += Math.round(rate * 25); if (st.ok + st.bad) why.push(`${Math.round((st.ok / (st.ok + st.bad)) * 100)}% delivered in this district (${st.ok}/${st.ok + st.bad})`);
+    const af = ctx.affinity?.[c.id];
+    if (af?.ok) { score += 15; why.push("delivered to this customer before"); }
+    if (af?.bad) { score -= 15; why.push("a parcel to this customer came back with it"); }
+    score += Math.round(15 * (1 - Math.min(1, load / cap))); why.push(`${load} active`);
+    const fast = (c.sameDay || []).includes(ctx.zoneClass), express = fast || (c.express || []).includes(ctx.zoneClass);
+    if (ctx.urgent) { if (fast) { score += 20; why.push("same-day here"); } else if (express) { score += 10; why.push("express here"); } else { score -= 15; why.push("no same-day here"); } }
+    if (c.byHand) { score -= 5; why.push("book by hand"); }
+    out.push({ ...c, score, load, sameDayHere: fast, reason: why.join(" · ") });
+  }
+  const cheapest = Math.min(...out.map((c) => c.cost || 0).filter((x) => x > 0), Infinity);
+  for (const c of out) if (c.cost > 0 && Number.isFinite(cheapest)) { const bonus = Math.round(10 * (cheapest / c.cost)); c.score += bonus; }
+  return out.sort((a, b) => b.score - a.score || (a.cost || 0) - (b.cost || 0) || String(a.id).localeCompare(String(b.id)));
+}
+
+async function candidatesOf(org) {
+  const { DeliveryAgent, AisaCourierConnection } = require("../models");
+  await ensure(org);
+  const [couriers, riders, links] = await Promise.all([
+    Courier.find({ organizationId: org, enabled: true }).select("+credentials").lean(),
+    DeliveryAgent.find({ organizationId: org, active: true }).lean(),
+    AisaCourierConnection ? AisaCourierConnection.find({ organizationId: org, status: "connected" }).lean().catch(() => []) : [],
+  ]);
+  const out = [];
+  for (const c of couriers) {
+    if (c.key === "sandbox" && !SANDBOX) continue;
+    if (ADAPTERS[c.key]?.fields && !c.credentials) continue;
+    const p = PROVIDERS[c.key] || {};
+    out.push({ id: `courier:${c.key}`, kind: "courier", key: c.key, name: c.name, zones: c.zones || [], sameDay: c.slaDays <= 1 ? ["inside_dhaka", "sub_dhaka"] : p.sameDay || [], express: p.express || [], cost: Number(c.baseCost) || p.cost || 0, byHand: !ADAPTERS[c.key] });
+  }
+  for (const l of links) if (!out.some((c) => c.key === l.provider)) out.push({ id: `courier:${l.provider}`, kind: "connection", key: l.provider, name: PROVIDERS[l.provider]?.name || l.provider, zones: l.serviceArea || [], ...PROVIDERS[l.provider], byHand: !ADAPTERS[l.provider] || !couriers.some((c) => c.key === l.provider) });
+  for (const r of riders) out.push({ id: `rider:${r._id}`, kind: "rider", key: "manual", riderId: r._id, name: r.name, zones: r.zones || [], areas: r.areas || [], sameDay: r.sameDay ? ["inside_dhaka", "sub_dhaka"] : [], express: r.express ? ["inside_dhaka", "sub_dhaka"] : [], cost: PROVIDERS.manual.cost, maxActive: r.maxActive || 15 });
+  // nothing real yet (or only the sandbox): the four national couriers as a recommendation to book by hand
+  if (!out.some((c) => c.key !== "sandbox")) for (const k of ["pathao", "steadfast", "redx", "paperfly"]) out.push({ id: `courier:${k}`, kind: "suggested", key: k, name: PROVIDERS[k].name, zones: [], ...PROVIDERS[k], byHand: true });
+  return out;
+}
+
+// What the database knows: delivered / came back per courier in this district and for this customer, and the load now
+async function assignmentContext(org, order, cands) {
+  const since = new Date(Date.now() - 180 * 86400e3);
+  const idOf = (r) => (r.assignedRider ? `rider:${r.assignedRider}` : `courier:${r.assignedCourier || courierKeyOf(r.courierName)}`);
+  const [district, mine, active] = await Promise.all([
+    order.district ? Order.find({ organizationId: org, district: order.district, status: { $in: ["delivered", "completed", "returned"] }, updatedAt: { $gte: since } }).select("status assignedCourier assignedRider courierName").limit(3000).lean() : [],
+    order.phone ? Order.find({ organizationId: org, phone: order.phone, _id: { $ne: order._id }, status: { $in: ["delivered", "completed", "returned"] } }).select("status assignedCourier assignedRider courierName").limit(200).lean() : [],
+    Order.find({ organizationId: org, status: { $in: ACTIVE_LOAD }, _id: { $ne: order._id }, $or: [{ assignedCourier: { $ne: "" } }, { assignedRider: { $ne: "" } }] }).select("assignedCourier assignedRider").limit(10000).lean(),
+  ]);
+  const tally = (rows) => rows.reduce((m, r) => { const k = idOf(r); (m[k] ||= { ok: 0, bad: 0 })[r.status === "returned" ? "bad" : "ok"]++; return m; }, {});
+  const load = active.reduce((m, r) => { m[idOf(r)] = (m[idOf(r)] || 0) + 1; return m; }, {});
+  return { stats: tally(district), affinity: tally(mine), load, candidates: cands.length };
+}
+
+// Picks and (persist) writes assignedCourier / assignedRider / assignmentReason / assignedAt. Never for a held or
+// suspected fake order. Returns { ok, pick, ranked, blocked }.
+async function assignOptimalCourier(org, orderOrId, { persist = true, force = false } = {}) {
+  const order = typeof orderOrId === "string" ? await Order.findOne({ _id: orderOrId, organizationId: org }) : orderOrId;
+  if (!order) throw fail(404, "Order not found");
+  const o = order.toObject?.() || order;
+  if (require("./risk").fraudBlocks(o)) return { ok: false, blocked: "suspected fake order: a person reviews it first" };
+  if (o.status === "on_hold") return { ok: false, blocked: "the order is on hold" };
+  if (["cancelled", "returned", "delivered", "completed"].includes(o.status)) return { ok: false, blocked: `the order is ${o.status}` };
+  if (o.fulfilment?.mode && o.fulfilment.mode !== "delivery") return { ok: false, blocked: "no courier for pickup or digital orders" };
+  if (o.assignedAt && !force) return { ok: true, already: true, pick: { key: o.assignedCourier, kind: o.assignedRider ? "rider" : "courier", byHand: !ADAPTERS[o.assignedCourier], name: PROVIDERS[o.assignedCourier]?.name || o.assignedCourier, reason: o.assignmentReason }, ranked: [] };
+  const { zoneClassOf } = require("../lib/places");
+  const cands = await candidatesOf(org);
+  const ctx = { zoneClass: zoneClassOf({ zone: o.zone, district: o.district, address: o.address }), zoneName: o.zone, areaText: `${o.address || ""} ${o.district || ""}`, urgent: o.priority === "urgent" || o.deliverySpeed === "express", ...(await assignmentContext(org, o, cands)) };
+  const ranked = rankCouriers(cands, ctx);
+  const pick = ranked[0];
+  if (!pick) return { ok: false, blocked: "no courier or rider serves this zone", ranked };
+  const reason = `${pick.name}: ${pick.reason} (score ${pick.score}${ranked[1] ? `; next ${ranked[1].name} ${ranked[1].score}` : ""})`.slice(0, 400);
+  if (persist) {
+    const set = { assignedCourier: pick.key, assignedRider: pick.kind === "rider" ? String(pick.riderId) : "", assignmentReason: reason, assignedAt: new Date() };
+    await Order.updateOne({ _id: o._id, organizationId: org }, { $set: set, $push: { history: { status: o.status, by: "dispatch", note: `Courier picked: ${reason}`.slice(0, 300), at: new Date() } } });
+    if (order.set) Object.assign(order, set);
+  }
+  return { ok: true, pick: { ...pick, reason }, ranked: ranked.slice(0, 5).map((c) => ({ id: c.id, name: c.name, score: c.score, reason: c.reason })), zoneClass: ctx.zoneClass };
+}
+
 // Address check before a parcel is booked
 function addressProblems(order) {
   const p = [];
@@ -161,6 +279,7 @@ async function book(org, { orderId, courierKey, weightKg, items, kind = "deliver
   if (!order) throw fail(404, "Order not found");
   if (order.fulfilment?.mode && order.fulfilment.mode !== "delivery") throw fail(400, order.fulfilment.mode === "pickup" ? "This order is collected at a branch: no courier" : "This is a digital order: no courier");
   if (kind === "delivery") {
+    if (require("./risk").fraudBlocks(order)) throw fail(409, "Suspected fake order: release it in the Risk Center before a courier is booked", "FRAUD_HOLD");
     if (!["confirmed", "processing", "packed", "partially_fulfilled"].includes(order.status)) throw fail(400, "Confirm the order first");
     const bad = addressProblems(order);
     if (bad.length) throw fail(400, `Fix the address first: ${bad.join(", ")}`);
@@ -259,4 +378,4 @@ async function label(org, id) {
 <h2>${e(shop?.name)}</h2>${e(shop?.phone)}<div class="b"><b>${e(c?.name || s.courierKey)}</b><div class="t">${e(s.trackingNo)}</div>Order ${e(s.orderNo)} · ${s.weightKg} kg${s.kind === "return" ? " · RETURN" : ""}</div><div class="b"><b>${e(o?.customerName)}</b><br>${e(o?.phone)}<br>${e(o?.address)}${o?.district ? ", " + e(o.district) : ""}</div><div class="b">${o?.items.map((i) => `${e(i.name)} ${e(i.variantName)} × ${i.qty}`).join("<br>")}</div><div class="b"><b style="font-size:20px">COD: ৳${s.cod}</b></div>`;
 }
 
-module.exports = { returnAddressOf, returnPayload, ADAPTERS, STATES, ensure, list, save, choose, createShipment, update, trackOne, pollAll, cancel, label, addressProblems };
+module.exports = { assignOptimalCourier, rankCouriers, candidatesOf, assignmentContext, servesZone, courierKeyOf, PROVIDERS, returnAddressOf, returnPayload, ADAPTERS, STATES, ensure, list, save, choose, createShipment, update, trackOne, pollAll, cancel, label, addressProblems };

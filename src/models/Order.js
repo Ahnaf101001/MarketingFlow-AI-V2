@@ -69,6 +69,22 @@ const orderSchema = new Schema(
     approvalId: { type: String, default: null }, // high-value order waiting for approval
     holdReason: { type: String, default: "" },
     risk: { type: Schema.Types.Mixed, default: null }, // { score, level, factors, assessmentId }
+    // Fake-order guard (services/risk.js scoreOrderFraud): { score, level LOW|MEDIUM|HIGH|FAKE, reasonFactors, screenedAt, releasedAt }
+    fraud: { type: Schema.Types.Mixed, default: null },
+    reasonFactors: { type: [String], default: [] },
+    suspected_fake: { type: Boolean, default: false }, // HIGH / FAKE: on hold, never sent to a courier before a person releases it
+    requires_verification: { type: Boolean, default: false }, // MEDIUM: call / verify before it is confirmed
+    clientIp: { type: String, default: null, select: false },
+    // Urgency (quoteEngine.evaluateOrderPriority): express delivery with the shop's surcharge, shown on the bill
+    priority: { type: String, default: "normal" }, // normal | urgent
+    deliverySpeed: { type: String, default: "standard" }, // standard | express
+    expressSurcharge: money,
+    urgency: { type: Schema.Types.Mixed, default: null }, // { tier, signals, reason, zoneClass }
+    // Courier assignment (couriers.assignOptimalCourier / services/dispatch.js)
+    assignedCourier: { type: String, default: "" },
+    assignedRider: { type: String, default: "" },
+    assignmentReason: { type: String, default: "" },
+    assignedAt: { type: Date, default: null },
     attribution: { type: Schema.Types.Mixed, default: null }, // { source, campaignId, adId, leadId, utm }
     weightKg: { type: Number, default: 0.5 },
     completedAt: { type: Date, default: null },
@@ -102,5 +118,7 @@ orderSchema.index({ organizationId: 1, phone: 1 });
 orderSchema.index({ organizationId: 1, idemKey: 1 }, { unique: true, partialFilterExpression: { idemKey: { $type: "string" } } });
 orderSchema.index({ organizationId: 1, customerId: 1 });
 orderSchema.index({ status: 1, reserveUntil: 1 });
+orderSchema.index({ organizationId: 1, assignedCourier: 1, status: 1 });
+orderSchema.index({ organizationId: 1, psid: 1, createdAt: -1 });
 
 module.exports = mongoose.model("Order", orderSchema);

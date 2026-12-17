@@ -390,11 +390,41 @@ function updateDraft(conv, settings, products, input) {
   // and the summary card all work out the same quote; none set = none (quoteEngine.js)
   const pricing = quotes.pricingOf(settings);
   if (pricing.bulkTiers.length || Object.keys(pricing.coupons).length || pricing.advanceOver[1] || pricing.freeDeliveryMin) d.pricing = pricing; else delete d.pricing;
-  if (d.zone) d.zone.fee = quotes.quoteDraft(d, { quote: d.pricing }).delivery;
+  priceUrgency(d, settings);
   d.version = (d.version || 0) + 1;
   conv.draft = d;
   conv.markModified("draft");
   return d;
+}
+
+// Fast / urgent delivery the customer asked for ("ajkei lagbe", "আজকেই লাগবে", "same day"…): the shop's surcharge for the
+// draft's zone class (Setup → Policies), and the zone fee shown = standard + surcharge (quoteEngine.evaluateOrderPriority)
+function priceUrgency(d, settings) {
+  if (d.urgency?.asked) {
+    const u = quotes.evaluateOrderPriority({ asked: true, zone: d.zone?.name, district: d.district, address: d.address, total: 0 }, settings);
+    d.urgency = { ...d.urgency, tier: u.tier, priority: "urgent", surcharge: d.zone ? u.surcharge : 0, zoneClass: u.zoneClass };
+  }
+  if (d.zone) d.zone.fee = quotes.quoteDraft(d, { quote: d.pricing }).delivery;
+  return d;
+}
+// The customer's words this turn -> "added" (asked for speed), "removed" ("urgent na"), or null
+function noteUrgency(conv, settings, text) {
+  const cur = conv.draft || {};
+  if (cur.status === "placed" || !String(text || "").trim()) return null;
+  const signals = quotes.urgencySignals(text);
+  if (signals.length) {
+    if (cur.urgency?.asked) return null;
+    conv.draft = priceUrgency({ items: [], status: "collecting", version: 0, ...cur, urgency: { asked: true, signals } }, settings);
+    conv.markModified?.("draft");
+    return "added";
+  }
+  if (cur.urgency?.asked && quotes.notUrgent(text)) {
+    const { urgency, ...rest } = cur;
+    conv.draft = priceUrgency(rest, settings);
+    conv.markModified?.("draft");
+    return "removed";
+  }
+  return null;
 }
 
 // The draft's quote (services/quoteEngine.js): the chat reply, the summary card, the cart and the inbox sidebar all read
@@ -402,7 +432,7 @@ function updateDraft(conv, settings, products, input) {
 function draftTotal(d) {
   const r = quotes.quoteDraft(d || {}, { quote: d?.pricing });
   const discount = r.tierDisc + r.couponDisc;
-  return { gross: r.grossTotal, discount, subtotal: r.grossTotal, net: r.subtotal, fee: r.delivery, total: r.total, advance: r.advance, codDue: r.codDue, pcs: r.pcs, coupon: r.coupon, lines: r.lines.map((l) => ({ productId: l.key, qty: l.qty, gross: l.gross, tierPct: l.tierPct, net: l.net, effectiveUnit: l.effectiveUnit })) };
+  return { gross: r.grossTotal, discount, subtotal: r.grossTotal, net: r.subtotal, fee: r.delivery, standardFee: r.standardDelivery, surcharge: r.expressSurcharge, total: r.total, advance: r.advance, codDue: r.codDue, pcs: r.pcs, coupon: r.coupon, lines: r.lines.map((l) => ({ productId: l.key, qty: l.qty, gross: l.gross, tierPct: l.tierPct, net: l.net, effectiveUnit: l.effectiveUnit })) };
 }
 
 // What is still missing before the order can be placed
@@ -487,6 +517,7 @@ async function placeOrderFromDraft(org, conv, settings, by) {
     customerName: d.name, phone: d.phone, address: d.address, district: d.district,
     items: d.items.map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })),
     paymentMethod: "COD", source: "ai_chat", confirmed: by !== "AI", // AI orders wait until the shop calls the customer
+    ...(d.urgency?.asked ? { deliverySpeed: "express", urgencyText: (d.urgency.signals || []).join(" ") } : {}), // the fast delivery the summary showed
     ...(draftTotal(d).discount > 0 ? { discount: draftTotal(d).discount } : {}), // the shop's own tier / coupon, as quoted
     conversationId: conv._id, psid: conv.psid, idemKey: `chat:${conv._id}:v${d.version}`,
   }, by);
@@ -508,6 +539,7 @@ function orderPlacedText(order, settings, lang = "bn") {
 
 // An order a person has to look at: above the shop's limit, or a High / Critical risk
 function handoffReasonFor(order, settings) {
+  if (order.suspected_fake) return `Suspected fake order #${order.orderNo} (score ${order.fraud?.score}): ${(order.reasonFactors || []).slice(0, 2).join("; ")}`;
   const limit = settings.commerce?.highValueOver ?? 20000;
   if (limit && order.total > limit) return `High-value order #${order.orderNo} (${taka(order.total)})`;
   if (["High", "Critical"].includes(order.risk?.level)) return `${order.risk.level}-risk order #${order.orderNo} (score ${order.risk.score})`;
@@ -938,6 +970,14 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   let d = kept.status === "placed" ? { ...kept, items: [] } : kept;
   const plain = String(text || "").replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim(); // drop emoji and dots
   let ownWords = ATTACHMENT_ONLY.test(String(text || "").trim()) ? "" : String(text || ""); // what the customer said (not our note about an attachment)
+  // "ajkei lagbe, khub urgent": the draft keeps the ask; waiting for Confirm, the card comes again with the surcharge line
+  const urgentNow = noteUrgency(conv, settings, ownWords);
+  if (urgentNow) {
+    d = conv.draft;
+    if (d.status === "awaiting_confirm" && (d.items || []).length && !flow.detailsIn(ownWords).phone && flow.quantityIn(ownWords) === null && !draftMissing(d).length) {
+      return askNext(org, conv, settings, [], d, flow.chatLanguage(conv, ownWords, writtenIn), { review: true });
+    }
+  }
 
   if (d.status === "awaiting_confirm" && (CONFIRM_WORDS.test(plain) || text === BUTTONS[0])) return confirmOrder(org, conv, settings);
   if (d.status === "awaiting_confirm" && (CHANGE_WORDS.test(plain) || text === BUTTONS[1])) {
@@ -2009,5 +2049,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { _test: { orderTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer,
+module.exports = { _test: { orderTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
   photoTurn, severalProducts, qtyFor, productWords, extractItems, productByCode, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

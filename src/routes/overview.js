@@ -16,6 +16,15 @@ router.get("/notifications", handle(async (req, res) => {
   res.json({ rows, unread });
 }));
 
+// The cards on top of the overview: urgent orders and "Low Stock & Urgent Refill" (services/notifications.js)
+router.get("/alerts", handle(async (req, res) => {
+  res.json(await require("../services/notifications").dashboardAlerts(req.org));
+}));
+router.post("/alerts/:id/read", handle(async (req, res) => {
+  await Notification.updateOne({ _id: String(req.params.id), organizationId: req.org }, { read: true });
+  res.json({ ok: true });
+}));
+
 router.post("/notifications/read", handle(async (req, res) => {
   await Notification.updateMany({ organizationId: req.org, read: false }, { read: true });
   res.json({ ok: true });

@@ -801,3 +801,12 @@ details.cat-sec > summary:hover { background: rgba(16,24,40,.03); }
 .pop-badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #fff4e5; color: #b54708; border: 1px solid #fedf89; cursor: help; vertical-align: middle; }
 .pop-badge.trending { background: #ecfdf3; color: #067647; border-color: #abefc6; }
 .scan-status { white-space: normal; max-width: 360px; line-height: 18px; padding-top: 4px; padding-bottom: 4px; }
+
+/* Overview alerts: urgent orders and "Low Stock & Urgent Refill" (pages/overview.js) */
+.alert-card { border-left: 4px solid var(--amber, #f59e0b); }
+.alert-card.urgent-card { border-left-color: var(--red, #ef4444); }
+.alert-card.low-card { border-left-color: #ec4899; }
+.alert-card .m-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line, #eee); }
+.alert-card .m-row:last-child { border-bottom: 0; }
+.alert-card .m-row-main { min-width: 0; flex: 1; }
+.alert-card .row { gap: 6px; flex-wrap: wrap; }

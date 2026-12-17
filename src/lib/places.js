@@ -72,4 +72,42 @@ function findZone(zones, { address, district }) {
   return { zone: zone.name, fee: Number(zone.fee) || 0, freeOver: Number(zone.freeOver) || 0, district: dist, matched };
 }
 
-module.exports = { DEFAULT_ZONES, DISTRICT_NAMES, normalizeText, addressKey, canonicalDistrict, findDistrict, findZone };
+// Well-known thanas / areas outside Dhaka -> their district (for "area says X, district says Y")
+const THANAS = {
+  Chattogram: ["agrabad", "halishahar", "pahartali", "panchlaish", "chawkbazar ctg", "khulshi", "bayezid", "patenga", "double mooring", "kotwali ctg", "nasirabad", "gec", "muradpur", "bahaddarhat", "আগ্রাবাদ", "হালিশহর", "পাহাড়তলী", "খুলশী", "পতেঙ্গা"],
+  Sylhet: ["zindabazar", "amberkhana", "shahjalal upashahar", "subid bazar", "tilagor", "জিন্দাবাজার", "আম্বরখানা"],
+  Rajshahi: ["boalia", "shaheb bazar", "motihar", "rajpara", "বোয়ালিয়া"],
+  Khulna: ["sonadanga", "daulatpur", "khalishpur", "boyra", "সোনাডাঙ্গা", "দৌলতপুর"],
+  Gazipur: ["tongi", "joydebpur", "kaliakair", "kapasia", "sreepur", "board bazar", "টঙ্গী", "জয়দেবপুর"],
+  Narayanganj: ["fatullah", "siddhirganj", "rupganj", "sonargaon", "araihazar", "chashara", "ফতুল্লা", "সিদ্ধিরগঞ্জ"],
+  Cumilla: ["kandirpar", "tomsom bridge", "chauddagram", "কান্দিরপাড়"],
+};
+
+// inside_dhaka | sub_dhaka | outside_dhaka: the three courier / surcharge classes, from the zone name, district and address
+function zoneClassOf({ zone = "", district = "", address = "" } = {}) {
+  const z = String(zone || "").toLowerCase();
+  const text = normalizeText(`${address || ""} ${district || ""}`);
+  if (/sub|suburb|উপকণ্ঠ|শহরতলি/.test(z) || DHAKA_SUBURB_AREAS.some((a) => containsWord(text, a))) return "sub_dhaka";
+  if (/outside|বাইরে/.test(z)) return "outside_dhaka";
+  if (/inside|city|ভিতরে|ভেতরে/.test(z)) return "inside_dhaka";
+  const dist = canonicalDistrict(district) || findDistrict(address);
+  if (["Gazipur", "Narayanganj"].includes(dist)) return "sub_dhaka";
+  if (dist === "Dhaka") return "inside_dhaka";
+  return "outside_dhaka";
+}
+
+// The address names an area of one district while the district (field or text) is another one -> a reason, or null
+function districtMismatch(address, district) {
+  const text = normalizeText(address);
+  const named = canonicalDistrict(district) || null;
+  const cityArea = DHAKA_CITY_AREAS.find((a) => a.length > 3 && containsWord(text, a));
+  const thana = Object.entries(THANAS).flatMap(([d, list]) => list.filter((a) => containsWord(text, a)).map((a) => [d, a]))[0];
+  const inText = findDistrict(String(address || "").replace(new RegExp((cityArea || thana?.[1] || "\\u0000").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), " "));
+  const areaDistrict = thana ? thana[0] : cityArea ? "Dhaka" : null;
+  const area = thana ? thana[1] : cityArea;
+  if (!areaDistrict) return null;
+  const other = [named, inText].find((d) => d && d !== areaDistrict && !(areaDistrict === "Dhaka" && ["Gazipur", "Narayanganj"].includes(d)) && !(d === "Dhaka" && ["Gazipur", "Narayanganj"].includes(areaDistrict)));
+  return other ? `"${area}" is in ${areaDistrict}, but the district is ${other}` : null;
+}
+
+module.exports = { DEFAULT_ZONES, DISTRICT_NAMES, DHAKA_CITY_AREAS, DHAKA_SUBURB_AREAS, normalizeText, addressKey, canonicalDistrict, findDistrict, findZone, zoneClassOf, districtMismatch };

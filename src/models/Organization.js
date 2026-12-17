@@ -62,6 +62,16 @@ const organizationSchema = new Schema(
       refundApproval: { type: Boolean, default: true },
       refundMfaOver: { type: Number, default: 5000 },
       riskHold: { type: [String], default: ["High", "Critical"] },
+      // Urgent / express delivery (quoteEngine.evaluateOrderPriority): the surcharge per zone class, added on top of the zone fee
+      expressEnabled: { type: Boolean, default: true },
+      expressInside: { type: Number, default: 100 },
+      expressSub: { type: Number, default: 150 },
+      expressOutside: { type: Number, default: 200 },
+      expressChargeVip: { type: Boolean, default: false }, // a VIP total makes the order urgent; charge the surcharge only if the customer asked for speed
+      vipThreshold: { type: Number, default: 20000 }, // orders at or above: urgent priority; unverified COD at or above: a fraud factor
+      // Courier assignment (services/dispatch.js): pick the best courier / rider by itself; book it by itself (needs keys)
+      autoAssignCourier: { type: Boolean, default: true },
+      autoBookCourier: { type: Boolean, default: false },
     },
     // Who has to approve what (SRS 1.3 no. 5)
     approvals: {

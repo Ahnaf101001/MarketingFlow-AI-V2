@@ -112,7 +112,7 @@ const STEPS = {
   "feedback.ask": async (org, s) => { const f = await S("crm").askFeedback(org, { orderId: s.orderId, conversationId: s.conversationId, customerId: (await Order.findOne({ _id: s.orderId, organizationId: org }).lean())?.customerId }); if (!f) return { asked: false }; return tellCustomer(org, { conversationId: s.conversationId, text: `আপনার অর্ডার #${s.orderNo} কেমন লাগলো? ১ থেকে ৫ রেটিং দিন: ${site()}/feedback/${f.token}` }); },
   "return.eligibility": async (org, s) => { const r = await models.ReturnRequest.findOne({ _id: s.returnId, organizationId: org }).lean(); return { eligible: !!r?.eligible, checks: r?.eligibility }; },
   "return.route": async (org, s) => { await notify(org, `Return ${s.number} waits for you`, s.eligible ? "It fits the policy" : "It doesn't fit the policy: decide by hand", "returns", { push: false }); return {}; },
-  "stock.alert": async (org, s) => { await notify(org, `📉 Low stock: ${s.name}`, `${s.available} left`, "inventory"); return {}; },
+  "stock.alert": async (org, s) => { const r = await S("inventory").checkLowStock(org, [s.productId], { moment: "event" }); return { lowStock: r.count }; }, // the one "Low Stock & Urgent Refill" card, not a bell per product
   "stock.requisition": async (org, s) => {
     const p = await Product.findOne({ _id: s.productId, organizationId: org }).lean();
     const open = await PurchaseRequisition.exists({ organizationId: org, status: { $in: ["draft", "approved", "ordered"] }, "lines.productId": s.productId });
@@ -126,6 +126,56 @@ const STEPS = {
   },
   "inventory.sync": async (org) => { const link = await StoreLink.findOne({ organizationId: org }); if (!link) return { synced: false }; await S("storeSync").syncProducts(org); return { synced: true }; },
   "inventory.discrepancy": async (org) => { const n = await StockDiscrepancy.countDocuments({ organizationId: org, status: "open", createdAt: { $gte: new Date(Date.now() - 2 * 3600e3) } }); if (n) await notify(org, `${n} stock differences`, "The website and MarketingFlow don't agree", "inventory"); return { open: n }; },
+  // WF-COM-019 Order Screening & Dispatch: each step reads the order again and can run twice without harm
+  "fraud.screen": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org });
+    if (!o) return { stop: true, reason: "order not found" };
+    if (!o.fraud) { const R = S("risk"); await R.applyFraud(org, o, await R.scoreOrderFraud(org, o), { assessmentId: o.risk?.assessmentId || null }); await o.save(); }
+    return { fraudScore: o.fraud.score, fraudLevel: o.fraud.level, suspectedFake: !!o.suspected_fake, requiresVerification: !!o.requires_verification, reasonFactors: (o.reasonFactors || []).slice(0, 5) };
+  },
+  "order.prioritize": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org }).lean();
+    if (!o) return { stop: true };
+    // the priority was set when the order was priced (quoteEngine.evaluateOrderPriority); a VIP total found later still counts
+    const u = S("quoteEngine").evaluateOrderPriority({ total: o.total, zone: o.zone, district: o.district, address: o.address, asked: o.deliverySpeed === "express" }, await Organization.findById(org).select("commerce").lean());
+    if (u.priority === "urgent" && o.priority !== "urgent") await Order.updateOne({ _id: o._id, organizationId: org }, { $set: { priority: "urgent", urgency: { tier: u.tier, signals: u.signals, reason: u.reason, zoneClass: u.zoneClass, vip: u.vip } } });
+    return { priority: u.priority === "urgent" ? "urgent" : o.priority, deliverySpeed: o.deliverySpeed, surcharge: o.expressSurcharge || 0, zoneClass: u.zoneClass };
+  },
+  "courier.assign": async (org, s) => {
+    const o = await Order.exists({ _id: s.orderId, organizationId: org });
+    if (!o) return { stop: true };
+    const c = (await Organization.findById(org).select("commerce").lean())?.commerce || {};
+    if (c.autoAssignCourier === false) return { assigned: false, reason: "automatic courier choice is off" };
+    const r = await S("dispatch").dispatchOrder(org, s.orderId, { by: "workflow" });
+    return r.ok ? { assigned: true, courier: r.pick?.name || "", courierKey: r.pick?.key || "", job: r.job?.status } : { assigned: false, reason: r.blocked };
+  },
+  "notify.urgent_order": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org }).lean();
+    if (!o || o.priority !== "urgent" || o.suspected_fake) return { urgent: false };
+    const r = await S("notifications").urgentOrder(org, o);
+    return { urgent: true, notified: !!r, created: !!r?.created };
+  },
+  "inventory.check_refill": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org }).select("items").lean();
+    if (!o) return { stop: true };
+    const ids = [...new Set((o.items || []).flatMap((i) => [i.productId, ...(i.parts || []).map((p) => p.productId)]).filter(Boolean))];
+    const r = await S("inventory").checkLowStock(org, ids, { moment: "order" });
+    return { lowStock: r.count, changed: !!r.changed };
+  },
+  // WF-COM-020 (hourly): the low-stock card rebuilt; orders waiting too long raised once a day each
+  "inventory.sweep_low": async (org) => { const r = await S("inventory").sweepLowStock(org); return { lowStock: r.count, changed: !!r.changed }; },
+  "orders.sweep_stale": async (org) => {
+    const now = Date.now();
+    const [toCall, held, packed] = await Promise.all([
+      Order.countDocuments({ organizationId: org, status: "pending", createdAt: { $lte: new Date(now - 24 * 3600e3) } }),
+      Order.countDocuments({ organizationId: org, status: "on_hold", updatedAt: { $lte: new Date(now - 24 * 3600e3) } }),
+      Order.countDocuments({ organizationId: org, status: { $in: ["confirmed", "processing", "packed"] }, updatedAt: { $lte: new Date(now - 48 * 3600e3) } }),
+    ]);
+    const urgentLate = await Order.countDocuments({ organizationId: org, priority: "urgent", status: { $in: ["pending", "confirmed", "processing", "packed"] }, createdAt: { $lte: new Date(now - 6 * 3600e3) } });
+    const total = toCall + held + packed + urgentLate;
+    if (total) await S("notifications").upsertAlert(org, { dedupeKey: `stale:${new Date().toISOString().slice(0, 10)}`, kind: "stale_orders", priority: urgentLate ? "high" : "normal", title: `⏳ ${total} order${total === 1 ? "" : "s"} waiting too long`, message: [toCall && `${toCall} to call (over 24 h)`, held && `${held} on hold (over 24 h)`, packed && `${packed} not sent (over 48 h)`, urgentLate && `${urgentLate} urgent not sent (over 6 h)`].filter(Boolean).join(" · "), view: "orders", data: { toCall, held, packed, urgentLate }, push: !!urgentLate });
+    return { toCall, held, packed, urgentLate };
+  },
   "risk.task": async (org, s) => { await notify(org, `🛡 Order #${s.orderNo} needs a review`, s.reason, "risk"); return {}; },
   "support.alert": async (org, s) => { const conv = await Conversation.findOne({ _id: s.conversationId, organizationId: org }); if (!conv) return { stop: true }; if (!conv.assignedTo) { conv.assignedTo = await S("support").pickAgent(org, conv); await conv.save(); } return { assignedTo: conv.assignedTo }; },
   "cart.followup": async (org) => {

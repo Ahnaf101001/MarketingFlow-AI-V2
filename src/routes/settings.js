@@ -108,6 +108,11 @@ router.put("/commerce", handle(async (req, res) => {
   if (Array.isArray(b.returnConditions)) { const CONDITIONS = require("../services/returns").CONDITIONS; set.returnConditions = b.returnConditions.filter((x) => CONDITIONS.includes(x)); if (!set.returnConditions.length) throw fail(400, "Choose at least one condition"); }
   if (b.refundApproval !== undefined) set.refundApproval = !!b.refundApproval;
   if (b.refundMfaOver !== undefined) set.refundMfaOver = n(b.refundMfaOver, 0, 1e9, 5000);
+  for (const k of ["expressEnabled", "expressChargeVip", "autoAssignCourier", "autoBookCourier"]) if (b[k] !== undefined) set[k] = !!b[k];
+  if (b.expressInside !== undefined) set.expressInside = n(b.expressInside, 0, 5000, 100);
+  if (b.expressSub !== undefined) set.expressSub = n(b.expressSub, 0, 5000, 150);
+  if (b.expressOutside !== undefined) set.expressOutside = n(b.expressOutside, 0, 5000, 200);
+  if (b.vipThreshold !== undefined) set.vipThreshold = n(b.vipThreshold, 0, 1e9, 20000);
   if (Array.isArray(b.riskHold)) set.riskHold = b.riskHold.filter((x) => ["Medium", "High", "Critical"].includes(x)).concat(["High", "Critical"]).filter((x, i, a) => a.indexOf(x) === i); // High and Critical always wait for a person
   await Organization.updateOne({ _id: req.org }, { $set: Object.fromEntries(Object.entries(set).map(([k, v]) => [`commerce.${k}`, v])) });
   res.json({ ok: true });

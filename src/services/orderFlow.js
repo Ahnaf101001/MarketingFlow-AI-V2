@@ -192,7 +192,11 @@ function summaryText(d, total, lang) {
   // a discount (the shop's own bulk tier or coupon) and an advance only when the quote has one (services/quoteEngine.js)
   const disc = total.discount > 0 ? `${{ en: "Discount", banglish: "Chhar", bn: "ছাড়" }[lang]}${total.coupon ? ` (${total.coupon})` : ""}: −${taka(total.discount)}` : null;
   const adv = total.advance > 0 ? `${{ en: "Advance", banglish: "Advance", bn: "অগ্রিম" }[lang]}: ${taka(total.advance)} · ${{ en: "due on delivery", banglish: "delivery te baki", bn: "ডেলিভারিতে বাকি" }[lang]}: ${taka(total.codDue)}` : null;
-  return [L[0], ...lines, "", `${L[1]}${count}: ${taka(total.gross ?? total.subtotal)}`, disc, `${L[2]}: ${taka(total.fee)}`, `${L[3]}: ${taka(total.total)}`, adv, "", ...who, "", L[4]].filter((x) => x !== null).join("\n");
+  // fast / urgent delivery: Standard Delivery + Fast/Urgent Surcharge = Total Delivery, line by line before Confirm
+  const fee = total.surcharge > 0
+    ? `${L[2]}: ${{ en: "Standard", banglish: "Standard", bn: "স্ট্যান্ডার্ড" }[lang]} ${taka(total.standardFee)} + ${{ en: "Fast/Urgent Surcharge", banglish: "Fast/Urgent charge", bn: "দ্রুত/আর্জেন্ট চার্জ" }[lang]} ${taka(total.surcharge)} = ${{ en: "Total Delivery", banglish: "Mot delivery", bn: "মোট ডেলিভারি" }[lang]} ${taka(total.fee)}`
+    : `${L[2]}: ${taka(total.fee)}`;
+  return [L[0], ...lines, "", `${L[1]}${count}: ${taka(total.gross ?? total.subtotal)}`, disc, fee, `${L[3]}: ${taka(total.total)}`, adv, "", ...who, "", L[4]].filter((x) => x !== null).join("\n");
 }
 const summaryLead = (lang) => ({ en: "Here is your order summary 👇", banglish: "Apnar order er summary niche dilam 👇", bn: "অর্ডারের সামারি নিচে দিলাম 👇" }[lng(lang)]);
 

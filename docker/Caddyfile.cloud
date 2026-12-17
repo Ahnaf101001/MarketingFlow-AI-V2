@@ -1,0 +1,54 @@
+# MarketingFlow AI V2 on a cloud VPS (docker-compose.cloud.yml, docs/PC_INDEPENDENT_24_7_CLOUD.md).
+#   https://{$APP_DOMAIN}     the workspace, /admin, /api/*, webhooks, payment and shop pages (Let's Encrypt)
+#   https://{$N8N_DOMAIN}     the n8n editor, behind basic auth and an optional IP list
+#   http://caddy:8080         the app for the ngrok sidecar (inside Docker only, never published)
+# APP_DOMAIN is your own domain (an A record to this VPS) or <ip-with-dashes>.sslip.io, which needs no DNS at all.
+{
+	email {$ACME_EMAIL}
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+(security) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		?X-Frame-Options "SAMEORIGIN"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+		-X-Powered-By
+		defer
+	}
+}
+
+(app) {
+	import security
+	# n8n reaches /internal inside Docker; from the internet it does not exist
+	@internal path /internal /internal/*
+	respond @internal 404
+	encode zstd gzip
+	reverse_proxy web:3000 {
+		health_uri /api/health
+		health_interval 30s
+	}
+}
+
+{$APP_DOMAIN} {
+	import app
+}
+
+{$N8N_DOMAIN} {
+	import security
+	@outside not client_ip {$N8N_ALLOWED_IPS}
+	respond @outside 403
+	basic_auth {
+		{$N8N_BASIC_AUTH_USER} {$N8N_BASIC_AUTH_HASH}
+	}
+	reverse_proxy n8n:5678
+}
+
+# The ngrok sidecar (profile "ngrok"): ngrok holds the certificate and sends X-Forwarded-Proto: https
+http://:8080 {
+	import app
+}

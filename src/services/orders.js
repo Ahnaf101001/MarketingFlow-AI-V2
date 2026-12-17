@@ -103,12 +103,13 @@ async function inSegment(org, name, customer) {
 }
 
 // Prices, delivery fee, tax and total for a list of items + address. Used by the order form preview too.
-async function priceOrder(org, { items = [], address, district, discount = 0, promoCode = "", phone = "", tier = "", aiOnly = false, autoPromo = false, mode = "delivery", redeemPoints = 0 }) {
+// urgency: { text, asked } -> quoteEngine.evaluateOrderPriority adds the shop's fast-delivery surcharge to the delivery fee
+async function priceOrder(org, { items = [], address, district, discount = 0, promoCode = "", phone = "", tier = "", aiOnly = false, autoPromo = false, mode = "delivery", redeemPoints = 0, urgency = null }) {
   const products = await Product.find({ organizationId: org, _id: { $in: items.map((i) => String(i.productId)) } }).lean();
   const priceFor = await priceLists(org, tier);
   const lines = await stock.withBundles(org, items.map((i) => stock.resolveLine(products, i, { priceFor })));
   const subtotal = lines.reduce((sum, l) => M.add(sum, M.mul(l.price, l.qty)), 0);
-  const [org_, rules] = await Promise.all([Organization.findById(org).select("zones currency").lean(), TaxRule.find({ organizationId: org, active: true }).lean()]);
+  const [org_, rules] = await Promise.all([Organization.findById(org).select("zones currency commerce").lean(), TaxRule.find({ organizationId: org, active: true }).lean()]);
   const zone = findZone(org_?.zones, { address, district });
   const deliveryFee = mode !== "delivery" ? 0 : zone.freeOver && subtotal >= zone.freeOver ? 0 : zone.fee; // pickup and digital: no courier
   const promo = promoCode || autoPromo ? await findPromotion(org, { code: promoCode, subtotal, phone, aiOnly: aiOnly || (autoPromo && !promoCode) }) : null;
@@ -124,7 +125,10 @@ async function priceOrder(org, { items = [], address, district, discount = 0, pr
     return { name: r.name, percent: r.percent, base, amount, inclusive: !!r.inclusive };
   }).filter((t) => t.amount > 0);
   const tax = taxLines.filter((t) => !t.inclusive).reduce((s, t) => M.add(s, t.amount), 0);
-  return { loyalty, lines, subtotal, deliveryFee, discount: disc, promo, promoCode: promo?.promotion.code || "", tax, taxLines, currency: org_?.currency || "BDT", total: M.sub(M.add(subtotal, deliveryFee, tax), disc), zone, weightKg: lines.reduce((s, l) => s + l.weightKg * l.qty, 0) };
+  const before = M.sub(M.add(subtotal, deliveryFee, tax), disc);
+  const urgent = require("./quoteEngine").evaluateOrderPriority({ text: urgency?.text || "", asked: !!urgency?.asked, total: before, zone: zone.zone, district: zone.district || district, address }, org_ || {});
+  const expressSurcharge = mode === "delivery" ? urgent.surcharge : 0;
+  return { loyalty, lines, subtotal, standardDelivery: deliveryFee, expressSurcharge, deliveryFee: M.add(deliveryFee, expressSurcharge), discount: disc, promo, promoCode: promo?.promotion.code || "", tax, taxLines, currency: org_?.currency || "BDT", total: M.add(before, expressSurcharge), zone, urgency: urgent, weightKg: lines.reduce((s, l) => s + l.weightKg * l.qty, 0) };
 }
 
 // SRS 9.13: points -> money. Only points the customer has, at the shop's value, at most maxPercent of the items.
@@ -162,7 +166,7 @@ async function createOrder(org, input, by) {
 
   // The AI may never give discounts of its own; only approved promotions (FR-COM-SA-03)
   const manual = input.source === "manual" || !input.source;
-  const price = await priceOrder(org, { items: input.items, address, district: input.district || branch?.district, discount: manual ? input.discount : 0, promoCode: input.promoCode, phone, tier: input.tier, aiOnly: !manual && !!input.promoCode, mode, redeemPoints: Number(input.redeemPoints) || 0 });
+  const price = await priceOrder(org, { items: input.items, address, district: input.district || branch?.district, discount: manual ? input.discount : 0, promoCode: input.promoCode, phone, tier: input.tier, aiOnly: !manual && !!input.promoCode, mode, redeemPoints: Number(input.redeemPoints) || 0, urgency: { text: input.urgencyText || "", asked: input.deliverySpeed === "express" || input.urgent === true } });
   if (mode === "digital") {
     const prods = await Product.find({ organizationId: org, _id: { $in: price.lines.map((l) => l.productId) } }).select("name digital").lean();
     const not = prods.filter((x) => !x.digital?.url && !x.digital?.fileKey);
@@ -200,6 +204,8 @@ async function createOrder(org, input, by) {
       customerName, phone, address, district: price.zone.district, zone: price.zone.zone, customerId: customer?._id || null, branchId: input.branchId || null, warehouseId: input.warehouseId || null,
       items: price.lines.map(({ available, always, taxCategory, weightKg, ...l }) => l),
       fulfilment: { mode, branchId: branch?._id || null }, loyaltyPointsUsed: price.loyalty.points, loyaltyDiscount: price.loyalty.amount,
+      priority: price.urgency.priority, deliverySpeed: mode === "delivery" ? price.urgency.deliverySpeed : "standard", expressSurcharge: price.expressSurcharge, urgency: price.urgency.tier === "URGENT_EXPRESS" ? { tier: price.urgency.tier, signals: price.urgency.signals, reason: price.urgency.reason, zoneClass: price.urgency.zoneClass, vip: price.urgency.vip } : null,
+      clientIp: input.clientIp ? String(input.clientIp).slice(0, 64) : null,
       subtotal: price.subtotal, deliveryFee: price.deliveryFee, discount: price.discount, promoCode: price.promoCode, tax: price.tax, taxLines: price.taxLines, currency: price.currency, total: price.total, weightKg: price.weightKg,
       paymentMethod: ["COD", "bKash", "Nagad", "Card", "Bank transfer"].includes(input.paymentMethod) ? input.paymentMethod : "COD",
       source: input.source || "manual", conversationId: input.conversationId || null, psid: input.psid || null, idemKey: input.idemKey || null, attribution: input.attribution || customer?.touches?.[0] || null,
@@ -219,7 +225,11 @@ async function createOrder(org, input, by) {
   // Risk score, then the things that need a person: a hold, or an approval for a high value
   const risk = await require("./risk").assess(org, order).catch((e) => { console.warn("risk:", e.message); return null; });
   if (risk) order.risk = { score: risk.score, level: risk.level, factors: risk.factors, assessmentId: risk._id };
+  // Fake-order guard: worked out in code before anything is confirmed or sent to a courier
+  const R = require("./risk");
+  const fraud = await R.scoreOrderFraud(org, order, { ip: input.clientIp || "" }).then((f) => R.applyFraud(org, order, f, { assessmentId: risk?._id || null })).catch((e) => { console.warn("fraud:", e.message); return null; });
   const hold = [];
+  if (fraud && order.suspected_fake) hold.push(`Suspected fake order (${fraud.level}, ${fraud.score}): ${fraud.reasonFactors.slice(0, 3).map((f) => f.reason).join("; ")}`);
   if (risk && rules.riskHold.includes(risk.level)) hold.push(`${risk.level} risk (${risk.score}): waiting for review`);
   if (rules.highValueOver && M.cmp(order.total, rules.highValueOver) > 0) {
     const approval = await require("../platform/approvals").request(org, { kind: "order_high_value", refId: order._id, title: `High-value order #${orderNo}`, summary: `${customerName} · ${taka(order.total)}`, amount: order.total, needs: "orders.approve" });
@@ -238,13 +248,15 @@ async function createOrder(org, input, by) {
   if (order.status === "on_hold") await require("../models").StockReservation.updateMany({ organizationId: org, orderNo: order.orderNo, status: "held" }, { $set: { expiresAt: null } }).catch(() => {});
 
   if (order.status === "on_hold") {
-    await notify(org, `⏸ Order #${orderNo} is on hold`, order.holdReason, "risk");
-    await emit(org, "order.held", { orderId: order._id, orderNo, level: risk?.level, reason: order.holdReason }, { id: `held:${order._id}` });
+    await notify(org, order.suspected_fake ? `🚫 Suspected fake order #${orderNo}` : `⏸ Order #${orderNo} is on hold`, order.holdReason, "risk");
+    await emit(org, "order.held", { orderId: order._id, orderNo, level: order.suspected_fake ? order.fraud.level : risk?.level, reason: order.holdReason }, { id: `held:${order._id}` });
   } else if (!manual) {
     await notify(org, `🛒 New order #${orderNo} · ${taka(order.total)}`, `${customerName}: ${order.items.map((i) => `${i.name}${i.variantName ? ` (${i.variantName})` : ""} ×${i.qty}`).join(", ")}. Call to confirm.`, "orders?status=pending");
   }
-  await emit(org, "order.created", { orderId: order._id, orderNo, total: order.total, source: order.source }, { id: `created:${order._id}` });
-  if (order.status === "pending" && input.confirmed && !(rules.codVerify && order.paymentMethod === "COD")) return changeStatus(org, order._id, "confirmed", { by, quiet: true, tell: false });
+  if (order.priority === "urgent" && !order.suspected_fake) await require("./notifications").urgentOrder(org, order).catch((e) => console.warn("urgent:", e.message));
+  await emit(org, "order.created", { orderId: order._id, orderNo, total: order.total, source: order.source, priority: order.priority, fraudLevel: order.fraud?.level || "LOW" }, { id: `created:${order._id}` });
+  // MEDIUM risk: a person verifies first, so the order is not confirmed by itself
+  if (order.status === "pending" && input.confirmed && !order.requires_verification && !(rules.codVerify && order.paymentMethod === "COD")) return changeStatus(org, order._id, "confirmed", { by, quiet: true, tell: false });
   return order;
 }
 
@@ -265,6 +277,7 @@ async function confirmProblems(org, order, rules) {
     const r = await RiskAssessment.findOne({ _id: order.risk.assessmentId, organizationId: org }).lean();
     if (r && r.decision !== "release") out.push(`${order.risk.level} risk needs a review first`);
   }
+  if (require("./risk").fraudBlocks(order)) out.push(`suspected fake order (${order.fraud?.level || "HIGH"}) needs a review in the Risk Center first`);
   if (rules.codVerify && order.paymentMethod === "COD" && !order.codVerified) out.push("cash on delivery is not verified yet (call the customer, then press Verified)");
   return out;
 }
@@ -436,7 +449,7 @@ async function editOrder(org, orderId, changes, by = "") {
     if (changes.address) order.address = String(changes.address).trim();
     const items = changes.items || order.items.map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty }));
     const own = "discount" in changes ? Number(changes.discount) || 0 : order.promoCode ? 0 : order.discount;
-    const price = await priceOrder(org, { items, address: order.address, district: canonicalDistrict(changes.district) || order.district, discount: own, promoCode: "promoCode" in changes ? changes.promoCode : order.promoCode, phone: order.phone });
+    const price = await priceOrder(org, { items, address: order.address, district: canonicalDistrict(changes.district) || order.district, discount: own, promoCode: "promoCode" in changes ? changes.promoCode : order.promoCode, phone: order.phone, urgency: { asked: order.deliverySpeed === "express" && (!order.urgency?.vip || order.expressSurcharge > 0) } }); // the surcharge the customer asked for stays
     if (changes.items) {
       // the new lines are held first, so the customer never loses the units in between
       const rules = await policy(org);
@@ -451,7 +464,7 @@ async function editOrder(org, orderId, changes, by = "") {
       await StockReservation.updateMany({ organizationId: org, orderNo: temp }, { orderNo: order.orderNo });
       order.items = price.lines.map(({ available, always, taxCategory, weightKg, ...l }) => l);
     }
-    Object.assign(order, { district: price.zone.district, zone: price.zone.zone, subtotal: price.subtotal, deliveryFee: price.deliveryFee, discount: price.discount, promoCode: price.promoCode, tax: price.tax, taxLines: price.taxLines, total: price.total, weightKg: price.weightKg });
+    Object.assign(order, { district: price.zone.district, zone: price.zone.zone, subtotal: price.subtotal, deliveryFee: price.deliveryFee, discount: price.discount, promoCode: price.promoCode, tax: price.tax, taxLines: price.taxLines, total: price.total, weightKg: price.weightKg, expressSurcharge: price.expressSurcharge });
     order.history.push({ status: order.status, by, note: `Order changed: total ${taka(price.total)}` });
   }
   // A cheap order made expensive needs the same approval as an expensive one
@@ -488,6 +501,7 @@ async function verifyCod(org, id, by) {
   const order = await Order.findOne({ _id: id, organizationId: org });
   if (!order) throw fail(404, "Order not found");
   order.codVerified = true;
+  if (order.requires_verification && !order.suspected_fake) order.requires_verification = false; // MEDIUM risk: the call was the verification
   order.history.push({ status: order.status, by, note: "☎️ COD verified with the customer" });
   await order.save();
   return order.toObject();
