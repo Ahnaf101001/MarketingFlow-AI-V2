@@ -319,3 +319,45 @@ test("PREVIOUS_ORDER_GUARD: 'previous' keeps the old order, 'combine both' adds 
     assert.equal(conv.draft.pendingNew, undefined);
   });
 });
+
+// ---------- 20 Dec (Youth Extract): "Swing Breastpump" next to "Swing Maxi Breastpump" was left out of the order ----------
+const PUMPS = [["bags", "Breast Milk Storage Bags 50 Pcs/Pack (EN DE)", 7515], ["swing", "Swing Breastpump (EN NL)", 48115], ["maxi", "Swing Maxi Breastpump (Uk/Jp) EN NL", 66200], ["by15", "BY 15 Breast Pump", 4429],
+  ["by40", "BY 40 Electric Breast Pump Basic", 12858], ["by60", "BY 60 Electric Breast Pump", 10715], ["old", "Electric Breast Pump", 12858, 0], ["harm", "Harmony Manual Breast Pump", 5715]]
+  .map(([id, name, price, n = 50]) => ({ _id: id, name, price, variants: [{ _id: id + "v", name: "Default", sku: `MED-${price}-X`, price, available: n }] })); // with SKUs, like a real shop
+async function pumpChat(fn) {
+  const catalogue = require("../src/services/catalogue");
+  await ytChat(async (c) => { const keep = catalogue.onSale; catalogue.onSale = async () => PUMPS; const qty = () => Object.fromEntries(c.conv.draft.items.map((i) => [i.productId, i.qty])); try { await fn({ ...c, qty }); } finally { catalogue.onSale = keep; } });
+}
+test("a product whose whole name is said is that one, not 'ambiguous' with a longer name", () => {
+  const agent = require("../src/services/agent"), { normalizeText } = require("../src/lib/places");
+  for (const [t, ids] of [["1 unit Swing Breastpump", ["swing"]], ["swing breast pump", ["swing"]], ["Swing Maxi Breastpump", ["maxi"]], ["How about a 40 Electric Breast Pump Basic? Or do you have any other products?", ["by40"]], ["breast pump ache?", []]])
+    assert.deepEqual(agent.namedProducts(PUMPS, normalizeText(t)).map((p) => p._id), ids, t);
+  const x = agent.extractItems(PUMPS, "3 units of Breast Milk Storage Bags and 2 units of breast pump");
+  assert.deepEqual(x.items, [{ productId: "bags", qty: 3 }]); assert.equal(x.unclear[0].qty, 2);
+});
+test("the 20 Dec chat: both items with their own quantity; 'Add the 1 unit of Swing Breastpump' adds the pump, never a 4th bag", async () => {
+  for (const m of ["I want 3 units of Breast Milk Storage Bags and 1 unit Swing Breastpump", "I want 3 units of Breast Milk Storage Bags and 1 of unit Swing Breastpump"]) {
+    await pumpChat(async ({ say, qty }) => { const r = await say(m); assert.deepEqual(qty(), { bags: 3, swing: 1 }); assert.match(r.text, /3 × ৳7,515 = ৳22,545\nSwing Breastpump \(EN NL\): 1 × ৳48,115 = ৳48,115/); });
+    await pumpChat(async ({ say, qty }) => { await say("I want 3 units of Breast Milk Storage Bags"); const r = await say(m); assert.deepEqual(qty(), { bags: 3, swing: 1 }, "the order said again in full"); assert.doesNotMatch(r.text, /unconfirmed/); });
+  }
+  await pumpChat(async ({ say, qty }) => {
+    await say("I want 3 units of Breast Milk Storage Bags");
+    await say("Add the 1 unit of Swing Breastpump to the order"); assert.deepEqual(qty(), { bags: 3, swing: 1 });
+    await say("add 2 more Swing Breastpump"); assert.deepEqual(qty(), { bags: 3, swing: 3 });
+  });
+  await pumpChat(async ({ say, qty }) => { await say("3 units of Breast Milk Storage Bags"); await say("add 2 more"); assert.deepEqual(qty(), { bags: 5 }, "no product said: the one in the order"); });
+});
+test("an item that fits several products (or none) is asked about, never left out or added to another line", async () => {
+  await pumpChat(async ({ conv, say, qty }) => {
+    const r = await say("3 units of Breast Milk Storage Bags and 2 units of breast pump");
+    assert.deepEqual(qty(), { bags: 3 }); assert.match(r.text, /Which one do you mean by "breast pump"\?\n1\. /); assert.doesNotMatch(r.text, /• Electric|\. Electric Breast Pump:/, "nothing out of stock offered");
+    const second = PUMPS.find((p) => p._id === conv.draft.pendingPick.options[1]);
+    await say("2"); assert.deepEqual(qty(), { bags: 3, [second._id]: 2 }); assert.equal(conv.draft.pendingPick, undefined);
+  });
+  await pumpChat(async ({ say, qty }) => { await say("3 units of Breast Milk Storage Bags"); await say("add 1 unit of breast pump"); assert.deepEqual(qty(), { bags: 3 }); await say("Harmony Manual Breast Pump"); assert.deepEqual(qty(), { bags: 3, harm: 1 }); });
+  await pumpChat(async ({ conv, say, qty }) => { await say("3 units of Breast Milk Storage Bags"); await say("add 1 unit of breast pump"); await say("cancel"); assert.deepEqual(qty(), {}); assert.equal(conv.draft.pendingPick, undefined); });
+  await pumpChat(async ({ say, qty }) => {
+    const r = await say("3 units of Breast Milk Storage Bags and 2 units of flying carpet"); assert.deepEqual(qty(), { bags: 3 }); assert.match(r.text, /couldn't find "flying carpet"/);
+    const d = await say("Nam Rahim, phone 01712345678, address House 5, Road 3, Mirpur 10, Dhaka"); assert.match(d.text, /🧾/); assert.doesNotMatch(d.text, /khuje paini|couldn't find/);
+  });
+});

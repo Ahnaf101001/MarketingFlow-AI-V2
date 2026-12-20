@@ -129,6 +129,23 @@ function resolve(text, products, { max = 3 } = {}) {
   return { best: clear ? top.p : null, candidates: pool.slice(0, max).map(({ p, score, code }) => ({ p, score, code })), ambiguous: !clear };
 }
 
+// The one product whose WHOLE name was said: "Swing Breastpump" is the "Swing Breastpump (EN NL)", not the "Swing Maxi
+// Breastpump" ("Maxi" was never said); "Swing Maxi Breastpump" is the Maxi (the longer name wins). resolve() calls these
+// ambiguous, and the order lost the item (20 Dec). "breast pump" = "breastpump". A product with a model code needs its
+// number said too ("40 Electric Breast Pump Basic" = BY 40), so a general "breast pump" never picks the BY 15.
+function exact(text, products) {
+  if (!text || !products?.length) return null;
+  const ix = indexOf(products), list = tokens(text), said = new Set(list);
+  for (let i = 1; i < list.length; i++) said.add(list[i - 1] + list[i]);
+  const full = ix.rows.filter((r) => r.words.size >= 2 && [...r.words].every((w) => said.has(w)));
+  const size = (r) => [...r.words].join("").length;
+  const top = full.filter((r) => full.every((o) => o === r || (size(o) < size(r) && [...o.words].every((w) => [...r.words].some((x) => x.includes(w))))));
+  if (top.length !== 1) return null;
+  // only a code in the NAME: a SKU ("TS-401") is the shop's own, no customer says it
+  const codes = codesInText(text), own = [...codesOf(top[0].p.name)];
+  return !own.length || own.some((c) => codes.has(c) || said.has(c.replace(/\D/g, ""))) ? top[0].p : null;
+}
+
 // Products named in a text (the AI writer, shared posts and ads): the clear one, else the close candidates
 function productsIn(text, products, max = 5) {
   const r = resolve(text, products, { max });
@@ -156,4 +173,4 @@ function notCarried(text, products) {
   return unknown ? unknown.replace(/^([a-z]+)(\d+)/, (_, a, b) => `${a.toUpperCase()} ${b}`) : null;
 }
 
-module.exports = { resolve, productsIn, codesOf, codesInText, notCarried, tokens, _test: { significant, BN_KEYS } };
+module.exports = { resolve, exact, productsIn, codesOf, codesInText, notCarried, tokens, _test: { significant, BN_KEYS } };

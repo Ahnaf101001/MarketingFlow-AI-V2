@@ -23,7 +23,7 @@ const WANT_WORDS = /\bi(?:'d| would)? (?:want|need|like)\b|\bi(?:'ll| will) take
 const BOTH = /\b(?:both|all of (?:them|these|those)|all (?:these|those|three|3)|duita(?:i|e)?|duitai|dutoi|duto ?i|duitoi|sob ?gula|shob ?gula|sobgulo|shobgulo)\b|দুটোই|দুইটাই|দুটিই|দুইটিই|সবগুলো|সবগুলোই|সবকটা/i;
 const wantsToOrder = (t) => { const s = String(t || ""); return (ORDER_WORDS.test(s) || ((NEED_WORDS.test(s) || WANT_WORDS.test(s)) && (quantityIn(s) !== null || BOTH.test(s)))) && !NOT_NEW_ORDER.test(s); };
 // "o", "aro", "also", "সাথে": one more product, not another instead
-const ADDS = /\b(?:aro|also|plus|sathe|shathe|soho|with)\b|আরও|আরো|সাথে|সহ/i;
+const ADDS = /\b(?:add|jog|aro|also|plus|sathe|shathe|soho|with)\b|আরও|আরো|সাথে|সহ|যোগ/i;
 
 const enDigits = (s) => String(s || "").replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
 const NUMBER_WORDS = Object.fromEntries(Object.entries({
@@ -330,6 +330,15 @@ function previousOrderText(oldItems, newItems, lang) {
     bn: `আপনার একটি অর্ডার এখনো কনফার্ম হয়নি:\n${rows(oldItems)}\nআর এখন চাইছেন:\n${rows(newItems)}\nআগের অর্ডারটি চালিয়ে যাব, এটি নতুন অর্ডার হবে (আগেরটি বাতিল), নাকি দুটো একসাথে করব? 🙂`,
   }[lang];
 }
+// An item the customer asked for that fits several products (or none): said, never left out silently
+function unclearItemText(unclear, lang) {
+  lang = lng(lang);
+  const rows = unclear.options.map((p, i) => `${i + 1}. ${p.name}: ${priceText(p)}`).join("\n");
+  const said = `"${unclear.said}"`;
+  return rows
+    ? { en: `Which one do you mean by ${said}?\n${rows}\nPlease write the number or the name 😊`, banglish: `${said} bolte konta bujhiyechen?\n${rows}\nNumber ba nam ta likhe din please 😊`, bn: `${said} বলতে কোনটি বুঝিয়েছেন?\n${rows}\nনম্বর বা নামটি লিখে দিন 😊` }[lang]
+    : { en: `Sorry, I couldn't find ${said} in our shop, so it is not in the order. Could you check the name?`, banglish: `Dukkhito, ${said} amader shop e khuje paini, tai order e nei. Nam ta ektu dekhe bolben?`, bn: `দুঃখিত, ${said} আমাদের শপে খুঁজে পাইনি, তাই অর্ডারে নেই। নামটি একটু দেখে বলবেন?` }[lang];
+}
 // The answer to that question: "new" (the old items go), "previous" (the new ones go), "combine", or null
 const CHOOSE_COMBINE = /\b(?:combine|merge|together|both|all|duita|duitai|duitoi|dutoi|duto|eksathe|ek sathe|sob ?gula|shob ?gula|milie|miliye)\b|দুটো|দুইটা|দুটোই|দুইটাই|একসাথে|এক সাথে|মিলিয়ে|সবগুলো|^\s*(?:3|৩)\s*$/i;
 const CHOOSE_NEW = /\b(?:new|notun|latest|this one|second|2nd)\b|নতুন|এটা|এটি|^\s*(?:2|২)\s*$/i;
@@ -346,4 +355,4 @@ function previousChoice(text) {
   return null;
 }
 
-module.exports = { cancelsDraft, afterCancel, restarts, lineCalc, asksCurrentOrder, currentOrderText, PREVIOUS_BUTTONS, previousOrderText, previousChoice, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, BOTH, quantityIn, eachQuantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };
+module.exports = { cancelsDraft, afterCancel, restarts, lineCalc, asksCurrentOrder, currentOrderText, PREVIOUS_BUTTONS, previousOrderText, previousChoice, unclearItemText, cancelledText, pendingText, wantsReview, itemsShort, politeAddress, languageOf, wantsToOrder, ADDS, BOTH, quantityIn, eachQuantityIn, detailsIn, askFor, feeLine, itemsText, startedText, progressText, reminderText, optionText, stockText, whichProductText, summaryText, summaryLead, chatLanguage, repeats, unrepeat, lastAiText, priceText, plain, CUSTOMER_FIELDS };

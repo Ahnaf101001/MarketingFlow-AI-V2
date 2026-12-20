@@ -630,6 +630,8 @@ function productByCode(all, text) {
 function productInPart(all, part) {
   const byCode = productByCode(all, part);
   if (byCode) return byCode;
+  const whole = PM.exact(part, all);
+  if (whole) return whole;
   const said = normalizeText(part);
   const h = namedProducts(all, said);
   if (h.length === 1) return h[0];
@@ -648,15 +650,37 @@ const productWords = (p) => { const n = String(p?.name || "").trim(), w = n.spli
 function qtyFor(text, p, others = []) {
   return Qty.quantityFor(text, { strip: [...productWords(p), ...others.flatMap(productWords)], unit: p?.unit === "kg" ? "kg" : "piece", pack: Number(p?.packSize) || 0 });
 }
+// The parts of a message that ask for a counted item no single product fits ("1 unit breast pump"): { said, qty, options }.
+// A part that fits something already in the cart is about that item. An address or a phone number is no item.
+function unclearItems(all, text, cart = []) {
+  const out = [];
+  for (const part of Qty.banglaCodes(String(text || "")).split(SPLIT_ITEMS)) {
+    if (!part.trim() || flow.eachQuantityIn(part) || productInPart(all, part)) continue;
+    const qty = Qty.quantityFor(part, { bare: false }).qty;
+    if (!qty) continue;
+    const found = PM.resolve(normalizeText(part), all, { max: 30 }).candidates.map((c) => c.p);
+    if (found.some((p) => cart.some((i) => String(i.productId) === p._id))) continue;
+    const ofX = part.match(/\d\s*(?:units?|pcs?|pieces?|items?|sets?|packs?)\s+of\s+(?:the\s+)?(\p{L}[^?!.]{2,60})/iu);
+    if (!found.length && !ofX && !PM.notCarried(part, all)) continue;
+    const said = (ofX?.[1] || part).replace(/^.*?(?:\d{1,5}|[০-৯]{1,5})\s*(?:(?:units?|pcs?|pieces?|items?|sets?|packs?|ta|ti|টা|টি|পিস)(?![\p{L}\p{M}]))?\s*(?:of\s+)?/iu, "").replace(/\s+(?:to|in) (?:the|my) (?:order|cart).*$/i, "").trim().slice(0, 60) || part.trim().slice(0, 60);
+    const left = (p) => p.alwaysAvailable || (p.variants || []).some((v) => (v.available ?? 0) > 0);
+    // every product with all the words they used ("breast pump": the Swing Breastpump and the Harmony too), closest first
+    const want = PM.tokens(said).filter(PM._test.significant);
+    const wide = want.length && found.length ? all.filter((p) => { const n = PM.tokens(p.name).join(""); return want.every((w) => n.includes(w)); }) : [];
+    out.push({ said, qty, options: [...new Set([...found, ...wide])].filter(left).slice(0, 5) });
+  }
+  return out;
+}
 function severalProducts(all, conv, t, named) {
   t = Qty.banglaCodes(t);
   const byId = new Map(all.map((p) => [String(p._id), p]));
   let list = named.length >= 2 ? named : [];
   // each part of the message names its own product by its code ("2 ta BS 55 ar 3 ta KS 59"): the whole message found one
   const parts = t.split(SPLIT_ITEMS).filter((x) => x.trim());
-  if (!list.length && parts.length > 1) {
+  if (parts.length > 1) {
     const hits = parts.map((x) => productInPart(all, x)).filter(Boolean);
-    if (new Set(hits.map((h) => String(h._id))).size >= 2) list = hits;
+    // two named in full and a third by its usual name: all three
+    if (list.length || new Set(hits.map((h) => String(h._id))).size >= 2) list = [...list, ...hits];
   }
   if (!list.length && flow.BOTH.test(t)) {
     const recent = recentProductIds(conv).map((id) => byId.get(id)).filter(Boolean);
@@ -711,11 +735,14 @@ function extractItems(all, text, { recent = [], cart = [], lastOrder = null } = 
     const q = r.qty ?? (each || 1);
     if (same) same.qty += q; else out.items.push({ productId: p._id, qty: q }); // the same item twice: added up (E16)
   }
+  const unclear = unclearItems(all, t, cart);
+  if (unclear.length) out.unclear = unclear.map((u) => ({ said: u.said, qty: u.qty, options: u.options.map((p) => p.name) }));
   if (!out.items.length && named.length === 1 && !out.invalid) { const r = qtyFor(t, named[0], all); if (r.invalid) out.invalid = r.invalid; else out.items.push({ productId: named[0]._id, qty: Qty.vague(t) ? null : r.qty ?? 1 }); }
   return out;
 }
 async function orderTurn(org, settings, conv, words, d, history) {
   const t = String(words || "").trim();
+  if (d.pendingPick) { if (await pickTurn(org, settings, conv, t, d)) return true; d = conv.draft; }
   if (!t || t.length > 300) return false;
   const placed = d.status === "placed", items = placed ? [] : d.items || [];
   const want = flow.wantsToOrder(t);
@@ -725,6 +752,7 @@ async function orderTurn(org, settings, conv, words, d, history) {
   if (coded && named.length <= 1 && named[0]?._id !== coded._id) named = [coded];
   if (!named.length && THIS_ONE.test(t) && (conv.lastProductIds || []).length === 1) named = all.filter((p) => p._id === String(conv.lastProductIds[0]));
   const qty = flow.quantityIn(t);
+  const unclear = unclearItems(all, t, items);
   // the option they tapped or wrote after "which option?" ("Blue", "M / Black"): exactly one option of that item
   const open = items.find((i) => !i.variantId && i.variantCount > 1);
   const openProduct = open && all.find((p) => p._id === String(open.productId));
@@ -744,12 +772,15 @@ async function orderTurn(org, settings, conv, words, d, history) {
   // ar 3 ta KS 59", "I want both the KS 59 Domestic Scale and the BS 55 Mirror. 10 each."
   const several = severalProducts(all, conv, t, named);
   // the quantity written next to the one product named ("10 Beurer KS 59 Domestic Scale", "KS 59 x10", "KS 59 দশটা")
-  const qtyNamed = named.length === 1 ? qtyFor(t, named[0], all.filter((p) => p._id !== named[0]._id && namedProducts([p], normalizeText(t)).length)).qty : null;
+  // "3 units of Storage Bags and 2 units of breast pump" with the pump unclear: the bags' own part says 3
+  const ownPart = named.length === 1 && unclear.length ? t.split(SPLIT_ITEMS).find((x) => productInPart(all, x)?._id === named[0]._id) || t : t;
+  const qtyNamed = named.length === 1 ? qtyFor(ownPart, named[0], all.filter((p) => p._id !== named[0]._id && namedProducts([p], normalizeText(t)).length)).qty : null;
   const qtyOne = qtyNamed ?? qty;
   // A change to the cart already open (spec v3 16 + E15-E18): "আরও ৫টা যোগ করেন" adds 5, "৩টা কমিয়ে দেন" takes 3 off,
   // "না না, ১০টা না ১২টা" sets 12, "দুইটাই ডাবল করে দেন" doubles both, "KS 59 বাদ দেন" takes that line out. The quote is
   // worked out again in code.
-  const change = items.length && !placed && !several ? Qty.cartChange(t, named.flatMap(productWords)) : null;
+  // never for an item we could not place: "Add the 1 unit of Swing Breastpump" made 3 storage bags 4 (20 Dec)
+  const change = items.length && !placed && !several && !(unclear.length && !named.length) ? Qty.cartChange(t, named.flatMap(productWords)) : null;
   if (change) {
     const inCartNamed = items.filter((i) => named.some((p) => p._id === String(i.productId)));
     const all2 = flow.BOTH.test(t) || /\b(?:all|sob|shob)\b|সব/i.test(t);
@@ -771,9 +802,10 @@ async function orderTurn(org, settings, conv, words, d, history) {
   // previous ones" went to the model, which asked for the name and phone and never said 12 × ৳1,858 (Youth Extract, 17 Dec).
   // A price question ("10 ta KS 32 er dam koto?") stays a question.
   const counted = named.length === 1 && !!qtyOne && flow.quantityIn(t) !== null && !/[?？]/.test(t) && !PRICE_ASK.test(t);
-  if (!want && !picking && !several && !counted && !(items.length && named.length === 1 && qtyOne)) return false;
+  if (!want && !picking && !several && !counted && !(items.length && named.length === 1 && qtyOne) && !(unclear.length && !/[?？]/.test(t) && !PRICE_ASK.test(t))) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
 
+  if (unclear.length && !named.length && !several) return askUnclear(org, conv, { ...d, ...(placed ? { items: [], status: "collecting" } : {}) }, unclear, lang, flow.ADDS.test(t));
   if (!items.length && named.length !== 1 && !several) {
     const choices = named.length > 1 ? named : all;
     conv.draft = { ...(placed ? { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version } : d), items: [], status: "collecting", pendingQty: qty || d.pendingQty || null };
@@ -812,7 +844,9 @@ async function orderTurn(org, settings, conv, words, d, history) {
   // PREVIOUS_ORDER_GUARD: another product while an unconfirmed order is open, without "aro / also / add": the customer
   // chooses (previous / new / both), the old items never leak into the new quote silently
   const fresh = lines.filter((l) => !items.some((i) => i.productId === l.productId));
-  if (items.length && !placed && fresh.length && !flow.ADDS.test(t)) return askPrevious(org, conv, all, d, lines, lang, flow.detailsIn(t, all.flatMap((x) => [x.name, x.nameBn])));
+  // the new message names everything in the cart too: the order said again in full, not a second one
+  const restated = items.every((i) => lines.some((l) => l.productId === i.productId));
+  if (items.length && !placed && fresh.length && !restated && !flow.ADDS.test(t)) return askPrevious(org, conv, all, d, lines, lang, flow.detailsIn(t, all.flatMap((x) => [x.name, x.nameBn])));
   if (placed) conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" };
   const names = all.flatMap((x) => [x.name, x.nameBn]);
   let draft = updateDraft(conv, settings, all, { items: merged, ...flow.detailsIn(t, names) });
@@ -823,6 +857,38 @@ async function orderTurn(org, settings, conv, words, d, history) {
     draft = updateDraft(conv, settings, all, { name: draft.name || k.name, phone: draft.phone || k.phone, address: draft.address || k.address, district: draft.district || k.district });
   }
   conv.lastProductIds = chosen.map((p) => p._id);
+  await saveCart(org, conv, draft);
+  const regulated = await taxonomy.orderBlocks(org, draft.items.map((i) => i.productId), draft.phone || "").catch(() => []);
+  if (regulated.length) { await handToHuman(org, conv, `Regulated product: ${regulated.map((r) => r.name).join(", ")}`, settings.ai.handoffMessage); return true; }
+  if (unclear.length) return askUnclear(org, conv, draft, unclear, lang, true);
+  return askNext(org, conv, settings, all, draft, lang, { started: true });
+}
+// "Which one do you mean by …?" under the lines already in the order. The answer (a number or a name) is read by pickTurn.
+async function askUnclear(org, conv, d, unclear, lang, add) {
+  const u = unclear.find((x) => x.options.length) || unclear[0];
+  conv.draft = { items: [], ...d, status: "collecting", pendingPick: u.options.length ? { options: u.options.map((p) => p._id), qty: u.qty, add } : undefined };
+  if (!conv.draft.pendingPick) delete conv.draft.pendingPick;
+  conv.markModified("draft");
+  const texts = unclear.filter((x) => x === u || !x.options.length).map((x) => flow.unclearItemText(x, lang));
+  await sendOrderText(org, conv, [flow.itemsText(conv.draft, lang), ...texts].filter(Boolean).join("\n\n"), { intent: "order" });
+  return true;
+}
+// The answer to it: that product joins the order with the quantity said before. Any other message and the question lapses.
+async function pickTurn(org, settings, conv, t, d) {
+  const { pendingPick, ...rest } = d;
+  conv.draft = rest; conv.markModified("draft");
+  if (!t || t.length > 120 || flow.cancelsDraft(t)) return false;
+  const all = (await catalogue.onSale(org)).map(flow.plain);
+  const options = pendingPick.options.map((id) => all.find((p) => p._id === String(id)));
+  const digit = t.match(/^\s*([1-5১-৫])\s*[.)]?\s*$/);
+  const p = digit ? options["12345১২৩৪৫".indexOf(digit[1]) % 5] : productInPart(options.filter(Boolean), t) || (/[?？]/.test(t) || PRICE_ASK.test(t) ? null : productByCode(all, t) || PM.exact(t, all));
+  if (!p) return false;
+  const lang = flow.chatLanguage(conv, t, writtenIn);
+  const line = { productId: p._id, variantId: p.variants.length === 1 ? p.variants[0]._id : null, qty: (!digit && qtyFor(t, p).qty) || pendingPick.qty };
+  const items = rest.items || [];
+  if (items.length && !pendingPick.add) return askPrevious(org, conv, all, rest, [line], lang);
+  const draft = updateDraft(conv, settings, all, { items: [...items.map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })), line] });
+  conv.lastProductIds = [p._id];
   await saveCart(org, conv, draft);
   const regulated = await taxonomy.orderBlocks(org, draft.items.map((i) => i.productId), draft.phone || "").catch(() => []);
   if (regulated.length) { await handToHuman(org, conv, `Regulated product: ${regulated.map((r) => r.name).join(", ")}`, settings.ai.handoffMessage); return true; }
@@ -917,6 +983,7 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   const t = String(words || "").trim();
   if (!t) return false;
   const lang = flow.chatLanguage(conv, t, writtenIn);
+  if (d.pendingPick) { if (await pickTurn(org, settings, conv, t, d)) return true; d = conv.draft; }
   // the answer to "previous order, new order, or both?" (PREVIOUS_ORDER_GUARD); anything else and the question lapses
   if (d.pendingNew?.items?.length) {
     const pick = flow.previousChoice(t);
@@ -1495,6 +1562,10 @@ function namedProducts(all, said) {
   // a short Bangla name ("মগ", "ডিম") counts as a whole word; a short English one ("TV") would match too much
   const names = (p) => [p.name, p.nameBn].filter(Boolean).map(normalizeText).filter((n) => n.trim().length > 2 || (/[\u0980-\u09FF]/.test(n) && n.trim().length > 1));
   const full = all.filter((p) => names(p).some((n) => said.includes(n)));
+  // the whole name said beats a shorter name inside it: "40 Electric Breast Pump Basic" is the BY 40 Basic (in stock), not
+  // the listing called only "Electric Breast Pump" (out of stock)
+  const whole = PM.exact(said, all);
+  if (whole && full.every((p) => p === whole || PM.tokens(p.name).every((w) => PM.tokens(whole.name).includes(w)))) return [whole];
   if (full.length) return full;
   const both = said + romanOf(said);
   const roman = all.filter((p) => names(p).some((n) => both.includes(n)));
