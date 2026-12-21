@@ -35,4 +35,35 @@ function budgetIn(text) {
   return own ? Number(own[1] || own[2]) : amountsIn(t)[0] || 0;
 }
 
-module.exports = { recommend, asksForSuggestion, budgetIn };
+// Cross-sell after a product answer (R13: helpful, never pushy): ONE soft line, once per chat per product, at most twice
+// in a chat, never while an order is being put together, never for a product that is out of stock. First a bundle the
+// product is part of (its saving worked out in code: bundles.js), else what other customers bought with it.
+//   -> { text, productIds } | null
+const MAX_PER_CHAT = 2;
+async function crossSell(org, { productId, conv = null, lang = "bn", busy = false } = {}) {
+  if (!productId || busy) return null;
+  const done = (conv?.crossSold || []).map(String);
+  if (done.length >= MAX_PER_CHAT || done.includes(String(productId))) return null;
+  const base = await Product.findOne({ _id: productId, organizationId: org, archived: { $ne: true } }).lean();
+  if (!base || !base.variants?.length || !sellable(base)) return null;
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  const { taka } = require("../lib/utils");
+  const bundles = require("./bundles");
+  const b = (await bundles.containing(org, productId).catch(() => [])).filter((x) => x.productId !== String(productId)).sort((x, y) => y.savings - x.savings)[0];
+  if (b) {
+    const with_ = b.parts.filter((x) => x.productId !== String(productId)).map((x) => `${x.name}${x.qty > 1 ? ` × ${x.qty}` : ""}`).join(" + ");
+    const save = b.savings > 0 ? { bn: ` (আলাদা কিনলে ${taka(b.separate)}, সাশ্রয় ${taka(b.savings)})`, banglish: ` (alada kinle ${taka(b.separate)}, shashroy ${taka(b.savings)})`, en: ` (${taka(b.separate)} separately: you save ${taka(b.savings)})` }[L] : "";
+    const end = bundles.countdown(b.endsAt, Date.now(), L);
+    const text = { bn: `💡 চাইলে কম্বো "${b.name}" নিতে পারেন: এর সাথে ${with_}, একসাথে ${taka(b.price)}${save}।`, banglish: `💡 Chaile combo "${b.name}" nite paren: er sathe ${with_}, eksathe ${taka(b.price)}${save}.`, en: `💡 There's also the combo "${b.name}": with ${with_}, ${taka(b.price)} together${save}.` }[L];
+    return { text: [text, end].filter(Boolean).join(" "), productIds: [b.productId], kind: "bundle" };
+  }
+  const sold = await Order.aggregate([{ $match: { organizationId: org, "items.productId": String(base._id), status: { $nin: ["cancelled", "returned"] } } }, { $unwind: "$items" }, { $match: { "items.productId": { $ne: String(base._id) } } }, { $group: { _id: "$items.productId", n: { $sum: 1 } } }, { $match: { n: { $gte: 2 } } }, { $sort: { n: -1 } }, { $limit: 5 }]);
+  if (!sold.length) return null;
+  const others = await Product.find({ organizationId: org, _id: { $in: sold.map((s) => s._id) }, archived: { $ne: true }, status: { $ne: "draft" } }).lean();
+  const pick = sold.map((s) => others.find((p) => String(p._id) === String(s._id))).find((p) => p && p.variants?.length && sellable(p));
+  if (!pick) return null;
+  const text = { bn: `💡 যারা এটি নেন, তাদের অনেকে সাথে ${pick.name} (${taka(priceFrom(pick))}) নেন।`, banglish: `💡 Jara eta nen, tader onekei sathe ${pick.name} (${taka(priceFrom(pick))}) nen.`, en: `💡 Customers who buy this often add ${pick.name} (${taka(priceFrom(pick))}).` }[L];
+  return { text, productIds: [String(pick._id)], kind: "bought_together" };
+}
+
+module.exports = { recommend, asksForSuggestion, budgetIn, crossSell, MAX_PER_CHAT };

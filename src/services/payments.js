@@ -171,7 +171,7 @@ async function callback(paymentId, data, kind = "callback") {
 
 async function markPaid(org, payment, { ref, by }) {
   let claimed;
-  try { claimed = await Payment.updateOne({ _id: payment._id, organizationId: org, status: { $in: ["pending", "failed"] } }, { status: "paid", providerRef: ref || null, verifiedBy: by, verifiedAt: new Date() }); } catch (e) {
+  try { claimed = await Payment.updateOne({ _id: payment._id, organizationId: org, status: { $in: ["pending", "failed", "submitted"] } }, { status: "paid", providerRef: ref || null, verifiedBy: by, verifiedAt: new Date() }); } catch (e) {
     if (e.code === 11000) throw fail(409, "This transaction was already used for another payment");
     throw e;
   }
@@ -316,4 +316,57 @@ async function firstEvent(provider, eventId, payload) {
   try { await WebhookEvent.create({ organizationId: "platform", provider, eventId, signatureOk: false, payload }); return true; } catch (e) { if (e.code === 11000) return false; throw e; }
 }
 
-module.exports = { GATEWAYS, gateways, saveGateway, start, callback, confirmByHand, recordCod, setPaidByHand, syncOrder, refundRequest, processRefund, reconcile, revenue, sandboxSignature, firstEvent, due };
+// ---------- Quick-pay by send-money: the customer writes (or photographs) the bKash / Nagad / Rocket TrxID ----------
+// R4: an order is confirmed only after the shop checked the money arrived. The claim is logged in code: the TrxID's
+// format, never used before in this shop (by an earlier claim or a gateway payment), and the amount against what is due.
+// A claim is "submitted"; a person verifies it against the merchant statement (verifyClaim), which marks the order paid.
+const WALLETS = {
+  bkash: { name: "bKash", re: /^[A-Z0-9]{10}$/ }, // e.g. 9JK3ABCD1E
+  nagad: { name: "Nagad", re: /^[A-Z0-9]{8,10}$/ },
+  rocket: { name: "Rocket", re: /^[A-Z0-9]{8,12}$/ },
+};
+const TRX_WORD = /(?:trx\s*id|txn\s*id|trans(?:action)?\s*id|trxid|txnid|ট্রানজেকশন\s*আইডি|ট্রাঞ্জেকশন\s*আইডি|টিআরএক্স)\s*(?:no\.?|number|নং)?\s*[:#\-–]?\s*([A-Za-z0-9]{8,12})\b/i;
+const PAY_WORD = /\b(?:bkash|b-kash|bikash|nagad|rocket|send ?money|sent|paid|payment|pay korsi|pathaisi|pathiyechi|diyechi)\b|বিকাশ|নগদ|রকেট|পাঠিয়েছি|পাঠাইছি|দিয়েছি|পেমেন্ট/i;
+function walletOf(text) {
+  const t = String(text || "");
+  return /nagad|নগদ/i.test(t) ? "nagad" : /rocket|রকেট/i.test(t) ? "rocket" : /bkash|b-kash|bikash|বিকাশ/i.test(t) ? "bkash" : null;
+}
+// "bKash TrxID 9JK3ABCD1E, 1,500 taka pathiyechi" -> { trxId: "9JK3ABCD1E", wallet: "bkash", amount: 1500 } or null.
+// Works on OCR text of a payment screenshot too.
+function parseTrxClaim(text) {
+  const t = String(text || "").replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
+  let id = t.match(TRX_WORD)?.[1];
+  if (!id && PAY_WORD.test(t)) id = (t.match(/\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8,12}\b/) || [])[0];
+  if (!id) return null;
+  const amount = Number(((t.match(/(?:৳|tk\.?|taka|bdt|টাকা)\s*(\d[\d,]*(?:\.\d+)?)/i) || t.match(/(\d[\d,]*(?:\.\d+)?)\s*(?:৳|tk\b|taka|bdt|টাকা)/i) || [])[1] || "").replace(/,/g, "")) || null;
+  return { trxId: id.toUpperCase(), wallet: walletOf(t), amount };
+}
+// -> { ok, status: "submitted" | "duplicate" | "bad_format" | "no_order", payment, expected, amountMatches, message }
+async function claimTrx(org, { orderId, trxId, wallet, amount = null, by = "customer" }) {
+  const id = String(trxId || "").trim().toUpperCase();
+  const w = WALLETS[wallet] ? wallet : null;
+  if (!id || !(w ? WALLETS[w].re : /^[A-Z0-9]{8,12}$/).test(id) || !/\d/.test(id)) return { ok: false, status: "bad_format", trxId: id, wallet: w };
+  if (await Payment.exists({ organizationId: org, providerRef: id })) return { ok: false, status: "duplicate", trxId: id, wallet: w };
+  const order = orderId ? await Order.findOne({ _id: orderId, organizationId: org }).lean() : null;
+  if (!order || ["cancelled", "returned"].includes(order.status)) return { ok: false, status: "no_order", trxId: id, wallet: w };
+  const expected = due(order);
+  const amountMatches = amount === null ? null : M.cmp(amount, expected) === 0;
+  let payment;
+  try {
+    payment = await Payment.create({ organizationId: org, orderId: order._id, orderNo: order.orderNo, gateway: `${w || "wallet"}_trx`, amount: amount ?? expected, currency: order.currency || "BDT", status: "submitted", reference: `${w ? WALLETS[w].name : "Wallet"} TrxID ${id}${amount === null ? "" : ` · ৳${amount} said`}`, providerRef: id, verifiedBy: "" });
+  } catch (e) { if (e.code === 11000) return { ok: false, status: "duplicate", trxId: id, wallet: w }; throw e; }
+  await Order.updateOne({ _id: order._id, organizationId: org }, { $push: { history: { status: order.status, by, note: `TrxID ${id} (${w || "wallet"}) submitted${amountMatches === false ? `: ৳${amount} said, ৳${expected} due` : ""}`, at: new Date() } } });
+  const { notify } = require("../lib/notify");
+  await notify(org, `💳 TrxID to verify: #${order.orderNo}`, `${w ? WALLETS[w].name : "Wallet"} ${id} · ${amount === null ? `amount not said (due ৳${expected})` : amountMatches ? `৳${amount} = due` : `৳${amount} said, ৳${expected} due`}`, `orders?open=${order._id}`).catch(() => {});
+  return { ok: true, status: "submitted", trxId: id, wallet: w, payment, expected, amountMatches, orderNo: order.orderNo };
+}
+// A person checked the merchant statement: paid (the order moves on) or rejected
+async function verifyClaim(org, paymentId, { ok, note = "" }, user) {
+  const p = await Payment.findOne({ _id: paymentId, organizationId: org });
+  if (!p || p.status !== "submitted") throw fail(404, "No TrxID waiting for a check");
+  if (!ok) { p.status = "rejected"; p.failReason = String(note || "not found in the statement").slice(0, 200); await p.save(); return p.toObject(); }
+  return markPaid(org, p, { ref: p.providerRef, by: user?.name || "staff" });
+}
+const claims = (org, status = "submitted") => Payment.find({ organizationId: org, gateway: /_trx$/, status }).sort({ createdAt: -1 }).limit(100).lean();
+
+module.exports = { WALLETS, parseTrxClaim, claimTrx, verifyClaim, claims, GATEWAYS, gateways, saveGateway, start, callback, confirmByHand, recordCod, setPaidByHand, syncOrder, refundRequest, processRefund, reconcile, revenue, sandboxSignature, firstEvent, due };

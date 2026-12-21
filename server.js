@@ -99,7 +99,7 @@ app.get("/photos/:id", systemRoute, (req, res, next) => require("./src/services/
 app.use(systemRouteFor(["/privacy", "/terms", "/data-deletion", "/api/meta/data-deletion", "/api/meta/deauthorize"]), require("./src/routes/legal"));
 app.use(["/webhooks/meta", "/api/webhooks/meta"], systemRoute, require("./src/routes/webhooks")); // both addresses work in the Meta app
 app.use("/internal", systemRoute, require("./src/routes/internal"));
-app.use(systemRouteFor(["/pay/", "/webhooks/payments/", "/webhooks/courier/", "/feedback/", "/assets/", "/d/", "/shop/"]), require("./src/routes/publicPages"));
+app.use(systemRouteFor(["/pay/", "/webhooks/payments/", "/webhooks/courier/", "/feedback/", "/assets/", "/d/", "/shop/", "/track/"]), require("./src/routes/publicPages"));
 app.use("/api/auth", noOperators, auditRequests, systemRoute, require("./src/routes/auth"));
 // The chat bubble on shops' own websites (public/widget.js) + a page to try it
 app.use("/api/widget", systemRoute, require("./src/routes/widget"));
@@ -120,6 +120,7 @@ app.get(["/auth/facebook/callback", "/api/meta/callback"], meta.finishConnect); 
 // Everything below needs a logged-in user (req.user, req.org), the right permission, and stays in the workspace
 app.use("/api", noOperators, requireLogin, auditRequests, enforcePolicy);
 app.use("/api", require("./src/routes/overview"));
+app.use("/api", require("./src/routes/growth")); // cart recovery, digest, waitlist, bundles, TrxID checks, tracking links
 app.get("/api/later/:id", (req, res, next) => require("./src/lib/later").answer(req, res).catch(next));
 app.use("/api/me", W.me);
 app.use("/api/workspaces", W.workspaces);

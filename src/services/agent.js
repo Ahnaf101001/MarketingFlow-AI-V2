@@ -46,6 +46,8 @@ const time = require("../lib/time");
 const gateway = require("../ai/gateway");
 const recommend = require("./recommend");
 const flow = require("./orderFlow");
+const reorder = require("./reorder");
+const restock = require("./restockNotify");
 const Qty = require("../lib/quantity");
 const quotes = require("./quoteEngine");
 const intentSpec = require("./intentSpec");
@@ -54,7 +56,7 @@ const { sha256 } = require("../lib/crypto");
 const { CATEGORIES: MAIN_CATEGORIES } = require("../data/productCategories");
 
 const CONFIRM_WORDS = /^(confirm(ed)?|yes|yeah|yep|ok(ay)?|done|sure|হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|কনফার্ম|ওকে|ji|hae|ha)$/i;
-const CHANGE_WORDS = /^(change|edit|বদল|পরিবর্তন)/i;
+const CHANGE_WORDS = /^(change|edit|modify|বদল|পরিবর্তন)/i;
 // "agent" only as a person to talk to ("when will the delivery agent come?" is a delivery question)
 const HUMAN_WORDS = /(human|real person|(?:live|human|real|support|customer care|sales) agent|talk to (?:an? )?agent|manush|মানুষ|complain|অভিযোগ|refund|রিফান্ড|ফেরত দিতে|damaged|broken|নষ্ট|ভাঙা|fraud|প্রতারণা|scam)/i;
 // "What is your return and refund policy?" asks about a rule the shop has approved: answered, not handed off (a person only
@@ -526,6 +528,14 @@ async function placeOrderFromDraft(org, conv, settings, by) {
   conv.lastOrderNo = order.orderNo;
   await Cart.updateMany({ organizationId: org, conversationId: conv._id, status: "open" }, { status: "ordered", orderId: order._id });
   messenger.addMessage(conv, "system", `Order #${order.orderNo} created by ${by} · ${taka(order.total)}${order.duplicateOf ? ` · ⚠️ maybe the same as #${order.duplicateOf}` : ""}`);
+  // a chat that got the "you left an order" reminder: recovered revenue (cartRecovery.js)
+  await require("./cartRecovery").markRecovered(org, conv._id, order).catch((e) => console.warn("recovery:", e.message));
+  // a bKash / Nagad / Rocket TrxID the customer sent before the order existed: checked against this order now
+  if (d.trxClaim?.trxId) {
+    const r = await require("./payments").claimTrx(org, { orderId: order._id, ...d.trxClaim, by: "customer" }).catch((e) => ({ status: e.message }));
+    messenger.addMessage(conv, "system", `💳 TrxID ${d.trxClaim.trxId}: ${r.status}${r.amountMatches === false ? " (amount differs)" : ""}`);
+    delete conv.draft.trxClaim; // used: never carried to a next order
+  }
   return order;
 }
 
@@ -1117,6 +1127,30 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     }
   }
 
+  // A bKash / Nagad / Rocket TrxID ("bKash TrxID 9JK3ABCD1E, 1500 tk pathiyechi"): format, used before, amount (payments.js)
+  const trx = ownWords.trim() ? require("./payments").parseTrxClaim(ownWords) : null;
+  if (trx && (await trxTurn(org, conv, trx, d, flow.chatLanguage(conv, ownWords, writtenIn)))) return;
+  // "আগেরটা আবার দেন" / "reorder my last order": the last order again at today's price and stock (reorder.js)
+  if (ownWords.trim() && !d.pendingNew && !d.pendingPick && reorder.asksReorder(ownWords) && (await reorderTurn(org, settings, conv, ownWords, d))) return;
+  // "stock e ashle janaben" / "notify me" (or "ha" after the offer) about a product with nothing left: its waitlist
+  if (ownWords.trim() && !(d.items || []).length && restock.wantsNotify(ownWords, [...(conv.messages || [])].reverse().find((m) => m.from === "ai")?.text)) {
+    const p = await restock.outOfStockProduct(org, conv);
+    if (p) {
+      const r = await restock.join(org, { product: p, conv });
+      messenger.addMessage(conv, "system", `🔔 ${r.already ? "Already waiting" : "Added to the back-in-stock list"}: ${p.name}`);
+      gateway.ruleAnswer(org, "support.reply");
+      const m = await messenger.reply(org, conv, "ai", restock.joinedText(p.name, flow.chatLanguage(conv, ownWords, writtenIn), r.already));
+      if (m) m.meta = { via: "rules", intent: "notify_me", confidence: 100 };
+      conv.slaDueAt = null;
+      return;
+    }
+  }
+  // the reminder's buttons (cartRecovery.js) on an order still missing details: what is missing is asked
+  if (d.status === "collecting" && (d.items || []).length && !d.pendingNew && !d.pendingPick && [BUTTONS[0], "✅ Confirm", "✏️ Modify"].includes(String(text || "").trim())) {
+    const lang = flow.chatLanguage(conv, ownWords, writtenIn);
+    if (String(text).includes("Modify")) return messenger.reply(org, conv, "ai", { bn: "অবশ্যই! কী পরিবর্তন করতে চান? পণ্য, সাইজ, পরিমাণ, নাম, ফোন নাকি ঠিকানা?", banglish: "Obosshoi! Ki change korte chan? Product, size, poriman, nam, phone naki thikana?", en: "Of course! What would you like to change? Product, size, quantity, name, phone or address?" }[lang] || "অবশ্যই! কী পরিবর্তন করতে চান?");
+    return askNext(org, conv, settings, (await catalogue.onSale(org)).map(flow.plain), d, lang, { remind: true });
+  }
   if (d.status === "awaiting_confirm" && (CONFIRM_WORDS.test(plain) || text === BUTTONS[0])) return confirmOrder(org, conv, settings);
   if (d.status === "awaiting_confirm" && (CHANGE_WORDS.test(plain) || text === BUTTONS[1])) {
     conv.draft = { ...d, status: "collecting" }; conv.markModified("draft");
@@ -1231,7 +1265,11 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
       else direct.partial = true;
     }
     if (direct?.partial) { /* half an answer is no answer: the model answers the whole question */ }
-    else if (direct) { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; if (direct.photo) await sendProductPhotos(org, conv, [direct.photo], { reply: "" }, "chobi", { items: [] }); return; }
+    else if (direct) {
+      // one soft cross-sell line after a single product's answer (a combo with it, or what others bought with it): R13
+      const extra = direct.productId ? await recommend.crossSell(org, { productId: direct.productId, conv, lang: flow.chatLanguage(conv, ownWords, writtenIn), busy: !!(d.items || []).length }).catch(() => null) : null;
+      if (extra) { direct.text = `${direct.text}\n\n${extra.text}`; conv.crossSold = [...(conv.crossSold || []), String(direct.productId)]; messenger.addMessage(conv, "system", `💡 Cross-sell (${extra.kind}) added`); }
+      gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", direct.text); m.meta = { via: "database", intent: direct.intent, confidence: 100 }; if (direct.productId) conv.lastProductIds = [direct.productId]; else if (direct.productIds) conv.lastProductIds = direct.productIds; if (direct.photo) await sendProductPhotos(org, conv, [direct.photo], { reply: "" }, "chobi", { items: [] }); return; }
     // A usual question (delivery, payment, exchange, size) that an approved fact answers fully: the shop's own words
     const faq = !adFresh && !(d.items || []).length ? await faqAnswer(org, ownWords) : null;
     if (faq) {
@@ -2169,6 +2207,9 @@ async function photoTurn(org, conv, image) {
     return answer(`${head}\n${list.map((p) => SW.listLine(p, lang)).join("\n")}\n${ask}`, "photo_choice", list.map((p) => p._id));
   }
   messenger.addMessage(conv, "system", `📷 Photo read (${how}): no product of the shop in it${seen.text ? ` · written: "${seen.text.slice(0, 160)}"` : ""}`);
+  // a payment screenshot (bKash / Nagad / Rocket): its TrxID and amount are checked like typed ones (trxTurn)
+  const shotClaim = seen.text ? require("./payments").parseTrxClaim(seen.text) : null;
+  if (shotClaim && (await trxTurn(org, conv, shotClaim, conv.draft || {}, lang))) return { handled: true };
   // a photo of writing (a name, phone, address or a payment receipt): its words go to the AI like typed text
   if (seen.text && (/(\+?88)?0?1[3-9]\d{8}|[০-৯]{11}|road|house|village|thana|district|রোড|বাসা|গ্রাম|থানা|জেলা|trx|transaction|bkash|nagad|বিকাশ|নগদ/i.test(seen.text) || /[ঀ-৿]{3,}.*[ঀ-৿]{3,}/.test(seen.text))) {
     return { text: `[Customer sent a photo. Written in it: "${seen.text.slice(0, 500)}". If this is their name, phone or address, use it for the order exactly like typed text. Do not ask for another photo]` };
@@ -2177,6 +2218,54 @@ async function photoTurn(org, conv, image) {
   const example = all.map((p) => [...PM.codesOf(p.name)][0] && p.name.match(/\b[A-Z]{1,4}[- ]?\d{2,5}\b/)?.[0]).find(Boolean) || "";
   const eg = example ? { en: ` (e.g. "${example}")`, banglish: ` (jemon "${example}")`, bn: ` (যেমন "${example}")` }[lang] : "";
   return answer({ en: `Got your photo 🙏 but I can't tell which of our products it is. Write the product name or its code${eg} and I'll tell you the price and stock right away.`, banglish: `Chobi ta peyechi 🙏 Tobe eta amader kon product seta nishchit hote parchi na. Product er nam ba code${eg} likhe dile ekhuni dam ar stock janiye dibo.`, bn: `ছবিটি পেয়েছি 🙏 তবে এটি আমাদের কোন পণ্য, তা নিশ্চিত হতে পারছি না। পণ্যের নাম বা কোড${eg} লিখে দিলে এখনই দাম আর স্টক জানিয়ে দেব।` }[lang], "photo_unknown");
+}
+
+// "আগেরটা আবার দেন": the last order as a new draft at today's price and stock, then the usual card and Confirm
+async function reorderTurn(org, settings, conv, words, d) {
+  const lang = flow.chatLanguage(conv, words, writtenIn);
+  const found = await reorder.lastOrderFor(org, conv);
+  gateway.ruleAnswer(org, "support.reply");
+  if (!found) { await sendOrderText(org, conv, reorder.noOrderText(lang), { intent: "reorder" }); return true; }
+  const all = (await catalogue.onSale(org)).map(flow.plain);
+  const p = reorder.plan(found, all);
+  if (!p.items.length) { await sendOrderText(org, conv, reorder.nothingLeftText(p, lang), { intent: "reorder" }); return true; }
+  messenger.addMessage(conv, "system", `🔁 Reorder of #${p.orderNo} asked: ${p.items.length} item(s) at today's prices${p.gone.length ? ` · no longer sold: ${p.gone.join(", ")}` : ""}`);
+  // an order already being put together: previous / new / both, like any other new product (askPrevious)
+  if ((d.items || []).length && d.status !== "placed") return askPrevious(org, conv, all, d, p.items, lang, p.details);
+  if (d.status === "placed" || conv.draft?.status === "placed") { conv.draft = { items: [], status: "collecting", version: (conv.draft?.version || 0) + 1 }; conv.markModified("draft"); }
+  const draft = updateDraft(conv, settings, all, { items: p.items, ...p.details });
+  conv.lastProductIds = p.items.map((i) => i.productId);
+  await saveCart(org, conv, draft);
+  await sendOrderText(org, conv, reorder.introText(p, lang), { intent: "reorder" });
+  return askNext(org, conv, settings, all, draft, lang, { started: true });
+}
+
+// A wallet payment's TrxID in the chat (or read from a screenshot): checked in code, a person verifies the statement
+const TRX_TEXT = {
+  submitted: { bn: (r) => `✅ আপনার ${r.walletName} TrxID ${r.trxId} পেয়েছি${r.amount ? ` (${taka(r.amount)})` : ""}। অর্ডার #${r.orderNo} এর মোট ${taka(r.expected)} এর সাথে মিলিয়ে আমাদের টিম কনফার্ম করবে 🙏`, banglish: (r) => `✅ Apnar ${r.walletName} TrxID ${r.trxId} peyechi${r.amount ? ` (${taka(r.amount)})` : ""}. Order #${r.orderNo} er mot ${taka(r.expected)} er sathe miliye amader team confirm korbe 🙏`, en: (r) => `✅ Got your ${r.walletName} TrxID ${r.trxId}${r.amount ? ` (${taka(r.amount)})` : ""}. Our team will match it with order #${r.orderNo} (${taka(r.expected)}) and confirm 🙏` },
+  mismatch: { bn: (r) => `আপনার TrxID ${r.trxId} পেয়েছি। তবে আপনি ${taka(r.amount)} বলেছেন, অর্ডার #${r.orderNo} এর মোট ${taka(r.expected)}। আমাদের টিম মিলিয়ে দেখে জানাবে 🙏`, banglish: (r) => `Apnar TrxID ${r.trxId} peyechi. Tobe apni ${taka(r.amount)} bolechen, order #${r.orderNo} er mot ${taka(r.expected)}. Amader team miliye dekhe janabe 🙏`, en: (r) => `Got TrxID ${r.trxId}. You said ${taka(r.amount)}, but order #${r.orderNo} comes to ${taka(r.expected)}. Our team will check it and let you know 🙏` },
+  duplicate: { bn: (r) => `TrxID ${r.trxId} আগেই জমা দেওয়া হয়েছে 🙏 নতুন পেমেন্ট করলে সেটির TrxID লিখুন।`, banglish: (r) => `TrxID ${r.trxId} age i joma deya hoyeche 🙏 Notun payment korle setar TrxID likhun.`, en: (r) => `TrxID ${r.trxId} was already submitted 🙏 For a new payment, send its own TrxID.` },
+  bad_format: { bn: (r) => `TrxID ${r.trxId} ঠিক মনে হচ্ছে না 🙏 ${r.walletName} এর SMS থেকে TrxID টি আবার দেখে লিখুন।`, banglish: (r) => `TrxID ${r.trxId} thik mone hocche na 🙏 ${r.walletName} er SMS theke TrxID ta abar dekhe likhun.`, en: (r) => `TrxID ${r.trxId} doesn't look right 🙏 Please check it in the ${r.walletName} SMS and send it again.` },
+  noted: { bn: (r) => `✅ TrxID ${r.trxId} নোট করলাম। অর্ডারটি কনফার্ম হলে আমাদের টিম পেমেন্ট মিলিয়ে দেখবে 🙏`, banglish: (r) => `✅ TrxID ${r.trxId} note korlam. Order ta confirm hole amader team payment miliye dekhbe 🙏`, en: (r) => `✅ Noted TrxID ${r.trxId}. Our team will match the payment once the order is confirmed 🙏` },
+};
+async function trxTurn(org, conv, claim, d, lang) {
+  const payments = require("./payments");
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  const walletName = payments.WALLETS[claim.wallet]?.name || "bKash / Nagad / Rocket";
+  const say = async (key, r) => { gateway.ruleAnswer(org, "support.reply"); const m = await messenger.reply(org, conv, "ai", TRX_TEXT[key][L]({ walletName, ...claim, ...r })); if (m) m.meta = { via: "rules", intent: "payment_trx", confidence: 100 }; conv.slaDueAt = null; return true; };
+  const order = await Order.findOne({ organizationId: org, $or: [{ conversationId: String(conv._id) }, ...(conv.psid ? [{ psid: conv.psid }] : [])], status: { $nin: ["cancelled", "returned", "delivered", "completed"] }, paid: { $ne: true } }).sort({ createdAt: -1 }).select("_id").lean();
+  if (!order) {
+    if (!(d.items || []).length || d.status === "placed") return false; // nothing to pay for: the usual answer
+    const fmt = await payments.claimTrx(org, { trxId: claim.trxId, wallet: claim.wallet, amount: claim.amount }); // format / used-before only (no order yet)
+    if (fmt.status === "bad_format" || fmt.status === "duplicate") return say(fmt.status, {});
+    conv.draft = { ...d, trxClaim: { trxId: claim.trxId, wallet: claim.wallet, amount: claim.amount } }; conv.markModified("draft");
+    messenger.addMessage(conv, "system", `💳 TrxID ${claim.trxId} noted on the open order (checked when it is placed)`);
+    return say("noted", {});
+  }
+  const r = await payments.claimTrx(org, { orderId: order._id, trxId: claim.trxId, wallet: claim.wallet, amount: claim.amount });
+  messenger.addMessage(conv, "system", `💳 TrxID ${claim.trxId}: ${r.status}${r.amountMatches === false ? ` (৳${claim.amount} said, ৳${r.expected} due)` : ""}`);
+  if (r.status === "submitted") return say(r.amountMatches === false ? "mismatch" : "submitted", r);
+  return say(r.status === "no_order" ? "noted" : r.status, r);
 }
 
 // "Suggest reply" button for staff
@@ -2192,5 +2281,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { _test: { orderTurn, draftTurn, severalProducts, recentProductIds }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
+module.exports = { _test: { orderTurn, draftTurn, severalProducts, recentProductIds, reorderTurn, trxTurn }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
   photoTurn, severalProducts, qtyFor, productWords, extractItems, productByCode, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

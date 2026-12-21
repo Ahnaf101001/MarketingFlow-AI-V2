@@ -206,7 +206,7 @@ test.after(async () => { await require("../src/lib/browser").close(); setTimeout
 test("n8n workflow file: one loop, AI only in our lanes, only our four credentials, no secrets", () => {
   const wf = require("../n8n/MarketingFlow-AI-V2.json");
   const real = wf.nodes.filter((n) => !/stickyNote/.test(n.type));
-  assert.ok(real.length <= 30, `${real.length} nodes`);
+  assert.ok(real.length <= 31, `${real.length} nodes`); // 21 Dec: + the notify_when_available tool of the agent
   assert.deepEqual([...new Set(real.flatMap((n) => Object.values(n.credentials || {}).map((c) => c.id)))].sort(), ["MfV2AiGateway001", "MfV2CallbackHmac", "MfV2StepKeyHdr01", "MfV2TriggerHmac1"]);
   const tasks = WORKFLOWS.filter((w) => w.ai).map((w) => w.ai.task);
   const ai = real.filter((n) => /langchain\.(agent|chainLlm)$/.test(n.type));

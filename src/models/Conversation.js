@@ -55,6 +55,7 @@ const conversationSchema = new Schema(
     suggestion: { type: Schema.Types.Mixed, default: null }, // "suggest only" mode: { text, intent, confidence }
     lastOrderNo: { type: String, default: null },
     adContext: { type: Mixed, default: undefined }, // the Facebook / Instagram ad the customer came from: { adId, title, photoUrl, postId, at, used }
+    crossSold: { type: [String], default: undefined }, // products a cross-sell line was added after (recommend.crossSell: once each, twice a chat)
     lastProductIds: { type: [String], default: undefined }, // products this chat is about (shared post, photo, AI reply): "ছবি দেন" sends these
     recentProductIds: { type: [String], default: undefined }, // the products the chat was about before, newest first ("I want both of them")
     // DIT-AISA-SRS-001 FR-M17-02: a human takeover adds 1 (atomic $inc in src/aisa/generation.js). An AI run remembers the number it

@@ -6,7 +6,7 @@ let days = 30, from = "", to = "", filters = {}, meta = null;
 const change = (a, b) => { if (!b) return ""; const p = Math.round(((a - b) / b) * 100); return `<span class="${p >= 0 ? "up" : "down"}">${p >= 0 ? "▲" : "▼"} ${Math.abs(p)}%</span> ${t("vs before")}`; };
 const picker = () => `<select data-days aria-label="${esc(t("Period"))}">${options([[7, "7 days"], [30, "30 days"], [90, "90 days"], [365, "1 year"]], days)}</select>`;
 
-export const render = (root, p) => tabs(root, [["marketing", "Marketing", marketing], ["sales", "Sales", sales], ["profit", "Customers & profit", profit], ["reports", "Reports", reports], ["targets", "Targets", targets], ["competitors", "Competitors", competitors, "competitors.view"]], p.tab);
+export const render = (root, p) => tabs(root, [["marketing", "Marketing", marketing], ["sales", "Sales", sales], ["profit", "Customers & profit", profit], ["recovery", "Cart recovery", recovery], ["reports", "Reports", reports], ["targets", "Targets", targets], ["competitors", "Competitors", competitors, "competitors.view"]], p.tab);
 
 // Brand, Page, Instagram, ad account, campaign, pillar, post and own dates (FR-MKT-ANL-04)
 function filterBar() {
@@ -45,6 +45,17 @@ const sales = (box) => page(box, (d) => {
     `<div class="grid2">${card("By source", table([["Source", (r) => esc(r._id)], ["Orders", (r) => r.orders], ["Revenue", (r) => money(r.revenue)]], s.bySource))}${card("Best products", table([["Product", (r) => esc(r.name)], ["Sold", (r) => r.qty], ["Revenue", (r) => money(r.revenue)]], s.top))}</div>` +
     card("From ads (your own records)", table([["Campaign", (r) => esc(r.campaign || r._id)], ["Orders", (r) => r.orders], ["Revenue", (r) => money(r.revenue)]], d.crmAttributed));
 });
+
+// Recovered Revenue & Abandoned Carts (services/cartRecovery.js): all counted in code from Atlas
+async function recovery(box) {
+  const r = await get(`/api/overview/recovery?days=${days}`);
+  const bs = await get("/api/inventory/bundle-stats").catch(() => []);
+  box.innerHTML = head("Cart recovery", `${t("One reminder")} ${r.idleMinutes} ${t("min after a customer stopped in the middle of an order, inside Meta's 24-hour window, never after stop")}`, picker()) +
+    tiles([["Recovered revenue", money(r.recoveredRevenue)], ["Recovered orders", num(r.recovered)], ["Recovery rate", `${r.rate}%`], ["Reminders sent", num(r.reminded)], ["Abandoned now", num(r.abandoned)], ["Value waiting", money(r.atRisk)]]) +
+    card("Abandoned carts now", table([["Customer", (c) => `<a class="link" href="#inbox?open=${esc(c.id)}">${esc(c.customer || "Customer")}</a>`], ["Channel", (c) => esc(c.channel)], ["Items", (c) => num(c.items)], ["Total", (c) => money(c.total)], ["Since", (c) => when(c.idleSince)], ["Reminded", (c) => (c.reminded ? "✉️" : "")]], r.open)) +
+    (bs.length ? card("Bundles", table([["Bundle", (b) => esc(b.name)], ["Price", (b) => money(b.price)], ["Separately", (b) => money(b.separate)], ["Saving", (b) => `${money(b.savings)} (${b.savingsPct}%)`], ["Can sell", (b) => num(b.available)], ["Ends", (b) => (b.endsAt ? when(b.endsAt) : "–")]], bs)) : "");
+  box.querySelector("[data-days]")?.addEventListener("change", (e) => { days = Number(e.target.value); recovery(box); });
+}
 
 const profit = (box) => page(box, (d) => {
   const p = d.profit, c = d.customers;

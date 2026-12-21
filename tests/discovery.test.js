@@ -107,7 +107,7 @@ test("workflows: discovery and popularity are steps of the one step engine (n8n 
   // n8n stays the same loop: no new branch, no Meta or AI provider node
   const wf = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "n8n", "MarketingFlow-AI-V2.json"), "utf8"));
   assert.equal(wf.id, "MfAiV2Workflow01");
-  assert.equal(wf.nodes.length, 35);
+  assert.equal(wf.nodes.length, 36); // 21 Dec: + the agent's notify_when_available tool (no new branch)
   // Intent Spec v3 §16: the agent's order amounts come from code (calculate_order_quote), never from the model
   assert.ok(wf.nodes.some((n) => n.name === "calculate_order_quote" && /\/internal\/n8n\/quote$/.test(n.parameters.url)));
   assert.deepEqual(wf.connections.calculate_order_quote.ai_tool[0].map((c) => c.node), ["WF-COM-016 · agent.chat"]);

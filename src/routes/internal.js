@@ -140,6 +140,26 @@ router.all("/n8n/quote", need(stepKey), handle(async (req, res) => {
   res.json(out);
 }));
 
+// Tool of the n8n AI Agent (notify_when_available): the customer of this run's chat asked to be told when a product with
+// nothing left is back. The product is found by rules (code or name); one waitlist entry per chat and product.
+router.all("/n8n/notify-me", need(stepKey), handle(async (req, res) => {
+  const run = await runOf(req.body?.executionId || req.query.executionId);
+  open(run);
+  const q = String(req.body?.product || req.body?.query || req.query.product || "").slice(0, 200);
+  const out = await runTenant(run.organizationId, async () => {
+    const org = run.organizationId, agent = require("../services/agent"), restock = require("../services/restockNotify"), { normalizeText } = require("../lib/places");
+    const conv = run.payload?.conversationId ? await require("../models").Conversation.findOne({ _id: run.payload.conversationId, organizationId: org }) : null;
+    if (!conv) return { joined: false, note: "No chat in this run: nothing saved." };
+    const all = (await require("../services/catalogue").onSale(org)).map(require("../services/orderFlow").plain);
+    const p = agent.productByCode(all, q) || agent.namedProducts(all, normalizeText(q))[0] || (await restock.outOfStockProduct(org, conv));
+    if (!p) return { joined: false, note: "Product not found in this shop: ask which product." };
+    if (restock.availableOf(p) > 0) return { joined: false, inStock: true, product: p.name, note: `${p.name} is in stock now: offer it (search_live_catalogue for the price).` };
+    const r = await restock.join(org, { product: p, conv, source: "n8n" });
+    return { joined: r.joined, already: !!r.already, product: p.name, text: restock.joinedText(p.name, conv.language, !!r.already), note: "Say this text; the customer gets one message when it is back in stock." };
+  });
+  res.json(out);
+}));
+
 /* ---------- the AI Gateway in OpenAI format, for n8n's AI nodes ---------- */
 router.get("/ai/v1/models", need(aiKey), (req, res) => res.json({ object: "list", data: Object.keys(TASKS).map((id) => ({ id, object: "model", owned_by: "marketingflow-gateway" })) }));
 router.post("/ai/v1/chat/completions", need(aiKey), async (req, res) => {

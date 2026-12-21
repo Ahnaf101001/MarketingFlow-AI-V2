@@ -102,7 +102,23 @@ async function draw(root) {
       ${nothingYet ? "" : categoryBar(listed, inMain, main)}
       ${nothingYet ? empty("No products yet", "Add what you sell. The AI can only talk about products that are here.", `<button class="btn" data-action="add">+ Add your first product</button> <button class="btn light" data-action="bulkImport">📥 Bulk Import Products (Any File)</button>`)
         : groups(products, archived)}
-    </div>`;
+    </div>
+    <div class="grid2 mt" id="inv-extras"></div>`;
+  extras(root).catch(() => {});
+}
+
+// 🔔 who waits for which product (services/restockNotify.js) and 🎁 bundles with their savings (services/bundles.js)
+async function extras(root) {
+  const box = root.querySelector("#inv-extras");
+  if (!box) return;
+  const [wait, bs] = await Promise.all([get("/api/inventory/waitlist").catch(() => null), get("/api/inventory/bundle-stats").catch(() => [])]);
+  const w = wait ? `<div class="card" id="waitlist"><div class="row between"><h3>🔔 Back-in-Stock Waitlist</h3><span class="small muted">${wait.waiting} waiting · ${wait.notified} told in 30 days</span></div>
+    <p class="small muted">Customers who asked to be told when a sold-out product is back. When its stock goes up, each gets one message in their chat (inside Meta's 24-hour window).</p>
+    ${wait.rows.length ? table([["Product", (r) => esc(r.name)], ["Waiting", (r) => r.waiting], ["Since", (r) => dateTime(r.since)]], wait.rows) : empty("Nobody is waiting", "When a customer asks about a sold-out product, the AI offers to tell them when it is back.")}</div>` : "";
+  const b = `<div class="card" id="bundles-panel"><div class="row between"><h3>🎁 Product Bundles</h3><a class="btn sm light" href="#stock?tab=bundles">Manage bundles</a></div>
+    <p class="small muted">A bundle is its own product with its own price; its parts leave the stock. The AI suggests it once after a question about one of its parts.</p>
+    ${bs.length ? table([["Bundle", (x) => `${esc(x.name)}${x.active ? "" : " (off)"}`], ["Price", (x) => taka(x.price)], ["Separately", (x) => taka(x.separate)], ["Saving", (x) => `${taka(x.savings)} (${x.savingsPct}%)`], ["Can sell", (x) => x.available], ["Offer ends", (x) => (x.endsAt ? dateTime(x.endsAt) : "–")]], bs) : empty("No bundles yet", "Make a combo of products that sell together.")}</div>`;
+  box.innerHTML = w + b;
 }
 
 // "Archive all" on the All view, a red "Delete all" on the Archived view (only when there is something to act on)

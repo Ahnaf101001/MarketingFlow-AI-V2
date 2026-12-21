@@ -19,7 +19,7 @@ router.get("/", handle(async (req, res) => {
   const o = (await Organization.findById(req.org)).toObject(); // toObject: a workspace saved before a setting existed shows its default
   res.json({
     profile: { name: o.name, phone: o.phone, logoUrl: o.logoUrl, returnPolicy: o.returnPolicy, orderPrefix: o.orderPrefix },
-    ai: { enabled: true, autoConfirm: true, tone: "friendly", handoffBelow: 60, knowledge: "", deliveryTime: "", handoffMessage: "", followUp: true, introOn: true, introText: "", ...(o.ai || {}), defaultIntro: DEFAULT_INTRO, ready: aiReady() },
+    ai: { enabled: true, autoConfirm: true, tone: "friendly", handoffBelow: 60, knowledge: "", deliveryTime: "", handoffMessage: "", followUp: true, recoveryMinutes: 120, introOn: true, introText: "", ...(o.ai || {}), defaultIntro: DEFAULT_INTRO, ready: aiReady() },
     comments: { autoReply: true, sendDm: true, delaySec: 30, needApproval: false, hideSpam: false, blockedWords: [], ...(o.comments || {}) },
     zones: o.zones?.length ? o.zones : DEFAULT_ZONES,
     commerce: o.commerce || {}, approvals: o.approvals || {}, support: o.support || {}, crm: o.crm || {}, analytics: o.analytics || {}, security: o.security || {}, workspace: { timezone: o.timezone, currency: o.currency, country: o.country, uiLanguage: o.uiLanguage },
@@ -73,6 +73,7 @@ router.put("/ai", handle(async (req, res) => {
       handoffBelow: Math.max(0, Math.min(100, Number(b.handoffBelow) || 0)),
       knowledge: String(b.knowledge || "").slice(0, 20000), deliveryTime: String(b.deliveryTime || ""), handoffMessage: String(b.handoffMessage || ""),
       followUp: b.followUp === undefined ? true : !!b.followUp,
+      recoveryMinutes: Math.min(1200, Math.max(30, Math.round(Number(b.recoveryMinutes) || 120))),
       viaN8n: !!b.viaN8n,
       introOn: b.introOn === undefined ? true : !!b.introOn,
       introText: String(b.introText || "").trim() === DEFAULT_INTRO ? "" : String(b.introText || "").trim().slice(0, 500),

@@ -70,6 +70,8 @@ export async function openOrder(id, refresh) {
           <div class="line"><span><b>Total</b></span><b>${taka(o.total)}</b></div><div class="small muted">${o.paymentMethod} · ${o.paid ? "paid" : "not paid yet"}</div></div>
       </div>
       ${o.trackingNo ? `<div class="box mt"><h4>Courier</h4>${esc(o.courierName)} · <b>${esc(o.trackingNo)}</b></div>` : ""}
+      <div class="box mt" id="trxBox" hidden></div>
+      <div class="box mt"><h4>🔗 Public tracking link</h4><p class="small muted">The customer opens it with the last 4 digits of their phone. It shows the status, steps and items: no name, phone, address or price.</p><button type="button" class="btn sm light" data-action="trackLink">Copy tracking link</button> <span class="small" id="trackOut"></span></div>
       <div class="box mt"><h4>${o.status === "pending" ? "More" : "Change status"}</h4><div class="row">
         ${(o.status === "pending" ? [] : o.next).map((s) => `<button type="button" class="btn sm ${s === "cancelled" || s === "returned" ? "danger" : ""}" data-action="status" data-to="${s}">→ ${ORDER_STATUS[s][0]}</button>`).join("") || (o.next.length ? "" : `<span class="muted small">This order is finished.</span>`)}
         ${o.paymentMethod === "COD" && !o.codVerified && ["pending", "on_hold"].includes(o.status) ? `<button type="button" class="btn sm light" data-action="verifyCod">☎️ COD verified</button>` : o.codVerified ? `<span class="pill p-green">COD verified</span>` : ""}
@@ -96,7 +98,18 @@ export async function openOrder(id, refresh) {
     ready: async () => { const r = await post(`/api/orders/${o._id}/ready`); done(`Ready. Collection code: ${r.pickupCode}`); },
     collect: () => ask("Collected", [{ name: "code", label: "Collection code from the customer", required: true }], { label: "Hand over", save: async (d) => { await post(`/api/orders/${o._id}/collect`, d); done("Handed over"); } }),
     sendDownload: async () => { const r = await post(`/api/orders/${o._id}/send-download`); done(r.sent ? "Download link sent" : `Send this link to the customer: ${r.link}`); },
+    trackLink: async () => { const r = await get(`/api/orders/${o._id}/tracking-link`); if (!r.url) return toast("Set PUBLIC_BASE_URL first"); $("#trackOut").textContent = r.url; navigator.clipboard?.writeText(r.url).then(() => toast("Tracking link copied"), () => {}); },
+    trxOk: async (el) => { await post(`/api/payments/trx-claims/${el.dataset.id}/verify`, { ok: true }); done("Payment verified"); },
+    trxNo: async (el) => { await post(`/api/payments/trx-claims/${el.dataset.id}/verify`, { ok: false, note: "not in the statement" }); done("TrxID rejected"); },
   });
+  // bKash / Nagad / Rocket TrxIDs the customer sent in the chat (services/payments.claimTrx): a person checks the statement
+  get("/api/payments/trx-claims").then((rows) => {
+    const mine = rows.filter((p) => p.orderId === o._id);
+    const box = body.querySelector("#trxBox");
+    if (!mine.length || !box) return;
+    box.hidden = false;
+    box.innerHTML = `<h4>💳 TrxID to verify</h4>${mine.map((p) => `<div class="line"><span><b>${esc(p.providerRef)}</b> · ${esc(p.reference || p.gateway)} · ${taka(p.amount)}${Math.round(p.amount) !== Math.round(o.total - (o.paidAmount || 0)) ? ` <span class="warn-text">(due ${taka(o.total - (o.paidAmount || 0))})</span>` : ""}</span><span><button type="button" class="btn sm" data-action="trxOk" data-id="${esc(p._id)}">✓ In statement</button> <button type="button" class="btn sm light" data-action="trxNo" data-id="${esc(p._id)}">✗ Not found</button></span></div>`).join("")}`;
+  }).catch(() => {});
 }
 
 // "New customer" or what happened to their other orders (returns and cancels in red: think before sending)

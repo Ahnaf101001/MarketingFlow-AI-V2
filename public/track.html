@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<link rel="icon" href="data:,">
+<title>Track your order</title>
+<style>
+  :root{--ink:#111827;--muted:#667085;--line:#e4e7ec;--brand:#4f46e5;--ok:#039855;--warn:#b54708}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,"Noto Sans Bengali",sans-serif;background:#f4f5f7;margin:0;color:var(--ink)}
+  main{max-width:480px;margin:6vh auto;padding:0 14px}
+  .card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:22px;margin-bottom:14px}
+  header{display:flex;gap:12px;align-items:center;margin-bottom:6px}
+  header img{width:44px;height:44px;border-radius:10px;object-fit:cover;background:#eef}
+  h1{font-size:20px;margin:0}
+  .muted{color:var(--muted);font-size:14px}
+  label{display:block;font-weight:600;margin:14px 0 6px}
+  input{width:100%;padding:12px;border:1px solid #d0d5dd;border-radius:10px;font:600 20px system-ui;letter-spacing:6px;text-align:center}
+  button{width:100%;padding:13px;border:0;border-radius:10px;background:var(--brand);color:#fff;font:600 15px system-ui;margin-top:12px;cursor:pointer}
+  .err{color:#b42318;margin-top:10px;min-height:1em}
+  .status{font-size:22px;font-weight:700;margin:4px 0}
+  .stopped{color:var(--warn);font-weight:600}
+  ol.steps{list-style:none;padding:0;margin:16px 0 0}
+  ol.steps li{position:relative;padding:0 0 18px 30px;color:var(--muted)}
+  ol.steps li::before{content:"";position:absolute;left:6px;top:4px;width:12px;height:12px;border-radius:50%;border:2px solid #d0d5dd;background:#fff}
+  ol.steps li::after{content:"";position:absolute;left:12px;top:20px;bottom:0;width:2px;background:#e4e7ec}
+  ol.steps li:last-child::after{display:none}
+  ol.steps li.done{color:var(--ink);font-weight:600}
+  ol.steps li.done::before{background:var(--ok);border-color:var(--ok)}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  td{padding:7px 0;border-bottom:1px solid var(--line)}
+  td.q{text-align:right;white-space:nowrap}
+  .tl{font-size:13px;color:var(--muted);margin:0;padding-left:18px}
+  [hidden]{display:none!important}
+  :focus-visible{outline:3px solid #2563eb;outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <section class="card" id="ask">
+    <header><img id="logo" alt="" hidden><div><h1>Track your order</h1><div class="muted">অর্ডার ট্র্যাক করুন · Order <b id="no"></b></div></div></header>
+    <form id="f" autocomplete="off">
+      <label for="d">Last 4 digits of your phone · ফোন নম্বরের শেষ ৪ সংখ্যা</label>
+      <input id="d" name="d" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required aria-describedby="err">
+      <button type="submit">Show my order</button>
+      <div class="err" id="err" role="alert"></div>
+    </form>
+  </section>
+  <section class="card" id="result" hidden aria-live="polite">
+    <div class="muted" id="shop"></div>
+    <div class="status" id="label"></div>
+    <div class="stopped" id="stopped" hidden></div>
+    <div class="muted" id="courier"></div>
+    <ol class="steps" id="steps"></ol>
+  </section>
+  <section class="card" id="itemsCard" hidden>
+    <h1 style="font-size:16px;margin-bottom:8px">Items</h1>
+    <table><tbody id="items"></tbody></table>
+  </section>
+  <section class="card" id="tlCard" hidden>
+    <h1 style="font-size:16px;margin-bottom:8px">Updates</h1>
+    <ul class="tl" id="tl"></ul>
+  </section>
+</main>
+<script src="/js/track.js" defer></script>
+</body>
+</html>

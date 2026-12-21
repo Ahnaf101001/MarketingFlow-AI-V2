@@ -322,7 +322,7 @@ async function event(org, shipment, status, note = "", eventId = null) {
 }
 
 // A new state from a courier's webhook or our polling -> shipment -> order -> customer (FR-COM-DEL-02)
-async function update(org, shipmentId, { status, note = "", eventId = null }, by = "courier") {
+async function update(org, shipmentId, { status, note = "", eventId = null, collected = null }, by = "courier") {
   if (!STATES.includes(status)) throw fail(400, "Unknown parcel state");
   const s = await Shipment.findOne({ _id: shipmentId, organizationId: org });
   if (!s) throw fail(404, "Parcel not found");
@@ -338,6 +338,12 @@ async function update(org, shipmentId, { status, note = "", eventId = null }, by
     if (status === "failed") { await notify(org, `Delivery failed: #${order.orderNo}`, note || "Call the customer", "fulfilment"); await emit(org, "delivery.failed", { orderId: order._id, orderNo: order.orderNo, note }); }
   }
   if (s.kind === "return" && status === "delivered") await require("./returns").received(org, s.orderId, by);
+  if (s.kind === "delivery" && order) {
+    // the customer's record and the COD check (tracking.js) against what the order owed BEFORE this change (a delivered
+    // COD order is booked as paid by orders.changeStatus), then WF-COM-022 tells the customer in their chat
+    await require("./tracking").afterStatus(org, { order, status, collected, courier: s.courierKey }).catch((e) => console.warn("tracking:", e.message));
+    await emit(org, "shipment.status_changed", { orderId: order._id, orderNo: order.orderNo, shipmentId: s._id, status, courier: s.courierKey, conversationId: order.conversationId || null }, { id: `ship:${s._id}:${status}` }).catch((e) => console.warn("shipment event:", e.message));
+  }
   return s.toObject();
 }
 

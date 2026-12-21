@@ -29,6 +29,13 @@ module.exports = {
   CatalogueConflict: define("CatalogueConflict", { source: req, productId: str(null), variantId: str(null), sku: req, label: str(), field: req, ours: str(), theirs: str(), status: str("open"), decision: str(), resolvedBy: str(null), resolvedAt: date, note: str(), seenAt: date }, { index: [{ status: 1 }, { source: 1, sku: 1, field: 1, status: 1 }] }),
   Prescription: define("Prescription", { productId: req, orderId: str(null), customerPhone: req, file: str(), status: str("pending"), reviewedBy: str(null), reviewedAt: date, note: str() }, { index: [{ customerPhone: 1, productId: 1 }] }),
 
+  /* ---------- growth (21 Dec): cart recovery, back-in-stock waitlist, TrxID claims, daily digest ---------- */
+  // one reminder per unfinished order; recovered = an order from that chat within 7 days of the reminder
+  RecoveryAttempt: define("RecoveryAttempt", { conversationId: req, customerName: str(), channel: str(), items: any([]), total: money, lang: str("bn"), sentAt: date, status: str("sent"), orderId: str(null), orderNo: str(), recoveredAt: date, recoveredTotal: money }, { index: [{ conversationId: 1, sentAt: -1 }, { status: 1, sentAt: -1 }] }),
+  // waiting -> notified | cancelled; "Notify me when it's back" from a chat (or the n8n notify_when_available tool)
+  RestockWaitlist: define("RestockWaitlist", { productId: req, variantId: str(null), productName: str(), conversationId: str(null), customerId: str(null), customerName: str(), phone: str(), channel: str(), source: str("chat"), status: str("waiting"), notifiedAt: date, lastTriedAt: date, tries: num(0), note: str() }, { index: [{ productId: 1, status: 1 }, { status: 1, createdAt: -1 }], unique: [{ productId: 1, conversationId: 1, status: 1, $partial: { status: "waiting" } }] }),
+  DailyDigest: define("DailyDigest", { day: req, data: any({}), sentAt: date }, { unique: [{ day: 1 }] }),
+
   /* ---------- carts + quotes ---------- */
   Cart: define("Cart", { conversationId: str(null), customerId: str(null), customerName: str(), phone: str(), items: any([]), subtotal: money, promoCode: str(), discount: money, status: str("open"), lastActiveAt: date, followedUpAt: date, orderId: str(null) }, { index: [{ status: 1, lastActiveAt: 1 }] }),
   Quotation: define("Quotation", { number: req, customerName: req, phone: str(), email: str(), items: any([]), subtotal: money, discount: money, tax: money, total: money, currency, validUntil: date, status: str("draft"), notes: str(), orderId: str(null) }, { unique: [{ number: 1 }] }),

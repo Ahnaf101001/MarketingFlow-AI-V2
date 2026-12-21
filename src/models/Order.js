@@ -107,6 +107,7 @@ const orderSchema = new Schema(
     callTries: { type: Number, default: 0 }, // "No answer" presses while the order waits for a call
     lastCallAt: { type: Date, default: null },
     history: { type: [historySchema], default: [] },
+    trackingTold: { type: Schema.Types.Mixed, default: undefined }, // { picked: Date, … } the courier states the customer was told about (tracking.js)
   },
   options
 );

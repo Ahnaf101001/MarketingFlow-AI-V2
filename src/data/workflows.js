@@ -34,7 +34,8 @@ const WORKFLOWS = [
   { key: "WF-COM-011", name: "Inventory Sync & Discrepancy", schedule: "2h", steps: ["inventory.sync", "inventory.discrepancy"] },
   { key: "WF-COM-012", name: "Risk Review", event: "order.held", steps: ["risk.task"] },
   { key: "WF-COM-013", name: "Unanswered Message", event: "message.unanswered", steps: ["support.alert"] },
-  { key: "WF-COM-014", name: "Abandoned Cart", schedule: "1h", steps: ["cart.followup"] },
+  // Zone 5 timer: one reminder to a chat whose order waited past the shop's idle window (cartRecovery.js, 24-h rule, opt-out)
+  { key: "WF-COM-014", name: "Abandoned Cart", schedule: "15m", steps: ["cart.followup"] },
   { key: "WF-COM-015", name: "Customer Re-engagement", schedule: "daily", steps: ["retention.run"] },
   // a person pressed "Scan & add automatically": the step adds nothing without that one-time approval
   { key: "WF-COM-017", name: "Meta Product Discovery", event: "meta.products_scan", steps: ["products.discover_meta", "products.popularity"] },
@@ -43,6 +44,12 @@ const WORKFLOWS = [
   { key: "WF-COM-019", name: "Order Screening & Dispatch", event: "order.created", steps: ["fraud.screen", "order.prioritize", "courier.assign", "notify.urgent_order", "inventory.check_refill"] },
   // Zone 5 timer: the low-stock card rebuilt, and orders that wait too long (to call, on hold, packed but not sent) raised
   { key: "WF-COM-020", name: "Low Stock & Stale Order Sweep", schedule: "1h", steps: ["inventory.sweep_low", "orders.sweep_stale"] },
+  // Zone 5 timer: yesterday in numbers (dailyDigest.js), saved, on the Overview, one in-app card + staff email
+  { key: "WF-COM-021", name: "Daily Business Digest", schedule: "daily", steps: ["digest.daily"] },
+  // courier webhook / poll -> parcel + order updated (couriers.update) -> the customer hears it in their chat (tracking.js)
+  { key: "WF-COM-022", name: "Courier Status Sync", event: "shipment.status_changed", steps: ["shipment.status_update"] },
+  // stock came back for a product people wait for (stock.afterChange), plus a 15-minute sweep: the waitlist is told
+  { key: "WF-COM-023", name: "Back-in-Stock Alerts", event: "stock.back_in_stock", schedule: "15m", steps: ["restock.notify"] },
   { key: "WF-COM-016", name: "AI Support Reply", event: "message.needs_reply", steps: ["support.context", "support.answer"], ai: { before: "support.answer", task: "agent.chat", agent: true } },
   { key: "WF-SYS-001", name: "Webhook Recovery", schedule: "15m", steps: ["webhooks.recover"] },
   { key: "WF-SYS-002", name: "Knowledge Sync", schedule: "6h", steps: ["knowledge.sync"] },

@@ -25,7 +25,9 @@ const TIMERS = {
   "comment replies": ["commerce", 10e3, () => require("./services/comments").sendWaitingReplies()],
   "expire reservations": ["commerce", 60e3, () => require("./services/stock").expireReservations()],
   "sla": ["commerce", 120e3, () => require("./services/support").checkSla()],
-  "order reminders": ["commerce", 10 * 60e3, () => require("./services/followUp").sendReminders()],
+  "order reminders": ["commerce", 10 * 60e3, () => require("./services/cartRecovery").sweepAll()], // abandoned carts / unconfirmed quotes
+  "daily digest": ["reports", 3600e3, () => require("./services/dailyDigest").runAll()], // once a day per shop, after 08:00
+  "restock alerts": ["commerce", 15 * 60e3, () => require("./services/restockNotify").sweepAll()], // back-in-stock waitlists
   "complete orders": ["commerce", 6 * 3600e3, () => require("./services/orders").completeOld()],
   "close old chats": ["commerce", 3600e3, closeOldChats],
   "track parcels": ["sync", 30 * 60e3, () => require("./services/couriers").pollAll()],

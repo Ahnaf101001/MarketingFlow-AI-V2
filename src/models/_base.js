@@ -64,8 +64,8 @@ function define(name, shape, { index = [], unique = [], global: isGlobal = false
   if (!isGlobal) schema.index({ organizationId: 1, createdAt: -1 });
   for (const i of index) schema.index({ ...lead, ...i });
   for (const u of unique) {
-    const { $sparse, ...keys } = u; // unique: [{}] = one row per shop
-    schema.index({ ...lead, ...keys }, { unique: true, ...($sparse ? { partialFilterExpression: Object.fromEntries($sparse.map((k) => [k, { $type: "string" }])) } : {}) });
+    const { $sparse, $partial, ...keys } = u; // unique: [{}] = one row per shop; $partial: only rows that match it
+    schema.index({ ...lead, ...keys }, { unique: true, ...($sparse ? { partialFilterExpression: Object.fromEntries($sparse.map((k) => [k, { $type: "string" }])) } : $partial ? { partialFilterExpression: $partial } : {}) });
   }
   return mongoose.model(name, schema);
 }

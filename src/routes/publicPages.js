@@ -3,16 +3,13 @@
 const router = require("express").Router();
 const express = require("express");
 const crypto = require("crypto");
-const { Payment, Order, Organization, CreativeAsset, Shipment, Courier, Feedback } = require("../models");
+const { Payment, Order, Organization, CreativeAsset, Feedback } = require("../models");
 const { handle, fail } = require("../lib/errors");
 const { rateLimit } = require("../platform/queue");
-const { decrypt } = require("../lib/crypto");
 const payments = require("../services/payments");
-const couriers = require("../services/couriers");
 const creative = require("../services/creative");
 const crm = require("../services/crm");
 const storage = require("../platform/storage");
-const { runTenant } = require("../lib/tenant");
 
 const e = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const page = (title, body) => `<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(title)}</title><style>body{font-family:system-ui,"Noto Sans Bengali",sans-serif;background:#f4f5f7;margin:0;color:#111827}main{max-width:440px;margin:8vh auto;background:#fff;border:1px solid #e7e9ee;border-radius:16px;padding:28px}h1{font-size:22px;margin:0 0 8px}button{width:100%;padding:13px;border:0;border-radius:10px;background:#4f46e5;color:#fff;font:600 15px system-ui;margin-top:10px;cursor:pointer}button.l{background:#fff;color:#344054;border:1px solid #d6dae1}textarea{width:100%;box-sizing:border-box;border:1px solid #d6dae1;border-radius:10px;padding:10px;font:inherit}.s label{display:inline-block;margin-right:10px;font-size:20px}</style></head><body><main>${body}</main></body></html>`;
@@ -53,7 +50,6 @@ router.get("/d/:token/:i", limited("dl", 60, 600), handle(async (req, res) => {
   res.type(file.type || "application/octet-stream").send(file.body || file);
 }));
 
-const same = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y); };
 const form = express.urlencoded({ extended: false, limit: "200kb" });
 
 /* ---------- payments ---------- */
@@ -87,23 +83,8 @@ router.post("/webhooks/payments/:gateway", limited("ipn", 300, 60), form, handle
   res.json({ ok: true, status: done.status });
 }));
 
-/* ---------- courier webhooks: the shop's courier key signs them ---------- */
-router.post("/webhooks/courier/:org/:courier", limited("courier", 600, 60), handle(async (req, res) => {
-  const { org, courier } = req.params;
-  await runTenant(org, async () => {
-    const c = await Courier.findOne({ organizationId: org, key: courier, enabled: true }).select("+credentials").lean();
-    if (!c) throw fail(404, "Not found");
-    const secret = c.credentials ? JSON.parse(decrypt(c.credentials)) : null;
-    const token = secret?.webhook_secret || secret?.secret_key || secret?.client_secret || process.env.PAYMENT_WEBHOOK_SECRET;
-    // no key on our side = nobody can prove anything
-    const ok = !!token && (same(req.headers["x-signature"] || "", "sha256=" + crypto.createHmac("sha256", String(token)).update(req.rawBody || "").digest("hex")) || same(String(req.headers.authorization || "").replace(/^Bearer\s+/i, ""), token));
-    if (!ok) return res.status(401).json({ error: "Wrong signature" });
-    const s = await Shipment.findOne({ organizationId: org, courierKey: courier, trackingNo: String(req.body.trackingNo || req.body.tracking_code || req.body.consignment_id || "") }).lean();
-    if (!s) throw fail(404, "Parcel not found");
-    const status = { delivered: "delivered", partial_delivered: "partial", cancelled: "returning", returned: "returned", pending: "in_transit", hold: "failed" }[req.body.status] || req.body.status;
-    res.json({ ok: true, status: (await couriers.update(org, s._id, { status, note: String(req.body.note || ""), eventId: req.body.eventId || null }, courier)).status });
-  });
-}));
+/* ---------- courier webhooks (signed) and the public tracking page: routes/courierWebhooks.js ---------- */
+router.use(require("./courierWebhooks"));
 
 /* ---------- feedback ---------- */
 router.get("/feedback/:token", limited("fb", 60, 60), handle(async (req, res) => {

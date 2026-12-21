@@ -178,20 +178,16 @@ const STEPS = {
   },
   "risk.task": async (org, s) => { await notify(org, `🛡 Order #${s.orderNo} needs a review`, s.reason, "risk"); return {}; },
   "support.alert": async (org, s) => { const conv = await Conversation.findOne({ _id: s.conversationId, organizationId: org }); if (!conv) return { stop: true }; if (!conv.assignedTo) { conv.assignedTo = await S("support").pickAgent(org, conv); await conv.save(); } return { assignedTo: conv.assignedTo }; },
+  // WF-COM-014 (every 15 min): the abandoned cart / unconfirmed quote reminder (services/cartRecovery.js). The same chat
+  // is claimed atomically, so this and the BullMQ timer never both send it.
   "cart.followup": async (org) => {
-    const rows = await Cart.find({ organizationId: org, status: "open", followedUpAt: null, lastActiveAt: { $lt: new Date(Date.now() - 3 * 3600e3), $gt: new Date(Date.now() - 22 * 3600e3) } }).limit(100);
-    let sent = 0;
-    for (const c of rows) {
-      const conv = c.conversationId && (await Conversation.findOne({ _id: c.conversationId, organizationId: org }).lean());
-      const org_ = await Organization.findById(org).select("ai").lean();
-      c.followedUpAt = new Date();
-      await c.save();
-      if (!conv || conv.aiPaused || org_?.ai?.followUp === false || (conv.reminderAt && conv.reminderAt > conv.lastCustomerAt)) continue;
-      const r = await tellCustomer(org, { conversationId: conv._id, text: `আপনার পছন্দের ${c.items[0]?.name || "পণ্যটি"} এখনো কার্টে আছে 😊 অর্ডার করতে চাইলে জানাবেন!` });
-      if (r.sent) { sent++; await Conversation.updateOne({ _id: conv._id, organizationId: org }, { reminderAt: new Date() }, { timestamps: false }); }
-    }
-    return { sent };
+    const r = await S("cartRecovery").sweep(org);
+    await Cart.updateMany({ organizationId: org, status: "open", followedUpAt: null, lastActiveAt: { $lt: new Date(Date.now() - 22 * 3600e3) } }, { followedUpAt: new Date() }).catch(() => {});
+    return r;
   },
+  "digest.daily": async (org) => { const r = await S("dailyDigest").run(org); return { day: r.digest.data.day, sent: r.sent, quiet: r.quiet, orders: r.digest.data.orders, revenue: r.digest.data.confirmedRevenue }; },
+  "shipment.status_update": async (org, s) => S("tracking").tellCustomer(org, { orderId: s.orderId, status: s.status }),
+  "restock.notify": async (org, s) => (s.productIds?.length ? S("restockNotify").onRestock(org, s.productIds) : S("restockNotify").sweep(org)),
   "retention.run": async (org) => {
     const crm = S("crm");
     await crm.recountAll(org);

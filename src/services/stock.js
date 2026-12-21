@@ -235,6 +235,8 @@ async function afterChange(org, lines, moment = "") {
   }
   // the dashboard's "Low Stock & Urgent Refill" card (one card, deduplicated): services/inventory.js
   await require("./inventory").checkLowStock(org, ids, { moment }).catch((e) => console.warn("low stock card:", e.message));
+  // back in stock for someone waiting (services/restockNotify.js): WF-COM-023 tells them (n8n, or here when it is down)
+  await require("./restockNotify").announce(org, ids).catch((e) => console.warn("restock:", e.message));
 }
 
 /* ---------- lines ---------- */

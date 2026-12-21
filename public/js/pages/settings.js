@@ -59,7 +59,8 @@ async function draw(root) {
   const forms = {
     ai: `${s.ai.ready ? "" : `<div class="note">No self-hosted AI model is running or live yet. Chats go to a person until one is (Super Admin → AI).</div>`}
       <div>${toggle("enabled", s.ai.enabled, "AI answers your customers", "On or off for every chat at once. Works right away.")}
-      ${toggle("followUp", s.ai.followUp !== false, "Remind unfinished orders", "One friendly message 3 hours after a customer stopped in the middle of an order")}
+      ${toggle("followUp", s.ai.followUp !== false, "Remind unfinished orders", "One friendly message after a customer stopped in the middle of an order: the saved items, the total and Confirm / Modify (inside Meta's 24-hour window, never to a customer who wrote stop)")}
+      <div><label>Remind after (minutes of silence, 30 to 1200)</label><input type="number" name="recoveryMinutes" min="30" max="1200" step="15" value="${s.ai.recoveryMinutes || 120}"></div>
       ${toggle("introOn", s.ai.introOn !== false, "AI says it is an AI", "Once, as the answer to a first message that is only a greeting (hi, Assalamu alaikum), in the customer's language. A first message with a question just gets its answer")}
       ${toggle("viaN8n", !!s.ai.viaN8n, "Answer through the n8n AI Agent", "Simple questions go through the workflow \"MarketingFlow AI V2\" (our own AI Gateway). Orders stay here.")}</div>
       <div><label>That first message <span class="small muted">({shop} = your shop's name, {product} = one of your products. Keep the built-in text and it is sent in the customer's language: Bangla, Banglish or English)</span></label>

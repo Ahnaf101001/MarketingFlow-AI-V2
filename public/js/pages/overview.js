@@ -16,6 +16,8 @@ export async function render(root) {
     period: (el) => { period = el.dataset.p; draw(root); },
     open: (el) => { location.hash = `orders?open=${el.dataset.id}`; },
     seen: async (el) => { await post(`/api/alerts/${el.dataset.id}/read`); draw(root); },
+    recoverNow: async (el) => { el.disabled = true; const r = await post("/api/overview/recovery/run").catch(() => null); el.textContent = r ? `${r.sent} sent` : "Failed"; setTimeout(() => draw(root), 1200); },
+    digestNow: async (el) => { el.disabled = true; await post("/api/overview/digest/run").catch(() => null); draw(root); },
   });
   await draw(root);
   live(root);
@@ -54,6 +56,28 @@ function alertCards(a) {
       <div class="row mt"><a class="btn sm" href="#inventory?low=1">${esc(t("Restock / Stock +/-"))}</a></div></div>` : "";
   const up = urgent ? `<div class="card alert-card urgent-card"><div class="row between"><h3>⚡ ${esc(t("Urgent orders"))}</h3><span class="m-count tone-red">${a.urgent.length}</span></div><div class="m-list">${urgent}</div></div>` : "";
   return up || low ? `<div class="grid2 home-grid">${up}${low}</div>` : "";
+}
+
+// 21 Dec: abandoned carts + recovered revenue (cartRecovery.js), the daily digest (dailyDigest.js), back-in-stock waitlist
+function growthCards(rec, dg, wait) {
+  const cards = [];
+  if (rec) cards.push(`<div class="card" id="recovery-card"><div class="row between"><h3>🛒 ${esc(t("Recovered Revenue & Abandoned Carts"))}</h3><span class="small muted">${rec.days} ${esc(t("days"))}</span></div>
+    <div class="kpis compact"><div class="kpi"><div class="label">${esc(t("Recovered revenue"))}</div><div class="value">${taka(rec.recoveredRevenue)}</div><p>${num(rec.recovered)} ${esc(t("orders"))} · ${rec.rate}%</p></div>
+      <div class="kpi"><div class="label">${esc(t("Abandoned now"))}</div><div class="value">${num(rec.abandoned)}</div><p>${taka(rec.atRisk)} ${esc(t("waiting"))}</p></div>
+      <div class="kpi"><div class="label">${esc(t("Reminders sent"))}</div><div class="value">${num(rec.reminded)}</div><p>${esc(t("after"))} ${rec.idleMinutes} min${rec.enabled ? "" : ` · ${esc(t("off"))}`}</p></div></div>
+    ${rec.open?.length ? `<div class="m-list mt">${rec.open.slice(0, 4).map((c) => `<div class="m-row"><div class="m-row-main"><a href="#inbox?open=${esc(c.id)}"><b>${esc(c.customer || "Customer")}</b></a> <span class="small muted">${esc(c.channel)} · ${num(c.items)} ${esc(t("items"))}</span></div><span>${taka(c.total)}${c.reminded ? " ✉️" : ""}</span></div>`).join("")}</div>` : ""}
+    <div class="row mt"><button class="btn sm light" data-action="recoverNow">${esc(t("Send due reminders now"))}</button><a class="btn sm light" href="#settings?tab=ai">${esc(t("Reminder settings"))}</a></div></div>`);
+  if (dg?.data) {
+    const x = dg.data;
+    cards.push(`<div class="card" id="digest-card"><div class="row between"><h3>📊 ${esc(t("Daily Business Digest"))}</h3><span class="small muted">${esc(x.day)}${dg.sentAt ? " · ✉️" : ""}</span></div>
+    <div class="m-list">${[["🧾", t("Orders"), `${num(x.orders)} (${num(x.confirmedOrders)} ${t("confirmed")})`], ["💰", t("Confirmed revenue"), taka(x.confirmedRevenue)], ["🚚", t("Pending COD"), `${taka(x.pendingCod)} · ${num(x.pendingCodOrders)}`], ["⚡", t("Urgent / fast delivery"), num(x.urgent)], ["🛡️", t("Fake orders blocked"), num(x.fakesBlocked)], ["📦", t("Low stock"), num(x.lowStock)], ["🤖", t("AI containment"), x.containment == null ? "–" : `${x.containment}%`]].map(([i, l, v]) => `<div class="m-row"><div class="m-row-main">${i} ${esc(l)}</div><b>${esc(v)}</b></div>`).join("")}</div>
+    <div class="row mt"><button class="btn sm light" data-action="digestNow">${esc(t("Count again"))}</button></div></div>`);
+  }
+  if (wait && (wait.waiting || wait.notified)) cards.push(`<div class="card" id="waitlist-card"><div class="row between"><h3>🔔 ${esc(t("Back-in-Stock Waitlist"))}</h3><span class="m-count">${num(wait.waiting)}</span></div>
+    <p class="small muted">${num(wait.waiting)} ${esc(t("customers wait for"))} ${num(wait.products)} ${esc(t("products"))} · ${num(wait.notified)} ${esc(t("told in 30 days"))}</p>
+    <div class="m-list">${wait.rows.slice(0, 4).map((r) => `<div class="m-row"><div class="m-row-main">${esc(r.name)}</div><b>${num(r.waiting)}</b></div>`).join("")}</div>
+    <div class="row mt"><a class="btn sm light" href="#inventory?tab=waitlist">${esc(t("Open waitlist"))}</a></div></div>`);
+  return cards.length ? `<div class="grid2 home-grid">${cards.join("")}</div>` : "";
 }
 
 // Shown to a new shop until the four first steps are done
@@ -131,7 +155,7 @@ function doNow(todo, pageConnected) {
 }
 
 async function draw(root) {
-  const [o, alerts] = await Promise.all([get(`/api/overview?period=${period}`), get("/api/alerts").catch(() => null)]);
+  const [o, alerts, rec, dg, wait] = await Promise.all([get(`/api/overview?period=${period}`), get("/api/alerts").catch(() => null), get("/api/overview/recovery").catch(() => null), get("/api/overview/digest").catch(() => null), get("/api/inventory/waitlist").catch(() => null)]);
   const label = { today: "today", "7d": "in the last 7 days", "30d": "in the last 30 days" }[period];
   const first = String(session.me?.user?.name || "").split(" ")[0];
   const setup = gettingStarted(o.setup);
@@ -147,6 +171,7 @@ async function draw(root) {
       <div class="kpi"><div class="label">Open chats</div><div class="value">${num(o.openChats)}</div><p>the AI is answering</p></div>
     </div>
     ${marketingCards(o.marketing, label)}
+    ${growthCards(rec, dg, wait)}
     <div class="grid2 home-grid">${doNow(o.todo, o.setup.page)}${aiCard(o.ai, label[0].toUpperCase() + label.slice(1))}</div>
     <div class="grid2 home-grid">${weekCard(o.week)}
       <div class="card"><div class="row between"><h3>Latest orders</h3><a class="btn sm light" href="#orders">All orders</a></div>
