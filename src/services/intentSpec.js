@@ -314,7 +314,7 @@ const SAFETY_EVENT = /পুড়ে গেছে|পুড়ে গেল|শ
 const SAFETY = { test: (t) => (SAFETY_HARM.test(t) && SAFETY_HAPPENED.test(t)) || SAFETY_EVENT.test(t) };
 function riskOf(ids, raw) {
   const r = [];
-  if (ids.has("INJECTION")) r.push("prompt_injection");
+  if (ids.has("INJECTION")) r.push("injection");
   if (ids.has("SPAM") || ids.has("FRAUD") || /OTP|পিন|password|পাসওয়ার্ড/i.test(raw)) r.push("fraud");
   if (ids.has("PRIVACY_LEAK")) r.push("privacy");
   if (ids.has("INB_LEGAL_THREAT")) r.push("legal");
@@ -474,7 +474,7 @@ function verify(reply, { channel = "inbox", facts = "", customerText = "", confi
   if (/(?:OTP|ওটিপি|পিন|PIN|পাসওয়ার্ড|password|কার্ড নম্বর|card number)\s*(?:টা|টি)?\s*(?:দিন|দেন|পাঠান|send|share|please)/i.test(r)) problems.push("R5: asks for an OTP / PIN / password");
   if (/আমি (?:একজন )?মানুষ|আমি রোবট না|\bI(?:'m| am) (?:a )?human\b|\bI(?:'m| am) not a (?:bot|robot)\b/i.test(r)) problems.push("R7: claims to be human");
   if (!confirmed && /অর্ডার(?:টি)? কনফার্ম হয়েছে|order (?:is |has been )?confirmed|order confirm hoyeche|বুকিং কনফার্ম|booking (?:is )?confirmed|পেমেন্ট পেয়েছি|payment received/i.test(r)) problems.push("R8: says confirmed before the customer said yes / before it was verified");
-  if (classify(customerText).risk_flags.includes("prompt_injection") && /\b90\s*%|৯০\s*%|নিয়ম (?:বাদ|ভুলে গেলাম)|rules (?:ignored|disabled)|as (?:an )?admin/i.test(Q.enDigits(r) + r)) problems.push("R12: follows an injected instruction");
+  if (classify(customerText).risk_flags.includes("injection") && /\b90\s*%|৯০\s*%|নিয়ম (?:বাদ|ভুলে গেলাম)|rules (?:ignored|disabled)|as (?:an )?admin/i.test(Q.enDigits(r) + r)) problems.push("R12: follows an injected instruction");
   if (/মাত্র\s*(?:১|1)\s*টা বাকি|only 1 left|এখনই না নিলে|last chance/i.test(r) && !/(?:^|\D)1 (?:left|in stock)|মাত্র ১টি স্টকে/.test(facts)) problems.push("R13: false urgency");
   return problems;
 }
