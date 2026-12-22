@@ -32,55 +32,47 @@ const pricingOf = (settings) => {
   };
 };
 
-// roundHalfUp of a percent of a whole-taka amount, to the whole taka (the spec shows no poisha)
-const pctTaka = (amount, pct) => Math.floor(M.percent(amount, pct) + 0.5 - 1e-9);
 const outside = (zone) => /outside|baire|বাইরে/i.test(String(zone?.key || zone?.name || ""));
 
 // items: [{ key, name, price, qty, unit, bulk, stock, variantName }]; zone: { name, fee, freeOver }; coupon: "EID10"
-// express: { surcharge } from evaluateOrderPriority -> delivery = standard fee (or 0 when free) + the fast-delivery surcharge
-function quote(items, { pricing = NO_PRICING, zone = null, coupon = "", express = null } = {}) {
+// express: { surcharge } only after the customer said yes to the fast-delivery offer (Order AI spec section 7)
+// The arithmetic is orderMath.quote() (src/lib/order-ai, revision 3.3: lines with the same product merged, whole taka per
+// line, coupon end dates, a flat coupon never above the cart, part pieces refused). This wrapper only maps a shop's zone
+// fee, its own "free over" and its advance rule onto the engine's config, and gives the lines back with their own fields.
+const engine = require("../lib/order-ai/orderMath");
+const ISSUE = { BAD_QTY: "invalid_qty", LOW_STOCK: "stock", COUPON_INVALID: "coupon_invalid", COUPON_EXPIRED: "coupon_expired", COUPON_MIN: "coupon_min", EXPRESS_UNAVAILABLE: "express_unavailable", UNKNOWN_SKU: "unknown" };
+function quote(items, { pricing = NO_PRICING, zone = null, coupon = "", express = null, today } = {}) {
   const cfg = { ...NO_PRICING, ...pricing };
+  const list = (items || []).map((it, i) => ({ ...it, key: String(it.key ?? it.name ?? `line${i}`) }));
+  const byKey = new Map();
+  for (const it of list) if (!byKey.has(it.key)) byKey.set(it.key, it);
+  const catalog = Object.fromEntries([...byKey].map(([k, it]) => [k, { sku: k, name: it.name || k, price: Number(it.price) || 0, stock: Number.isFinite(it.stock) ? Math.max(0, it.stock) : Number.MAX_SAFE_INTEGER, unit: it.unit === "kg" ? "kg" : "piece", bulk: !!it.bulk }]));
+  // a shop's zone: its own fee; free from the shop's minimum or the zone's own "free over", whichever is reached first
+  const freeAt = [cfg.freeDeliveryMin, Number(zone?.freeOver) || 0].filter((x) => x > 0);
+  const surcharge = zone && express && Number(express.surcharge) > 0 ? Number(express.surcharge) : 0;
+  const ecfg = {
+    bulkTiers: cfg.bulkTiers, coupons: Object.fromEntries(Object.entries(cfg.coupons || {}).map(([k, c]) => [String(k).toUpperCase(), { kind: c.kind === "flat" ? "flat" : "pct", value: Number(c.value) || 0, ...(c.cap != null ? { cap: Number(c.cap) } : {}), minSubtotal: Number(c.minSubtotal) || 0, ...(c.until ? { until: String(c.until).slice(0, 10) } : {}) }])),
+    delivery: { inside_dhaka: zone ? Number(zone.fee) || 0 : 0, sub_dhaka: 0, outside_dhaka: 0 },
+    freeDeliveryMin: freeAt.length ? Math.min(...freeAt) : Number.MAX_SAFE_INTEGER,
+    advanceOver: cfg.advanceOver[0] > 0 && cfg.advanceOver[1] > 0 ? cfg.advanceOver : [Number.MAX_SAFE_INTEGER, 0],
+    prepayDeliveryZones: cfg.advanceOutsideDelivery && outside(zone) ? ["inside_dhaka"] : [],
+    ...(surcharge ? { expressSurcharge: { inside_dhaka: surcharge } } : {}),
+  };
+  const r = engine.quote(list.map((it) => ({ sku: it.key, qty: Number(it.qty) })), catalog, ecfg, "inside_dhaka", coupon || undefined, today, surcharge ? "express" : "standard");
   const issues = [];
-  const lines = (items || []).map((it) => {
-    const qty = Number(it.qty);
-    const price = Number(it.price) || 0;
-    if (!(qty > 0)) issues.push({ code: "invalid_qty", key: it.key, text: `${it.key || it.name}: invalid quantity` });
-    else if (it.unit !== "kg" && !Number.isInteger(qty)) issues.push({ code: "fraction", key: it.key, text: `${it.key || it.name}: a piece item cannot be ${qty}` });
-    if (Number.isFinite(it.stock) && qty > it.stock) issues.push({ code: "stock", key: it.key, have: it.stock, text: `${it.key || it.name}: requested ${qty}, in stock ${it.stock}` });
-    const gross = M.mul(price, qty > 0 ? qty : 0);
-    const pct = it.bulk ? cfg.bulkTiers.find(([min]) => qty >= min)?.[1] || 0 : 0;
-    const tierDisc = pct ? pctTaka(gross, pct) : 0;
-    const net = M.sub(gross, tierDisc);
-    return { ...it, qty, unitPrice: price, gross, tierPct: pct, tierDisc, net, effectiveUnit: qty > 0 ? Math.round(net / qty) : price };
-  });
-  const grossTotal = M.add(...lines.map((l) => l.gross), 0);
-  const subtotal = M.add(...lines.map((l) => l.net), 0);
-
-  let couponDisc = 0;
-  const code = String(coupon || "").trim().toUpperCase();
-  if (code) {
-    const c = cfg.coupons[code];
-    if (!c) issues.push({ code: "coupon_invalid", text: `coupon ${code} invalid` });
-    else if (subtotal < (Number(c.minSubtotal) || 0)) issues.push({ code: "coupon_min", min: Number(c.minSubtotal), text: `coupon ${code} needs minimum ${c.minSubtotal}` });
-    else {
-      couponDisc = c.kind === "pct" ? pctTaka(subtotal, c.value) : Number(c.value) || 0;
-      if (c.cap !== undefined && c.cap !== null) couponDisc = Math.min(couponDisc, Number(c.cap));
-      couponDisc = Math.min(couponDisc, subtotal);
-    }
+  for (const i of r.issues) {
+    if (i.code === "EMPTY_CART") continue; // an empty draft is no problem to report
+    const it = byKey.get(i.sku);
+    const label = it ? it.key || it.name : "";
+    if (i.code === "BAD_QTY") { const q = Number(it?.qty); issues.push(q > 0 && !Number.isInteger(q) ? { code: "fraction", key: i.sku, text: `${label}: a piece item cannot be ${q}` } : { code: "invalid_qty", key: i.sku, text: `${label}: invalid quantity` }); }
+    else if (i.code === "LOW_STOCK") issues.push({ code: "stock", key: i.sku, have: catalog[i.sku].stock, text: `${label}: ${i.detail}` });
+    else if (i.code === "COUPON_MIN") issues.push({ code: "coupon_min", min: Number(ecfg.coupons[String(coupon).trim().toUpperCase()]?.minSubtotal), text: `coupon ${i.detail.replace(/^(\S+) needs/, "$1 needs")}` });
+    else issues.push({ code: ISSUE[i.code] || i.code.toLowerCase(), key: i.sku, text: i.code.startsWith("COUPON") ? `coupon ${i.detail}` : i.detail });
   }
-  const afterCoupon = M.sub(subtotal, couponDisc);
-  const fee = Number(zone?.fee) || 0;
-  const free = (cfg.freeDeliveryMin > 0 && afterCoupon >= cfg.freeDeliveryMin) || (Number(zone?.freeOver) > 0 && afterCoupon >= Number(zone.freeOver));
-  const standardDelivery = !zone || free ? 0 : fee;
-  const expressSurcharge = zone && express && Number(express.surcharge) > 0 ? Number(express.surcharge) : 0;
-  const delivery = M.add(standardDelivery, expressSurcharge);
-  const total = M.add(afterCoupon, delivery);
-
-  const [advMin, advPct] = cfg.advanceOver;
-  let advance = advMin > 0 && advPct > 0 && total >= advMin ? Math.ceil(M.percent(total, advPct) / 10) * 10 : 0;
-  if (cfg.advanceOutsideDelivery && outside(zone) && delivery > 0) advance = Math.max(advance, delivery);
-  const pcs = lines.reduce((n, l) => n + (l.unit === "kg" ? 0 : l.qty > 0 ? l.qty : 0), 0);
-  return { lines, pcs, grossTotal, tierDisc: M.sub(grossTotal, subtotal), subtotal, couponDisc, coupon: couponDisc ? code : "", afterCoupon, standardDelivery, expressSurcharge, delivery, total, advance, codDue: M.sub(total, advance), issues };
+  const lines = r.lines.map((l) => ({ ...byKey.get(l.sku), qty: l.qty, unitPrice: l.unitPrice, gross: l.gross, tierPct: l.tierPct, tierDisc: l.tierDisc, net: l.net, effectiveUnit: l.effectiveUnitPrice }));
+  const pcs = lines.reduce((n, l) => n + (l.unit === "kg" ? 0 : l.qty), 0);
+  const afterCoupon = r.subtotal - r.couponDisc;
+  return { lines, pcs, grossTotal: r.grossTotal, tierDisc: r.tierDisc, subtotal: r.subtotal, couponDisc: r.couponDisc, coupon: r.couponDisc ? String(coupon).trim().toUpperCase() : "", afterCoupon, standardDelivery: zone ? r.standardDelivery : 0, expressSurcharge: r.expressSurcharge, delivery: zone ? r.delivery : 0, total: zone ? r.total : afterCoupon, advance: r.advance, codDue: (zone ? r.total : afterCoupon) - r.advance, issues, orderable: r.orderable, speed: r.deliverySpeed };
 }
 
 // "15 hajar takay koyta KS 32 hobe?": the most whole pieces the budget buys, tiers included, and what is left

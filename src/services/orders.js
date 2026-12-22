@@ -342,6 +342,9 @@ async function changeStatus(org, orderId, to, options = {}) {
   order.history.push({ status: to, by: options.by || "system", note: options.note || "" });
   const saved = await saveStatus(order);
   if (to === "cancelled" || to === "returned" || to === "delivered" || to === "completed") await require("./crm").recount(org, order.phone).catch((e) => console.warn("crm:", e.message));
+  // Order AI step 9: the chat stops asking about a shipped / delivered / cancelled order; a person who confirms approves it
+  await require("./orderAi").statusChanged(org, order, to).catch((e) => console.warn("orderAi session:", e.message));
+  if (to === "confirmed" && options.by && !/^(AI|system|dispatch|workflow)$/i.test(options.by) && !order.approvedBy) await Order.updateOne({ _id: order._id, organizationId: org }, { $set: { approvedBy: String(options.by).slice(0, 80) } }).catch(() => {});
 
   // Message the customer, and write in the history whether it reached them
   const told = options.tell === false ? null : await tellCustomer(org, order, to);

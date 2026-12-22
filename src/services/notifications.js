@@ -52,12 +52,15 @@ async function urgentOrder(org, order) {
 
 // The cards the overview shows on top: unread urgent orders, and the low-stock card
 async function dashboardAlerts(org) {
-  const [urgent, low] = await Promise.all([
+  const [urgent, low, ai] = await Promise.all([
     Notification.find({ organizationId: org, kind: "urgent_order", read: false }).sort({ updatedAt: -1 }).limit(10).lean(),
     Notification.findOne({ organizationId: org, kind: "low_stock", dedupeKey: "low_stock" }).lean(),
+    // Order AI's order and stock alerts (section 9); its URGENT_ORDER is the ⚡ card above
+    Notification.find({ organizationId: org, kind: { $in: ["order_alert", "stock_alert"] }, read: false, "data.type": { $ne: "URGENT_ORDER" } }).sort({ updatedAt: -1 }).limit(20).lean(),
   ]);
   const items = low?.data?.items || [];
-  return { urgent, lowStock: items.length ? { count: items.length, items, updatedAt: low.updatedAt, read: low.read, id: low._id } : { count: 0, items: [] } };
+  const orderAi = (ai || []).map((n) => ({ _id: n._id, title: n.title, message: n.message, view: n.view, level: n.data?.level || "", type: n.data?.type || "" }));
+  return { urgent, orderAi, lowStock: items.length ? { count: items.length, items, updatedAt: low.updatedAt, read: low.read, id: low._id } : { count: 0, items: [] } };
 }
 
 module.exports = { upsertAlert, urgentOrder, dashboardAlerts, broadcast };

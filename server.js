@@ -121,6 +121,7 @@ app.get(["/auth/facebook/callback", "/api/meta/callback"], meta.finishConnect); 
 app.use("/api", noOperators, requireLogin, auditRequests, enforcePolicy);
 app.use("/api", require("./src/routes/overview"));
 app.use("/api", require("./src/routes/growth")); // cart recovery, digest, waitlist, bundles, TrxID checks, tracking links
+app.use("/api", require("./src/routes/orderAi")); // Order AI on an order: risk, suggested courier, clear / approve; Home alerts
 app.get("/api/later/:id", (req, res, next) => require("./src/lib/later").answer(req, res).catch(next));
 app.use("/api/me", W.me);
 app.use("/api/workspaces", W.workspaces);

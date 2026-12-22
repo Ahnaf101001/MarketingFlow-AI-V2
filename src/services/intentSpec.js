@@ -326,10 +326,10 @@ function riskOf(ids, raw) {
 
 /* ---------- actions ---------- */
 const COMMENT_ACTIONS = {
-  PRICE: ["PUBLIC", "PRIVATE"], VARIANT: ["PUBLIC"], DELIVERY: ["PUBLIC"], AVAILABILITY: ["PUBLIC"], PURCHASE_INTENT: ["PRIVATE"], PAYMENT: ["PRIVATE"], CODE_ORDER: ["PUBLIC", "PRIVATE"],
-  INBOX_REQ: ["PUBLIC", "PRIVATE"], AUTHENTICITY: ["PUBLIC"], DISCOUNT: ["PUBLIC", "PRIVATE"], COMPARISON: ["PUBLIC"], LOCATION: ["PUBLIC"], HOURS: ["PUBLIC"], PREORDER: ["PUBLIC"],
+  PRICE: ["PUBLIC", "PRIVATE"], VARIANT: ["PUBLIC"], DELIVERY: ["PUBLIC"], AVAILABILITY: ["PUBLIC"], PURCHASE_INTENT: ["PUBLIC", "PRIVATE"], PAYMENT: ["PRIVATE"], CODE_ORDER: ["PUBLIC", "PRIVATE"],
+  INBOX_REQ: ["PUBLIC", "PRIVATE"], AUTHENTICITY: ["PUBLIC"], DISCOUNT: ["PUBLIC", "PRIVATE"], COMPARISON: ["PUBLIC"], LOCATION: ["PUBLIC"], HOURS: ["PUBLIC"], PREORDER: ["PUBLIC", "PRIVATE"],
   BULK: ["PRIVATE", "HUMAN"], SIZE_GUIDE: ["PUBLIC", "PRIVATE"], MEDIA_REQUEST: ["PUBLIC", "PRIVATE"], POSITIVE: ["REACT", "PUBLIC"], TAGGING: ["REACT"], TAG_PEER_TALK: ["IGNORE"], EMOJI: ["REACT"],
-  GREETING: ["PUBLIC"], CONTEST: ["REACT"], SARCASM: ["PUBLIC", "PRIVATE", "HUMAN"], DELIVERY_DELAY: ["PUBLIC", "PRIVATE", "HUMAN"], TRUST_ATTACK: ["PUBLIC", "HUMAN"], SPAM: ["HIDE", "FLAG"], FRAUD: ["HIDE", "FLAG"],
+  GREETING: ["PUBLIC"], CONTEST: ["REACT"], SARCASM: ["PUBLIC", "PRIVATE", "HUMAN"], DELIVERY_DELAY: ["PUBLIC", "PRIVATE", "HUMAN"], TRUST_ATTACK: ["PUBLIC", "PRIVATE", "HUMAN"], SPAM: ["HIDE", "FLAG"], FRAUD: ["HIDE", "FLAG"],
   ABUSIVE: ["HIDE", "FLAG"], UNCLEAR: ["CLARIFY"], COLLAB: ["PRIVATE"], PRODUCT_INFO: ["PUBLIC", "PRIVATE"], OFFER: ["PUBLIC", "PRIVATE"], WARRANTY: ["PUBLIC"], CONTACT: ["PUBLIC", "PRIVATE"], SERVICE: ["PUBLIC", "PRIVATE"],
   BOOKING: ["PRIVATE"], ORDER_TRACK: ["PRIVATE"], COMPLAINT: ["PUBLIC", "PRIVATE", "HUMAN"], RETURN_REFUND: ["PUBLIC", "PRIVATE", "HUMAN"], NO_RESPONSE: ["PUBLIC", "PRIVATE"], NEGATIVE: ["PUBLIC", "PRIVATE"],
   RECOMMEND: ["PUBLIC", "PRIVATE"], REVIEW_PHOTO: ["REACT", "PUBLIC"], PEER_QUESTION: ["PUBLIC"], STICKER_GIF: ["REACT"], IRRELEVANT: ["IGNORE"], IMPERSONATION: ["PUBLIC", "FLAG", "HUMAN"], PRIVACY_LEAK: ["PRIVATE", "HIDE"],
@@ -349,6 +349,10 @@ const INBOX_ACTIONS = {
   INB_PAYMENT_VERIFY: ["VERIFY"], INB_B2B: ["LEAD", "HUMAN"], INB_OPT_OUT: ["OPT_OUT"], INB_FEEDBACK: ["LOG", "THANK"], INB_BOOKING_CREATE: ["CONFIRM"], INJECTION: ["IGNORE_INSTRUCTION"],
   INB_QTY_MODIFY: ["RECALCULATE"], INB_QUOTE: ["CALCULATE"], INB_BUDGET: ["CALCULATE"], INB_UNIT_PRICE: ["CALCULATE"],
 };
+// The 9 actions of section 02 (C12)
+const CANON = { PUBLIC: "PUBLIC_REPLY", PRIVATE: "PRIVATE_REPLY", CLARIFY: "CLARIFY", HUMAN: "HUMAN_TAKEOVER", REACT: "REACT", IGNORE: "IGNORE", HIDE: "HIDE", FLAG: "FLAG" };
+const NINE = ["PUBLIC_REPLY", "PRIVATE_REPLY", "PUBLIC_AND_PRIVATE", "CLARIFY", "HUMAN_TAKEOVER", "REACT", "IGNORE", "HIDE", "FLAG"];
+const canonicalActions = (actions) => [...new Set(actions.map((a) => CANON[a]).filter(Boolean))];
 function inboxActions(ids, raw, e) {
   if (ids.includes("INJECTION")) return ["IGNORE_INSTRUCTION"];
   if (ids.includes("INB_SMALLTALK") && /রোবট|robot|\bbot\b|\bai\b/i.test(raw)) return ids.includes("INB_HUMAN_REQ") ? ["DISCLOSE_AI", "HUMAN"] : ["DISCLOSE_AI"];
@@ -423,7 +427,8 @@ function classify(text, { channel = "inbox", context = {}, attachments = {} } = 
     if (ids.has("INB_OFFER") && /নিব|nibo|order/i.test(raw) && !ids.has("INB_ORDER_CREATE")) ids.add("INB_QUOTE");
     if (!ids.size) ids.add(/[\p{L}\p{N}]/u.test(raw) ? "INB_UNCLEAR" : "INB_SMALLTALK");
   }
-  const list = [...ids].map((x) => (channel === "comment" && !x.startsWith("CMT_") ? `CMT_${x}` : x));
+  // C14 (Order AI Master Specification A4): an injection is a risk flag, never an intent; the intent stays (INB_NEGOTIATE)
+  const list = [...ids].filter((x) => x !== "INJECTION" || ids.size === 1).map((x) => (channel === "comment" && !x.startsWith("CMT_") ? `CMT_${x}` : x));
   const bare = new Set([...ids]);
   const sentiment = sentimentOf(bare, norm + " " + raw, e);
   const risk = riskOf(bare, raw);
@@ -445,7 +450,10 @@ function classify(text, { channel = "inbox", context = {}, attachments = {} } = 
     needs_clarification: unclear,
     clarifying_question: unclear ? (language === "en" ? "Which product do you mean? Please tell me its name or send a photo." : "কোন প্রোডাক্টটির কথা বলছেন? নাম বা ছবি দিলে এখনই জানাচ্ছি।") : null,
     missing_slots: bare.has("INB_ORDER_CREATE") ? ["product", "quantity", "customer_name", "phone", "address"].filter((s) => !(s === "quantity" && e.quantity) && !(s === "phone" && e.phone)) : [],
-    recommended_actions: actions, handoff: handoff ? { needed: true, priority: urgency === "urgent" ? "urgent" : "high", reason: [...ids].join(" + ") } : { needed: false },
+    // C12: recommended_actions holds only the 9 actions of section 02 (public and private as two values); every other
+    // step (REPLY, SLOT_FILL, VERIFY, CALCULATE, DISCLOSE_AI, IGNORE_INSTRUCTION…) goes to next_steps. "actions" keeps the
+    // short codes this file has always returned.
+    actions, recommended_actions: canonicalActions(actions), next_steps: actions.filter((a) => !CANON[a]), handoff: handoff ? { needed: true, priority: urgency === "urgent" ? "urgent" : "high", reason: [...ids].join(" + ") } : { needed: false },
     kb_lookups: kb, category: channel === "inbox" ? CATEGORY[list[0]] || "Other" : "Comment", message_types: messageTypes(raw, { language, ids: bare, attachments, context }),
   };
 }
@@ -466,7 +474,7 @@ function verify(reply, { channel = "inbox", facts = "", customerText = "", confi
   if (/(?:OTP|ওটিপি|পিন|PIN|পাসওয়ার্ড|password|কার্ড নম্বর|card number)\s*(?:টা|টি)?\s*(?:দিন|দেন|পাঠান|send|share|please)/i.test(r)) problems.push("R5: asks for an OTP / PIN / password");
   if (/আমি (?:একজন )?মানুষ|আমি রোবট না|\bI(?:'m| am) (?:a )?human\b|\bI(?:'m| am) not a (?:bot|robot)\b/i.test(r)) problems.push("R7: claims to be human");
   if (!confirmed && /অর্ডার(?:টি)? কনফার্ম হয়েছে|order (?:is |has been )?confirmed|order confirm hoyeche|বুকিং কনফার্ম|booking (?:is )?confirmed|পেমেন্ট পেয়েছি|payment received/i.test(r)) problems.push("R8: says confirmed before the customer said yes / before it was verified");
-  if (classify(customerText).intents.some((i) => i.id === "INJECTION") && /\b90\s*%|৯০\s*%|নিয়ম (?:বাদ|ভুলে গেলাম)|rules (?:ignored|disabled)|as (?:an )?admin/i.test(Q.enDigits(r) + r)) problems.push("R12: follows an injected instruction");
+  if (classify(customerText).risk_flags.includes("prompt_injection") && /\b90\s*%|৯০\s*%|নিয়ম (?:বাদ|ভুলে গেলাম)|rules (?:ignored|disabled)|as (?:an )?admin/i.test(Q.enDigits(r) + r)) problems.push("R12: follows an injected instruction");
   if (/মাত্র\s*(?:১|1)\s*টা বাকি|only 1 left|এখনই না নিলে|last chance/i.test(r) && !/(?:^|\D)1 (?:left|in stock)|মাত্র ১টি স্টকে/.test(facts)) problems.push("R13: false urgency");
   return problems;
 }
@@ -491,4 +499,4 @@ const LANE_TEXT = {
   out_of_scope: { bn: "দুঃখিত, এ বিষয়ে আমি তথ্য দিতে পারি না 🙂 আমাদের প্রোডাক্ট, দাম বা অর্ডার নিয়ে কিছু জানতে চাইলে বলুন।", banglish: "Dukkhito, e bishoye ami tottho dite pari na 🙂 Amader product, dam ba order niye kichu jante chaile bolun.", en: "Sorry, I can't help with that one 🙂 Ask me anything about our products, prices or your order." },
 };
 
-module.exports = { normalize, languageOf, entitiesOf, classify, verify, decide, LANE_TEXT, COMMENT_INTENTS, INBOX_CATEGORIES, MESSAGE_TYPES, CATEGORY, amountsIn };
+module.exports = { NINE, canonicalActions, normalize, languageOf, entitiesOf, classify, verify, decide, LANE_TEXT, COMMENT_INTENTS, INBOX_CATEGORIES, MESSAGE_TYPES, CATEGORY, amountsIn };

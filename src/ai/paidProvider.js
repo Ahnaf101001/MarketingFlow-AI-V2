@@ -7,6 +7,28 @@ const { encrypt, decrypt } = require("../lib/crypto");
 const { fail } = require("../lib/errors");
 const { runSystem } = require("../lib/tenant");
 const { audit } = require("../platform/audit");
+const { AI } = require("../config");
+
+// Unified rules D-05: a cloud model sees about 2,000 tokens and writes at most 300 (a token is about 3 characters here,
+// the same estimate as the cost check). Older history goes first; then the system prompt keeps its start (the rules) and
+// the last message keeps its end (the customer's newest words). gpt-oss models are asked to reason briefly, so the 300
+// tokens are spent on the answer.
+function capped(params, modelName) {
+  const maxIn = Math.max(300, AI.PAID_MAX_INPUT_TOKENS || 2000) * 3, maxOut = Math.max(50, AI.PAID_MAX_OUTPUT_TOKENS || 300);
+  let msgs = (params.messages || []).map((m) => ({ ...m }));
+  const len = () => msgs.reduce((n, m) => n + String(typeof m.content === "string" ? m.content : JSON.stringify(m.content || "")).length, 0);
+  while (len() > maxIn && msgs.length > 2) { const i = msgs.findIndex((m, k) => m.role !== "system" && k < msgs.length - 1); if (i < 0) break; msgs.splice(i, 1); }
+  const sys = msgs.find((m) => m.role === "system" && typeof m.content === "string"), last = msgs[msgs.length - 1];
+  if (len() > maxIn && sys && sys !== last) sys.content = sys.content.slice(0, Math.max(600, sys.content.length - (len() - maxIn)));
+  if (len() > maxIn && typeof last?.content === "string") last.content = last.content.slice(-Math.max(400, last.content.length - (len() - maxIn)));
+  // a JSON answer needs the word "json" in the messages (OpenAI-format servers refuse it otherwise): trimming must not lose it
+  if ((params.json || params.schema) && !msgs.some((m) => /json/i.test(typeof m.content === "string" ? m.content : JSON.stringify(m.content || "")))) {
+    const note = "\nAnswer with one JSON object only.";
+    if (sys) sys.content += note; else msgs.unshift({ role: "system", content: note.trim() });
+  }
+  const extra = /gpt-oss/i.test(modelName) ? { ...(params.extra || {}), reasoning_effort: "low" } : params.extra;
+  return { ...params, messages: msgs, maxTokens: Math.min(params.maxTokens || maxOut, maxOut), ...(extra ? { extra } : {}) };
+}
 
 // Known OpenAI-compatible addresses (without /v1). Prices in taka per 1,000 tokens are typed in by the Super Admin.
 const PRESETS = { openai: "https://api.openai.com", groq: "https://api.groq.com/openai", gemini: "https://generativelanguage.googleapis.com/v1beta/openai", anthropic: "https://api.anthropic.com", openrouter: "https://openrouter.ai/api" };
@@ -32,6 +54,7 @@ async function activeAuthorisation(org, task) {
 }
 
 async function chat(org, task, { authorisation, provider }, modelName, params, costPer1k) {
+  params = capped(params, modelName);
   const key = decrypt(provider.apiKey);
   const adapter = openAiFormat((provider.baseUrl || PRESETS[provider.key] || "").replace(/\/(v1)?\/?$/, ""), "paid", { Authorization: `Bearer ${key}` });
   const estimate = ((JSON.stringify(params.messages).length / 3 + (params.maxTokens || 800)) / 1000) * costPer1k;
@@ -58,4 +81,4 @@ async function saveProvider({ key, baseUrl, apiKey, enabled }) {
   return AiProvider.findOneAndUpdate({ key }, { key, kind: "paid", paid: true, baseUrl: baseUrl || PRESETS[key], enabled: !!enabled, ...(apiKey ? { apiKey: encrypt(apiKey) } : {}) }, { upsert: true, new: true });
 }
 
-module.exports = { PRESETS, activeAuthorisation, chat, saveProvider, month };
+module.exports = { capped, PRESETS, activeAuthorisation, chat, saveProvider, month };

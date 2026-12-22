@@ -98,9 +98,11 @@ test("the screenshot order: 10 × KS 59 ৳4,572 + 15 × KS 32 ৳1,858 = ৳73,
   assert.equal(quoteDraft({ ...d, zone: { name: "Inside Dhaka", fee: 0, baseFee: 60, freeOver: 50000 } }, {}).delivery, 0, "the zone's free-over still counts");
 });
 
-test("money is exact: no float drift", () => {
-  const r = quote([{ key: "x", price: 0.1, qty: 3 }, { key: "y", price: 0.2, qty: 1 }], {});
-  assert.equal(r.subtotal, 0.5);
+// Order AI spec C04: every line is rounded to the whole taka (half up), goods sold by the kilogram too; no float drift
+test("money is whole taka per line (spec C04): no float drift", () => {
+  assert.equal(quote([{ key: "x", price: 19.99, qty: 3 }], {}).subtotal, 60);
+  assert.equal(quote([{ key: "r", price: 160, qty: 2.333, unit: "kg" }], {}).subtotal, 373);
+  assert.equal(quote([{ key: "x", price: 0.1, qty: 3 }, { key: "y", price: 0.5, qty: 1 }], {}).subtotal, 1);
 });
 
 // ---------- the quantity reader ----------
@@ -359,5 +361,26 @@ test("an item that fits several products (or none) is asked about, never left ou
   await pumpChat(async ({ say, qty }) => {
     const r = await say("3 units of Breast Milk Storage Bags and 2 units of flying carpet"); assert.deepEqual(qty(), { bags: 3 }); assert.match(r.text, /couldn't find "flying carpet"/);
     const d = await say("Nam Rahim, phone 01712345678, address House 5, Road 3, Mirpur 10, Dhaka"); assert.match(d.text, /🧾/); assert.doesNotMatch(d.text, /khuje paini|couldn't find/);
+  });
+});
+
+// Order AI Book 1 section 11, live check 1 (22 Dec): a price question, then only a number
+test("'KS 32 er dam koto?' then '12 units' (or '১২টা') is KS 32 × 12; a bare number never fills a cart without a product", async () => {
+  await ytChat(async ({ conv, say, items }) => {
+    conv.lastProductIds = ["ks32"]; // the price answer names one product
+    const r = await say("12 units");
+    assert.equal(r.ok, true);
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 12"]);
+    assert.match(r.text, /KS 32 Kitchen Scale: 12 × ৳1,858 = ৳22,296/);
+  });
+  await ytChat(async ({ conv, say, items }) => {
+    conv.lastProductIds = ["ks32"];
+    await say("১২টা");
+    assert.deepEqual(items(), ["KS 32 Kitchen Scale × 12"]);
+  });
+  await ytChat(async ({ conv, say, items }) => {
+    conv.lastProductIds = ["ks32", "ks59"]; // two products discussed: which one?
+    await say("12 units");
+    assert.deepEqual(items(), []);
   });
 });

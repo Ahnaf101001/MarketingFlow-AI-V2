@@ -48,6 +48,7 @@ const recommend = require("./recommend");
 const flow = require("./orderFlow");
 const reorder = require("./reorder");
 const restock = require("./restockNotify");
+const orderAi = require("./orderAi"); // Order AI engine (src/lib/order-ai): reader, one order at a time, risk, courier, alerts
 const Qty = require("../lib/quantity");
 const quotes = require("./quoteEngine");
 const intentSpec = require("./intentSpec");
@@ -266,6 +267,7 @@ async function askAgent(org, settings, conv, latestText, history = { orders: [],
   const system = `You are the sales assistant of a Bangladeshi online shop, chatting with a customer (the channel is given below).
 Reply in the customer's language and script (Bangla, Banglish or English). Short and warm, max 3-4 lines. Tone: ${settings.ai.tone}.
 RULES
+- ORDERS (Order AI): 1) the products and quantities are the ones in CURRENT DRAFT and ORDER ENGINE, worked out in code: never count, add up or calculate yourself. 2) If ORDER ENGINE has an "ask", ask exactly that one question; never assume a quantity of 1. 3) Talk only about the active order; if ORDER ENGINE says ASK_PREVIOUS_OR_NEW, ask "previous order or new order?" before anything else. 4) Show products, quantities, delivery, any extra charge and the total, then wait for a clear yes. 5) Never tell a customer an order looks fake or like fraud: say it needs a quick check. 6) Reply in the customer's language and script; never invent a price, stock level or delivery time.
 - Answer the customer's latest message directly, with the facts below. Don't start with a greeting.
 - Use ONLY the business info and PRODUCTS below. Never invent prices, stock, discounts, delivery times or policies. If the facts really don't answer it, say you'll check with the team and set needsHuman=true.
 - Be helpful first: questions about fabric, fit, which size, comparisons or what suits an occasion are answered from the product details and facts, in your own friendly words. A person is the last resort, not the answer to a normal question.
@@ -304,7 +306,7 @@ Return JSON only: ${ANSWER_SHAPE}`;
   const line = (x) => `${x.name} ${taka(x.price)} (productId ${x._id})`;
   const suggestions = picks && (picks.matches.length || picks.crossSell.length || picks.upsell.length) ? `SUGGESTIONS (chosen by rules, in stock): ${[...new Set([...picks.crossSell, ...picks.matches, ...picks.upsell].map(line))].slice(0, 6).join("; ")}` : "";
   const facts = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org))].join("\n"); // what an answer may be based on
-  const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHANNEL: ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}${introSent ? ". This is your first answer in this chat: do not introduce yourself, answer the question directly (a short salam back is fine if they gave one)" : ""}`, `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`, replyLanguage(latestText)].filter(Boolean).join("\n\n");
+  const user = [k.text, approved, promoText, suggestions, ordersText(history.orders, await time.tzOf(org)), known, `CURRENT DRAFT: ${JSON.stringify(currentDraft)}`, orderAi.promptLine(conv), about.length ? `CHAT IS ABOUT: ${about.map((p) => `${p.name} (productId ${p._id})`).join(", ")}` : "", `CHANNEL: ${conv.channel === "Instagram" ? "Instagram" : conv.channel === "Website" ? "the chat on the shop's own website" : "Facebook Messenger"}${introSent ? ". This is your first answer in this chat: do not introduce yourself, answer the question directly (a short salam back is fine if they gave one)" : ""}`, `CHAT SO FAR:\n${chat || "(new chat)"}`, `CUSTOMER (latest):\n${V.untrusted(latestText, "customer message")}`, replyLanguage(latestText)].filter(Boolean).join("\n\n");
   // Too big for the model's context: the same question, shorter (fewer products, shorter chat), then shortest
   if (tight !== 2 && tokensOf(system + user) > PROMPT_TOKENS) return askAgent(org, settings, conv, latestText, history, introSent, tight ? 2 : 1);
   // 500 tokens: a 3-4 line reply plus the draft JSON. More only lets a confused answer ramble for 30 s before it is refused.
@@ -361,11 +363,11 @@ function groundingProblems(d, given, facts = null) {
 // AI item -> draft line with the real price and stock
 function draftLine(products, item) {
   const p = products.find((x) => x._id === String(item.productId));
-  if (!p) return null;
+  if (!p || !(Number(item.qty) > 0)) return null; // no quantity = no line: the customer is asked (never a silent 1)
   const v = p.variants.find((x) => x._id === String(item.variantId || "")) || (p.variants.length === 1 ? p.variants[0] : null);
   return {
     productId: p._id, variantId: v?._id || null, name: p.name, variantName: v && v.name !== "Default" ? v.name : "",
-    qty: Math.max(1, Math.min(9999, Number(item.qty) > 0 ? (p.unit === "kg" ? Math.round(Number(item.qty) * 1000) / 1000 : Math.round(Number(item.qty))) : 1)), price: priceOf(p, v), fullPrice: activeOffer(p) ? fullPriceOf(p, v) : null, available: p.alwaysAvailable ? 999 : v ? v.available : 0, variantCount: p.variants.length,
+    qty: Math.min(9999, p.unit === "kg" ? Math.round(Number(item.qty) * 1000) / 1000 : Math.round(Number(item.qty))), price: priceOf(p, v), fullPrice: activeOffer(p) ? fullPriceOf(p, v) : null, available: p.alwaysAvailable ? 999 : v ? v.available : 0, variantCount: p.variants.length,
   };
 }
 
@@ -415,18 +417,51 @@ function noteUrgency(conv, settings, text) {
   if (cur.status === "placed" || !String(text || "").trim()) return null;
   const signals = quotes.urgencySignals(text);
   if (signals.length) {
-    if (cur.urgency?.asked) return null;
-    conv.draft = priceUrgency({ items: [], status: "collecting", version: 0, ...cur, urgency: { asked: true, signals } }, settings);
+    if (cur.urgency?.asked || cur.urgency?.offered) return null;
+    if (quotes.expressOf(settings).enabled === false) return null; // the shop offers no fast delivery
+    // Order AI spec section 7: urgency is detected, the extra charge is OFFERED; only the customer's yes sets express
+    conv.draft = { items: [], status: "collecting", version: 0, ...cur, urgency: { offered: true, signals, at: new Date() } };
     conv.markModified?.("draft");
-    return "added";
+    return "offered";
   }
-  if (cur.urgency?.asked && quotes.notUrgent(text)) {
+  if ((cur.urgency?.asked || cur.urgency?.offered) && quotes.notUrgent(text)) {
     const { urgency, ...rest } = cur;
     conv.draft = priceUrgency(rest, settings);
     conv.markModified?.("draft");
     return "removed";
   }
   return null;
+}
+
+// The fast-delivery offer (Order AI spec section 7): the zone's extra charge and the new total, then "Fast delivery?".
+// The zone not known yet: the shop's charge for each kind of area. Nothing is charged until the customer says yes.
+const EXPRESS_BUTTONS = { bn: ["⚡ দ্রুত ডেলিভারি", "স্ট্যান্ডার্ড"], banglish: ["⚡ Fast delivery", "Standard"], en: ["⚡ Fast delivery", "Standard"] };
+function expressOfferText(d, settings, lang) {
+  const tk = (n) => taka(n);
+  const trial = priceUrgency({ ...JSON.parse(JSON.stringify(d)), urgency: { asked: true } }, settings);
+  const extra = trial.zone ? trial.urgency.surcharge : 0;
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  if (trial.zone && extra > 0) {
+    const total = draftTotal(trial).total;
+    return { bn: `⚡ দ্রুত ডেলিভারি নিতে চাইলে অতিরিক্ত ${tk(extra)} লাগবে। মোট হবে ${tk(total)}। দ্রুত ডেলিভারি দেব?`, banglish: `⚡ Fast delivery nite chaile extra ${tk(extra)} lagbe. Total hobe ${tk(total)}. Fast delivery dibo?`, en: `⚡ Fast delivery costs ${tk(extra)} extra. The total would be ${tk(total)}. Would you like fast delivery?` }[L];
+  }
+  const c = quotes.expressOf(settings);
+  const list = [[c.inside_dhaka, { bn: "ঢাকার ভিতরে", banglish: "Dhaka r vitore", en: "inside Dhaka" }], [c.sub_dhaka, { bn: "ঢাকার আশেপাশে", banglish: "Dhaka r ashepashe", en: "near Dhaka" }], [c.outside_dhaka, { bn: "ঢাকার বাইরে", banglish: "Dhaka r baire", en: "outside Dhaka" }]].filter(([n]) => n > 0).map(([n, w]) => `${tk(n)} (${w[L]})`).join(", ");
+  if (!list) return null;
+  return { bn: `⚡ দ্রুত ডেলিভারি নিতে চাইলে অতিরিক্ত চার্জ: ${list}। দ্রুত ডেলিভারি দেব?`, banglish: `⚡ Fast delivery nite chaile extra charge: ${list}. Fast delivery dibo?`, en: `⚡ Fast delivery costs extra: ${list}. Would you like fast delivery?` }[L];
+}
+const EXPRESS_YES = /^(?:yes|y|ji|jee|jii|ha|haa|hae|hya|hmm|ok|okay|sure|thik ache|thik ase|dibo|din|den|dao|chai|nibo|please|fast|express|⚡.*)$|^(?:হ্যাঁ|হা|জি|জ্বি|হুম|ঠিক আছে|দিন|দেন|চাই|নিব|নেব|দ্রুত.*|ফাস্ট.*)$|fast delivery (?:dibo|din|den|chai|please|nibo)|fast (?:delivery|e) (?:den|din|chai)/i;
+const EXPRESS_NO = /^(?:no|na|nah|nope|lagbe na|dorkar nai|dorkar nei|standard|normal|thak|thaak)$|^(?:না|লাগবে না|দরকার নেই|স্ট্যান্ডার্ড|নরমাল|থাক)$|standard (?:e|delivery)|no fast|fast (?:delivery )?lagbe na/i;
+// "ji" / "no" after the offer: express set (with the charge) or the order stays standard; then the card again
+async function expressTurn(org, settings, conv, d, yes, lang) {
+  if (yes) conv.draft = priceUrgency({ ...d, urgency: { ...d.urgency, offered: true, asked: true, acceptedAt: new Date() } }, settings);
+  else conv.draft = priceUrgency({ ...d, urgency: { ...d.urgency, offered: true, declined: true } }, settings);
+  conv.markModified("draft");
+  messenger.addMessage(conv, "system", yes ? `⚡ The customer accepted fast delivery (+${taka(conv.draft.urgency.surcharge || 0)})` : "The customer kept standard delivery");
+  const L = ["bn", "banglish", "en"].includes(lang) ? lang : "bn";
+  await sendOrderText(org, conv, yes ? { bn: "ঠিক আছে, দ্রুত ডেলিভারি সেট করলাম।", banglish: "Thik ache, fast delivery set korlam.", en: "Done, fast delivery is set." }[L] : { bn: "ঠিক আছে, স্ট্যান্ডার্ড ডেলিভারিই থাকল।", banglish: "Thik ache, standard delivery thaklo.", en: "OK, standard delivery it is." }[L], { intent: "order" });
+  if (!(conv.draft.items || []).length) return true;
+  return askNext(org, conv, settings, (await catalogue.onSale(org)).map(flow.plain), conv.draft, L, { review: true });
 }
 
 // The draft's quote (services/quoteEngine.js): the chat reply, the summary card, the cart and the inbox sidebar all read
@@ -550,18 +585,36 @@ function orderPlacedText(order, settings, lang = "bn") {
 // An order a person has to look at: above the shop's limit, or a High / Critical risk
 function handoffReasonFor(order, settings) {
   if (order.suspected_fake) return `Suspected fake order #${order.orderNo} (score ${order.fraud?.score}): ${(order.reasonFactors || []).slice(0, 2).join("; ")}`;
-  const limit = settings.commerce?.highValueOver ?? 20000;
-  if (limit && order.total > limit) return `High-value order #${order.orderNo} (${taka(order.total)})`;
+  const limit = settings.commerce?.vipThreshold ?? settings.commerce?.highValueOver ?? 10000;
+  if (limit && order.total >= limit) return `High-value order #${order.orderNo} (${taka(order.total)}): a person approves it`;
   if (["High", "Critical"].includes(order.risk?.level)) return `${order.risk.level}-risk order #${order.orderNo} (score ${order.risk.score})`;
   return null;
 }
 
 async function confirmOrder(org, conv, settings) {
   try {
+    const kept = conv.draft?.waiting || [];
     const order = await placeOrderFromDraft(org, conv, settings, "AI");
-    await messenger.reply(org, conv, "ai", orderPlacedText(order, settings, flow.chatLanguage(conv, "", writtenIn)));
+    // Order AI steps 5 + 6: the session's order is placed; the items kept aside open as the next order
+    const resumed = orderAi.placed(conv, order.orderNo);
+    const lang = flow.chatLanguage(conv, "", writtenIn);
+    await messenger.reply(org, conv, "ai", orderPlacedText(order, settings, lang));
     const why = handoffReasonFor(order, settings); // the customer sees the neutral text above, a person takes the chat (FR-COM-HO-01)
     if (why) await handToHuman(org, conv, why);
+    if (conv.draft?.waiting) { conv.draft = { ...conv.draft }; delete conv.draft.waiting; conv.markModified("draft"); }
+    const next = (kept.length ? kept : resumed).filter((i) => Number(i.qty) > 0);
+    if (!why && next.length) {
+      const all = (await catalogue.onSale(org)).map(flow.plain);
+      const d = conv.draft;
+      conv.draft = { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: (d.version || 0) + 1, items: [], status: "collecting" };
+      const draft = updateDraft(conv, settings, all, { items: next.map((i) => ({ productId: String(i.productId), variantId: i.variantId || null, qty: i.qty })) });
+      if ((draft.items || []).length) {
+        messenger.addMessage(conv, "system", "The items kept aside open as the next order");
+        await saveCart(org, conv, draft);
+        await sendOrderText(org, conv, { bn: "এবার আপনার অন্য অর্ডারটি:", banglish: "Ebar apnar onno order ta:", en: "Now your other order:" }[lang] || "এবার আপনার অন্য অর্ডারটি:", { intent: "order" });
+        await askNext(org, conv, settings, all, draft, lang, { started: true });
+      }
+    }
   } catch (e) {
     if (e.code === "STALE_GENERATION") return; // the person in the chat decides; the AI says nothing more
     await handToHuman(org, conv, `Couldn't place the order: ${e.message}`, "দুঃখিত, অর্ডারটি এখনই নিতে পারিনি। আমাদের টিম শীঘ্রই আপনাকে সাহায্য করবে 🙏");
@@ -581,6 +634,16 @@ async function sendOrderText(org, conv, text, meta, buttons = []) {
 // Returns true when it sent something.
 // via "model": the item and the details came from the model's draft this turn (the words still come from the rules)
 async function askNext(org, conv, settings, products, draft, lang, { started = false, got = false, remind = false, via = "rules", review = false } = {}) {
+  // an open fast-delivery offer (Order AI spec section 7): asked once, before the summary; the answer is read by expressTurn
+  const u = draft.urgency;
+  if (u?.offered && !u.asked && !u.declined && !u.shownAt && (draft.items || []).length) {
+    const offer = expressOfferText(draft, settings, lang);
+    if (offer) {
+      conv.draft = { ...conv.draft, urgency: { ...u, shownAt: new Date() } }; conv.markModified("draft");
+      await sendOrderText(org, conv, offer, { intent: "express_offer", via }, EXPRESS_BUTTONS[lang] || EXPRESS_BUTTONS.bn);
+      return true;
+    }
+  }
   const missing = draftMissing(draft);
   const option = (draft.items || []).find((i) => !i.variantId && i.variantCount > 1);
   // anything still open (an option, more stock, a detail): the order is not waiting for Confirm any more. Another product
@@ -681,7 +744,7 @@ function unclearItems(all, text, cart = []) {
   }
   return out;
 }
-function severalProducts(all, conv, t, named) {
+function severalProducts(all, conv, t, named, byReader = () => undefined) {
   t = Qty.banglaCodes(t);
   const byId = new Map(all.map((p) => [String(p._id), p]));
   let list = named.length >= 2 ? named : [];
@@ -710,7 +773,18 @@ function severalProducts(all, conv, t, named) {
   }
   if (!(flow.wantsToOrder(t) || each || per.size)) return null;
   const one = !per.size ? flow.quantityIn(t) : null;
-  return { list, qtyOf: (p) => per.get(String(p._id)) || each || one || 1 };
+  // no "|| 1": a number we could not place is asked for (Order AI spec section 3)
+  return { list, qtyOf: (p) => per.get(String(p._id)) || each || one || byReader(p) };
+}
+// Order AI spec section 3 ("12 became 1"): the quantity of one product when the platform's own reader found none. The
+// order-ai reader's number, or 1 when the message has no number at all ("এই শাড়িটা নিব": shown in the summary and
+// confirmed), or null = ask ("polo 10 or 12?", "কয়েকটা মগ লাগবে"). Never a silent 1 for a number it could not place.
+function readerQty(all, text, p, discussed = []) {
+  const r = orderAi.read(text, all, discussed);
+  const q = orderAi.readQty(r, p._id);
+  if (q) return q.qty;
+  const noNumber = !/[\d০-৯]/.test(Qty.banglaCodes(String(text || "")).replace(/(?<![\p{L}\d])[A-Za-z]{1,4}[\s-]?\d{1,5}(?!\d)/gu, " ")) && flow.quantityIn(text) === null && !Qty.vague(text);
+  return noNumber ? 1 : null;
 }
 // Which items and how many a message asks for, by rules only (spec v3 Section 16 "Extraction", E01-E25). Used by the
 // tests and by n8n's calculate step; orderTurn does the same work step by step with the chat's state.
@@ -742,12 +816,13 @@ function extractItems(all, text, { recent = [], cart = [], lastOrder = null } = 
     if (r.invalid) { out.invalid = r.invalid; continue; }
     if (Qty.vague(part)) { out.vague = true; out.items.push({ productId: p._id, qty: null }); continue; }
     const same = out.items.find((i) => i.productId === p._id);
-    const q = r.qty ?? (each || 1);
-    if (same) same.qty += q; else out.items.push({ productId: p._id, qty: q }); // the same item twice: added up (E16)
+    const q = r.qty ?? each ?? readerQty(all, part, p);
+    if (q == null) { out.vague = true; if (!same) out.items.push({ productId: p._id, qty: null }); continue; }
+    if (same) same.qty = (same.qty || 0) + q; else out.items.push({ productId: p._id, qty: q }); // the same item twice: added up (E16)
   }
   const unclear = unclearItems(all, t, cart);
   if (unclear.length) out.unclear = unclear.map((u) => ({ said: u.said, qty: u.qty, options: u.options.map((p) => p.name) }));
-  if (!out.items.length && named.length === 1 && !out.invalid) { const r = qtyFor(t, named[0], all); if (r.invalid) out.invalid = r.invalid; else out.items.push({ productId: named[0]._id, qty: Qty.vague(t) ? null : r.qty ?? 1 }); }
+  if (!out.items.length && named.length === 1 && !out.invalid) { const r = qtyFor(t, named[0], all); if (r.invalid) out.invalid = r.invalid; else { const q = Qty.vague(t) ? null : r.qty ?? readerQty(all, t, named[0]); if (q == null) out.vague = true; out.items.push({ productId: named[0]._id, qty: q }); } }
   return out;
 }
 async function orderTurn(org, settings, conv, words, d, history) {
@@ -757,10 +832,30 @@ async function orderTurn(org, settings, conv, words, d, history) {
   const placed = d.status === "placed", items = placed ? [] : d.items || [];
   const want = flow.wantsToOrder(t);
   const all = (await catalogue.onSale(org)).map(flow.plain);
+  // Order AI step 1: the engine reads the whole message on the chat's own session (saved with the chat)
+  orderAi.step(conv, t, all, settings);
+  // the answer to "how many …?" (step 3): that product with the number they wrote
+  if (d.pendingHowMany) {
+    const { pendingHowMany, ...rest } = d;
+    conv.draft = rest; conv.markModified("draft"); d = rest;
+    const p = all.find((x) => x._id === String(pendingHowMany.productId));
+    const n = p && (orderAi.readQty(orderAi.read(t, all, [p._id]), p._id)?.qty ?? flow.quantityIn(t));
+    if (p && n > 0 && !/[?？]/.test(t)) {
+      const lang = flow.chatLanguage(conv, t, writtenIn);
+      const keep = pendingHowMany.add ? (rest.items || []).map((i) => ({ productId: i.productId, variantId: i.variantId, qty: i.qty })) : [];
+      const draft = updateDraft(conv, settings, all, { items: [...keep.filter((i) => String(i.productId) !== p._id), { productId: p._id, variantId: pendingHowMany.variantId || (p.variants.length === 1 ? p.variants[0]._id : null), qty: n }] });
+      conv.lastProductIds = [p._id];
+      await saveCart(org, conv, draft);
+      return askNext(org, conv, settings, all, draft, lang, { started: true });
+    }
+  }
   let named = namedProducts(all, normalizeText(Qty.banglaCodes(t)));
   const coded = productByCode(all, t);
   if (coded && named.length <= 1 && named[0]?._id !== coded._id) named = [coded];
   if (!named.length && THIS_ONE.test(t) && (conv.lastProductIds || []).length === 1) named = all.filter((p) => p._id === String(conv.lastProductIds[0]));
+  // only a quantity right after a question about one product ("KS 32 er dam koto?" → "12 units"): that product, that number
+  // (Order AI Book 1 section 11, live check 1); with a cart open the change rules below decide instead
+  if (!named.length && !items.length && BARE_QTY.test(t) && (conv.lastProductIds || []).length === 1) named = all.filter((p) => p._id === String(conv.lastProductIds[0]));
   const qty = flow.quantityIn(t);
   const unclear = unclearItems(all, t, items);
   // the option they tapped or wrote after "which option?" ("Blue", "M / Black"): exactly one option of that item
@@ -780,7 +875,7 @@ async function orderTurn(org, settings, conv, words, d, history) {
   }
   // several products in one message: "I want both of them. 10 each." (the products the chat was just about), "2 ta BS 55
   // ar 3 ta KS 59", "I want both the KS 59 Domestic Scale and the BS 55 Mirror. 10 each."
-  const several = severalProducts(all, conv, t, named);
+  const several = severalProducts(all, conv, t, named, (p) => readerQty(all, t, p, recentProductIds(conv)));
   // the quantity written next to the one product named ("10 Beurer KS 59 Domestic Scale", "KS 59 x10", "KS 59 দশটা")
   // "3 units of Storage Bags and 2 units of breast pump" with the pump unclear: the bags' own part says 3
   const ownPart = named.length === 1 && unclear.length ? t.split(SPLIT_ITEMS).find((x) => productInPart(all, x)?._id === named[0]._id) || t : t;
@@ -842,10 +937,14 @@ async function orderTurn(org, settings, conv, words, d, history) {
     const fits = p.variants.filter((v) => (!colour || colour.words.some((w) => normalizeText(v.name).includes(w))) && (!size || ` ${normalizeText(v.name)} `.includes(` ${String(size).toLowerCase()} `)));
     const variant = p.variants.length === 1 ? p.variants[0] : fits.length === 1 && (colour || size) ? fits[0] : null;
     const same = items.find((i) => i.productId === p._id);
-    return { productId: p._id, variantId: variant?._id || same?.variantId || null, qty: n || same?.qty || 1 };
+    // no "|| 1" (spec section 3): their number, the cart's, 1 only when the message has no number at all, else ask
+    return { productId: p._id, variantId: variant?._id || same?.variantId || null, qty: n || same?.qty || readerQty(all, t, p, recentProductIds(conv)) };
   };
   const chosen = several ? several.list : [named[0]];
   const lines = several ? several.list.map((p) => lineOf(p, several.qtyOf(p))) : [lineOf(named[0], qtyOne || d.pendingQty)];
+  // a number we could not place ("polo 10 or 12?", "কয়েকটা মগ লাগবে"): "How many?", never a silent 1
+  const unsure = lines.find((l) => l.qty == null);
+  if (unsure) return askHowMany(org, conv, placed ? { name: d.name, phone: d.phone, address: d.address, district: d.district, zone: d.zone, version: d.version, items: [], status: "collecting" } : d, all.find((p) => p._id === unsure.productId), unsure, lang, !!items.length && !placed);
   // the others stay when they add one ("aro", "also") or change one already in the cart ("KS 59 20 ta"): a cart of two
   // products lost the other one when the quantity of one changed
   const inCart = lines.every((l) => items.some((i) => i.productId === l.productId));
@@ -872,6 +971,15 @@ async function orderTurn(org, settings, conv, words, d, history) {
   if (regulated.length) { await handToHuman(org, conv, `Regulated product: ${regulated.map((r) => r.name).join(", ")}`, settings.ai.handoffMessage); return true; }
   if (unclear.length) return askUnclear(org, conv, draft, unclear, lang, true);
   return askNext(org, conv, settings, all, draft, lang, { started: true });
+}
+// "How many …?" (Order AI spec section 3): the product waits in draft.pendingHowMany; orderTurn reads the number
+const HOW_MANY = { bn: (n) => `কয়টা ${n} লাগবে? সংখ্যাটা লিখুন (যেমন ২ বা ১০)।`, banglish: (n) => `Koyta ${n} lagbe? Sonkhata likhun (jemon 2 ba 10).`, en: (n) => `How many ${n} would you like? Please write the number (for example 2 or 10).` };
+async function askHowMany(org, conv, d, p, line, lang, add) {
+  conv.draft = { items: [], ...d, status: "collecting", pendingHowMany: { productId: p._id, variantId: line.variantId || null, add, at: new Date() } };
+  conv.markModified("draft");
+  conv.lastProductIds = [p._id];
+  await sendOrderText(org, conv, (HOW_MANY[lang] || HOW_MANY.bn)(p.name), { intent: "ask_quantity" });
+  return true;
 }
 // "Which one do you mean by …?" under the lines already in the order. The answer (a number or a name) is read by pickTurn.
 async function askUnclear(org, conv, d, unclear, lang, add) {
@@ -937,7 +1045,10 @@ async function choosePrevious(org, settings, conv, d, pick, lang) {
       if (same) same.qty += n.qty; else items.push(n);
     }
   } else {
-    conv.draft = { ...rest, status: "collecting" };
+    // Order AI spec section 5: the earlier order first; the new items are kept aside, offered when it is placed
+    conv.draft = { ...rest, status: "collecting", waiting: add };
+    orderAi.keepAside(conv, add);
+    messenger.addMessage(conv, "system", `The customer finishes the previous order first; kept aside for later: ${add.map((i) => `${i.qty} × ${(all.find((p) => p._id === i.productId) || {}).name || i.productId}`).join(", ")}`);
     items = old;
   }
   conv.markModified("draft");
@@ -998,6 +1109,17 @@ async function draftTurn(org, settings, conv, words, d, adFresh) {
   if (d.pendingNew?.items?.length) {
     const pick = flow.previousChoice(t);
     if (pick) return choosePrevious(org, settings, conv, d, pick, lang);
+    // Order AI spec section 5: an unclear reply ("hmm", "ok") is asked again; unclear twice -> a person takes over.
+    // Anything else (a question, an order, details) lets the question lapse as before.
+    const unclear = t.length <= 30 && !/[?？]/.test(t) && !flow.asksCurrentOrder(t) && !flow.wantsToOrder(t) && flow.quantityIn(t) === null && !flow.detailsIn(t).phone && !flow.cancelsDraft(t);
+    if (unclear) {
+      const tries = (d.pendingNew.unclear || 0) + 1;
+      if (tries >= 2) { conv.draft = { ...d, pendingNew: { ...d.pendingNew, unclear: tries } }; conv.markModified("draft"); return handToHuman(org, conv, "The customer's answer to 'previous order or new order?' was unclear twice", settings.ai.handoffMessage); }
+      conv.draft = { ...d, pendingNew: { ...d.pendingNew, unclear: tries } }; conv.markModified("draft");
+      const all = (await catalogue.onSale(org)).map(flow.plain);
+      await sendOrderText(org, conv, flow.previousOrderText(d.items, d.pendingNew.items.map((l) => draftLine(all, l)).filter(Boolean), lang), { intent: "order" }, flow.PREVIOUS_BUTTONS[lang] || flow.PREVIOUS_BUTTONS.bn);
+      return true;
+    }
     if (!flow.asksCurrentOrder(t)) { const { pendingNew, ...rest } = d; conv.draft = rest; conv.markModified("draft"); d = rest; }
   }
   if (flow.asksCurrentOrder(t)) return currentOrderAnswer(org, settings, conv, d, lang);
@@ -1122,8 +1244,10 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
   const urgentNow = noteUrgency(conv, settings, ownWords);
   if (urgentNow) {
     d = conv.draft;
-    if (d.status === "awaiting_confirm" && (d.items || []).length && !flow.detailsIn(ownWords).phone && flow.quantityIn(ownWords) === null && !draftMissing(d).length) {
-      return askNext(org, conv, settings, [], d, flow.chatLanguage(conv, ownWords, writtenIn), { review: true });
+    // an order already in the chat: the offer now (askNext asks it before anything else); with no order yet the offer
+    // comes after the order rules have read the items
+    if ((d.items || []).length && !flow.detailsIn(ownWords).phone && flow.quantityIn(ownWords) === null && !orderAi.read(ownWords, (await catalogue.onSale(org)).map(flow.plain)).lines.length) {
+      return askNext(org, conv, settings, (await catalogue.onSale(org)).map(flow.plain), d, flow.chatLanguage(conv, ownWords, writtenIn), { review: true });
     }
   }
 
@@ -1150,6 +1274,13 @@ async function handleInShop(org, conv, text, { images = [], captions = [], audio
     const lang = flow.chatLanguage(conv, ownWords, writtenIn);
     if (String(text).includes("Modify")) return messenger.reply(org, conv, "ai", { bn: "অবশ্যই! কী পরিবর্তন করতে চান? পণ্য, সাইজ, পরিমাণ, নাম, ফোন নাকি ঠিকানা?", banglish: "Obosshoi! Ki change korte chan? Product, size, poriman, nam, phone naki thikana?", en: "Of course! What would you like to change? Product, size, quantity, name, phone or address?" }[lang] || "অবশ্যই! কী পরিবর্তন করতে চান?");
     return askNext(org, conv, settings, (await catalogue.onSale(org)).map(flow.plain), d, lang, { remind: true });
+  }
+  // the answer to the fast-delivery offer: "ji" / "⚡ Fast delivery" = express with the charge, "no" / "Standard" = standard
+  if (d.urgency?.offered && d.urgency.shownAt && !d.urgency.asked && !d.urgency.declined && plain.length <= 40) {
+    const lang = flow.chatLanguage(conv, ownWords, writtenIn);
+    const t = String(text || "").trim();
+    if (Object.values(EXPRESS_BUTTONS).some((b) => b[0] === t) || EXPRESS_YES.test(plain)) return expressTurn(org, settings, conv, d, true, lang);
+    if (Object.values(EXPRESS_BUTTONS).some((b) => b[1] === t) || EXPRESS_NO.test(plain)) return expressTurn(org, settings, conv, d, false, lang);
   }
   if (d.status === "awaiting_confirm" && (CONFIRM_WORDS.test(plain) || text === BUTTONS[0])) return confirmOrder(org, conv, settings);
   if (d.status === "awaiting_confirm" && (CHANGE_WORDS.test(plain) || text === BUTTONS[1])) {
@@ -2051,6 +2182,8 @@ const PHOTO_PROMISE = /ছবি নিচে|নিচে দিলাম|ন�
 const INFO_WORDS = /deliver|shipping|courier|charge|\bpay|payment|bkash|nagad|cash on|\bcod\b|return|exchange|refund|ferot|bodla|change kor|policy|policies|niyom|\bopen|opening|hours|\bclose|closing|khola|bondho|address|located|location|kothay|kothai|pick ?up|showroom|outlet|ডেলিভারি|চার্জ|পেমেন্ট|বিকাশ|নগদ|রিটার্ন|এক্সচেঞ্জ|ফেরত|রিফান্ড|বদল|নিয়ম|খোলা|বন্ধ|ঠিকানা|কোথায়|পিকআপ|শোরুম/i;
 const namesIn = (text, p) => { const t = String(text || "").toLowerCase(); return [p.name, p.nameBn].filter((n) => n && n.trim().length >= 3).some((n) => t.includes(n.toLowerCase())); };
 const infoTurn = (words, products = []) => INFO_WORDS.test(String(words || "")) && !products.some((p) => namesIn(words, p));
+// a message that is only a quantity: "12 units", "12", "১২টা", "10 ta lagbe" (no product, no question)
+const BARE_QTY = /^\s*(?:[0-9]+|[০-৯]+)\s*(?:units?|pcs?|pieces?|nos?|ta|ti|to|khana|টা|টি|খানা|ইউনিট|পিস)?\s*(?:lagbe|nibo|nebo|chai|dao|din|den|দিন|দেন|লাগবে|নিব|নেব|চাই)?\s*[.!।]?\s*$/i;
 const THIS_ONE = /\b(?:eta|eita|eitar|etar|ota|oita|this|it|that)\b|এটা|এটি|এইটা|ওটা/i;
 // The photos the model chose are sent only for a product this turn is about: named by the customer, "eta / this" for the
 // product of the chat, or named in the reply when the customer asked what there is or what to buy
@@ -2281,5 +2414,5 @@ async function suggestReply(org, conv) {
   });
 }
 
-module.exports = { _test: { orderTurn, draftTurn, severalProducts, recentProductIds, reorderTurn, trxTurn }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
+module.exports = { _test: { orderTurn, draftTurn, severalProducts, recentProductIds, reorderTurn, trxTurn, readerQty, expressOfferText, expressTurn, EXPRESS_YES, EXPRESS_NO, handoffReasonFor, extractItems }, putAsideOldCart, deliveryFeeAnswer, noteUrgency, priceUrgency,
   photoTurn, severalProducts, qtyFor, productWords, extractItems, productByCode, detailsAnswer, namedProducts, smallTalk, handoffText, handoffReasonFor, suggestAnswer, objectionAnswer, OBJECTIONS, factValues, canCache, liveFacts, checkAndSend, answerNow, directAnswer, groundingProblems, aiSettings, updateDraft, draftTotal, draftMissing, placeOrderFromDraft, orderPlacedText, handleCustomerMessage, suggestReply, attachmentText, isGreeting, greetingReply, faqAnswer, isTransient, categoryWords, withoutNames, askedColour, askedSize, variantAnswer, catalogAnswer, CATALOG_ASK, priceListAnswer, productAnswer, priceOnly, greetingLanguage, categoryAnswer, ASK_IDENTITY, IDENTITY_TEXT, STORE_ASK, STORE_FACT, productPriceProblems, LIST_MAX, HUMAN_WORDS, POLICY_QUESTION, photosForTurn, infoTurn, FAQ_TOPICS, FAQ_FILLER, replyLanguage, PHOTO_WORDS, writtenIn, bestPhotoMatches, namePrice };

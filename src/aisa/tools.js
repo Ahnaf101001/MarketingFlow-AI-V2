@@ -107,7 +107,10 @@ const impl = {
     for (const it of a.items) {
       const hit = it && typeof it.sku === "string" ? await findBySku(org, it.sku) : null;
       if (!hit) return toolResult(false, { sku: it?.sku || null }, "UNKNOWN_SKU");
-      const qty = Math.max(1, Math.min(99, parseInt(it.qty, 10) || 1));
+      // Order AI spec section 3: an unclear quantity is asked for, never made 1
+      const qty = Number(it.qty);
+      if (!(Number.isInteger(qty) && qty > 0)) return toolResult(false, { sku: it.sku, qty: it.qty ?? null }, "QTY_REQUIRED");
+      if (qty > 99) return toolResult(false, { sku: it.sku, qty }, "QTY_TOO_LARGE");
       items.push({ productId: hit.p._id, variantId: hit.v._id, qty, sku: it.sku });
     }
     const contact = { name: String(a.contact.name || "").slice(0, 80), phone: String(a.contact.phone || "").slice(0, 20), address: String(a.contact.address || "").slice(0, 300), district: String(a.contact.district || "").slice(0, 60) };

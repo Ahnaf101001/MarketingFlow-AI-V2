@@ -55,6 +55,8 @@ const conversationSchema = new Schema(
     suggestion: { type: Schema.Types.Mixed, default: null }, // "suggest only" mode: { text, intent, confidence }
     lastOrderNo: { type: String, default: null },
     adContext: { type: Mixed, default: undefined }, // the Facebook / Instagram ad the customer came from: { adId, title, photoUrl, postId, at, used }
+    // Order AI session (src/lib/order-ai orderReader.orderStep): the chat's orders, the active one, items kept aside
+    orderSession: { type: Mixed, default: undefined },
     crossSold: { type: [String], default: undefined }, // products a cross-sell line was added after (recommend.crossSell: once each, twice a chat)
     lastProductIds: { type: [String], default: undefined }, // products this chat is about (shared post, photo, AI reply): "ছবি দেন" sends these
     recentProductIds: { type: [String], default: undefined }, // the products the chat was about before, newest first ("I want both of them")

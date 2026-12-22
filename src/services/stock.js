@@ -249,7 +249,10 @@ function resolveLine(products, item, { priceFor = null } = {}) {
   if (!variant && variants.length === 1) variant = variants[0];
   if (!variant && item.variantName) variant = variants.find((v) => v.name.toLowerCase() === String(item.variantName).toLowerCase());
   if (!variant) throw fail(400, `Choose an option for ${product.name}`);
-  const qty = Math.max(1, Math.min(99999, parseInt(item.qty, 10) || 1));
+  // Order AI spec section 3: a missing or unclear quantity is an error to fix, never a silent 1
+  const qty = Number(item.qty);
+  if (!(qty > 0) || (!Number.isInteger(qty) && product.unit !== "kg")) throw fail(400, `Write how many ${product.name} (a whole number)`);
+  if (qty > 99999) throw fail(400, `${product.name}: at most 99,999`);
   const listed = priceFor?.(product._id, variant._id, qty);
   return { productId: product._id, variantId: variant._id, name: product.name, variantName: variant.name === "Default" ? "" : variant.name, qty, price: listed ?? priceOf(product, variant), fullPrice: listed != null || activeOffer(product) ? fullPriceOf(product, variant) : null, available: product.alwaysAvailable ? 99999 : variant.available, always: !!product.alwaysAvailable, taxCategory: product.taxCategory || "", weightKg: product.weightKg || 0.5 };
 }

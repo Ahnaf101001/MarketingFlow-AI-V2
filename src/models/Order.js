@@ -85,6 +85,12 @@ const orderSchema = new Schema(
     assignedRider: { type: String, default: "" },
     assignmentReason: { type: String, default: "" },
     assignedAt: { type: Date, default: null },
+    // Order AI (src/services/orderAi.js): { risk: { score, level low|verify|hold, reasons, at }, courier: { id, name, key,
+    // score, why, book, at }, holdClearedBy } and the person who approved a large order (vip threshold, ৳10,000)
+    // No default on purpose: Mongoose writes a default on the next save() of a loaded order, which wiped orderAi.risk
+    // that n8n's step had just set (live, 22 Dec). Missing or null is made {} by readyOrderAi() before a dotted $set.
+    orderAi: { type: Schema.Types.Mixed },
+    approvedBy: { type: String, default: "" },
     attribution: { type: Schema.Types.Mixed, default: null }, // { source, campaignId, adId, leadId, utm }
     weightKg: { type: Number, default: 0.5 },
     completedAt: { type: Date, default: null },

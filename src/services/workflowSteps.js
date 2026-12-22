@@ -162,6 +162,39 @@ const STEPS = {
     const r = await S("inventory").checkLowStock(org, ids, { moment: "order" });
     return { lowStock: r.count, changed: !!r.changed };
   },
+  // WF-COM-024 Order AI Review (orderAi.js): each step reads the order again and can run twice without harm
+  "orderai.risk": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org }).lean();
+    if (!o) return { stop: true, reason: "order not found" };
+    const settings = await Organization.findById(org).select("commerce").lean();
+    const r = await S("orderAi").riskOf(org, settings, o);
+    await require("./orderAi").readyOrderAi(org, o._id);
+    await Order.updateOne({ _id: o._id, organizationId: org }, { $set: { "orderAi.risk": { ...r, at: new Date() } } });
+    return { riskScore: r.score, riskLevel: r.level, reasons: r.reasons, needsApproval: o.total >= S("orderAi").settingsOf(settings).approvalFrom };
+  },
+  "orderai.courier": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org }).lean();
+    if (!o) return { stop: true };
+    if (["cancelled", "returned", "delivered", "completed"].includes(o.status)) return { suggested: false, reason: `the order is ${o.status}` };
+    const settings = await Organization.findById(org).select("commerce").lean();
+    const r = await S("orderAi").suggestCourier(org, o, settings);
+    const c = r.choice.courierId ? { id: r.choice.courierId, name: r.pick.name, key: r.pick.key, kind: r.pick.kind, riderId: r.pick.riderId ? String(r.pick.riderId) : "", score: r.choice.score, why: r.choice.why, book: !!r.choice.book } : { id: null, why: r.choice.why };
+    await require("./orderAi").readyOrderAi(org, o._id);
+    await Order.updateOne({ _id: o._id, organizationId: org }, { $set: { "orderAi.courier": { ...c, at: new Date() }, ...(o.assignedAt ? {} : { assignmentReason: r.reason.slice(0, 400) }) } });
+    return { suggested: !!c.id, courier: c.name || "", score: c.score || 0, why: (c.why || []).join("; ").slice(0, 300), book: !!c.book };
+  },
+  "orderai.alerts": async (org, s) => {
+    const o = await Order.findOne({ _id: s.orderId, organizationId: org }).lean();
+    if (!o) return { stop: true };
+    const c = o.orderAi?.courier;
+    const choice = c ? (c.id ? { courierId: c.name || c.id, score: c.score, why: c.why || [], book: !!c.book } : { courierId: null, why: c.why || [] }) : undefined;
+    const settings = await Organization.findById(org).select("commerce").lean();
+    const a = await S("orderAi").syncOrderAlerts(org, o, choice, settings);
+    const ids = [...new Set((o.items || []).flatMap((i) => [i.productId, ...(i.parts || []).map((p) => p.productId)]).filter(Boolean).map(String))];
+    const st = ids.length ? await S("orderAi").syncStockAlerts(org, ids) : { posted: 0, updated: 0, closed: 0 };
+    return { orderAlerts: a, stockAlerts: st };
+  },
+  "orderai.stock_alerts": async (org) => ({ stockAlerts: await S("orderAi").syncStockAlerts(org) }),
   // WF-COM-020 (hourly): the low-stock card rebuilt; orders waiting too long raised once a day each
   "inventory.sweep_low": async (org) => { const r = await S("inventory").sweepLowStock(org); return { lowStock: r.count, changed: !!r.changed }; },
   "orders.sweep_stale": async (org) => {

@@ -71,6 +71,9 @@ module.exports = {
     // template answers (or "busy"). Without it, a request tried 3 models one after the other and stayed open for minutes.
     REQUEST_MS: (Number(env.AI_REQUEST_SECONDS) || 240) * 1000,
     VOICE_LANGUAGE: env.AI_VOICE_LANGUAGE ?? "bn",
+    // a paid (cloud) model gets at most this much per call (Unified rules D-05: Groq at ৳0, about 2,000 in / 300 out)
+    PAID_MAX_INPUT_TOKENS: Number(env.AI_PAID_MAX_INPUT_TOKENS || 2000),
+    PAID_MAX_OUTPUT_TOKENS: Number(env.AI_PAID_MAX_OUTPUT_TOKENS || 300),
     // Ollama models that run with all their layers on the GPU (num_gpu 99). Ollama's own estimate is careful and put
     // 17% of qwen3:4b on the CPU of a 4 GB card although 1.7 GB were free: all on the GPU answered 2.5x faster
     // (31-34 instead of 12-14 words per second). Only for models that fit; a model too big for the card fails to load.

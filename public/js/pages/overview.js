@@ -55,7 +55,9 @@ function alertCards(a) {
       ${a.lowStock.count > 6 ? `<p class="small muted">+${a.lowStock.count - 6} ${esc(t("more"))}</p>` : ""}
       <div class="row mt"><a class="btn sm" href="#inventory?low=1">${esc(t("Restock / Stock +/-"))}</a></div></div>` : "";
   const up = urgent ? `<div class="card alert-card urgent-card"><div class="row between"><h3>⚡ ${esc(t("Urgent orders"))}</h3><span class="m-count tone-red">${a.urgent.length}</span></div><div class="m-list">${urgent}</div></div>` : "";
-  return up || low ? `<div class="grid2 home-grid">${up}${low}</div>` : "";
+  // Order AI notifications (Fast delivery, Order to check, Needs a courier, Refill now, Low stock): saved, then pushed live
+  const ai = (a.orderAi || []).length ? `<div class="card alert-card"><div class="row between"><h3>🤖 ${esc(t("Order alerts"))}</h3><span class="m-count tone-red">${a.orderAi.length}</span></div><div class="m-list">${a.orderAi.slice(0, 8).map((n) => `<div class="m-row"><div class="m-row-main"><a href="#${esc(n.view || "orders")}"><b>${esc(t(n.title))}</b></a><div class="small muted">${esc(n.message || "")}</div></div><span class="pill ${n.level === "critical" ? "p-red" : n.level === "high" ? "p-amber" : "p-blue"}">${esc(n.level || "")}</span></div>`).join("")}</div></div>` : "";
+  return up || low || ai ? `<div class="grid2 home-grid">${up}${low}${ai}</div>` : "";
 }
 
 // 21 Dec: abandoned carts + recovered revenue (cartRecovery.js), the daily digest (dailyDigest.js), back-in-stock waitlist

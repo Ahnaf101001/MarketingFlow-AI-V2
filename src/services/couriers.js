@@ -230,9 +230,17 @@ async function assignOptimalCourier(org, orderOrId, { persist = true, force = fa
   const cands = await candidatesOf(org);
   const ctx = { zoneClass: zoneClassOf({ zone: o.zone, district: o.district, address: o.address }), zoneName: o.zone, areaText: `${o.address || ""} ${o.district || ""}`, urgent: o.priority === "urgent" || o.deliverySpeed === "express", ...(await assignmentContext(org, o, cands)) };
   const ranked = rankCouriers(cands, ctx);
-  const pick = ranked[0];
+  // Order AI step 7: the engine's choice (fulfilment.assignCourier: location 35, load 20, success here 20, knows the
+  // customer 15, same route 10; express only to couriers that offer it), after its gate (risk hold, verification, a
+  // large order waiting for a person). The old ranking stays as the list of alternatives shown to staff.
+  const settings = await Organization.findById(org).select("commerce").lean();
+  const ai = await require("./orderAi").suggestCourier(org, o, settings);
+  if (!ai.choice.courierId) return { ok: false, blocked: ai.choice.why.join("; "), ranked: ranked.slice(0, 5).map((c) => ({ id: c.id, name: c.name, score: c.score, reason: c.reason })) };
+  const base = ranked.find((c) => c.id === ai.choice.courierId) || cands.find((c) => c.id === ai.choice.courierId);
+  const pick = base ? { ...base, score: ai.choice.score, reason: ai.choice.why.join(" · ") } : ranked[0];
   if (!pick) return { ok: false, blocked: "no courier or rider serves this zone", ranked };
-  const reason = `${pick.name}: ${pick.reason} (score ${pick.score}${ranked[1] ? `; next ${ranked[1].name} ${ranked[1].score}` : ""})`.slice(0, 400);
+  const next = ranked.find((c) => c.id !== pick.id);
+  const reason = `${pick.name}: ${pick.reason} (score ${pick.score}${next ? `; next ${next.name}` : ""})`.slice(0, 400);
   if (persist) {
     const set = { assignedCourier: pick.key, assignedRider: pick.kind === "rider" ? String(pick.riderId) : "", assignmentReason: reason, assignedAt: new Date() };
     await Order.updateOne({ _id: o._id, organizationId: org }, { $set: set, $push: { history: { status: o.status, by: "dispatch", note: `Courier picked: ${reason}`.slice(0, 300), at: new Date() } } });
@@ -280,6 +288,9 @@ async function book(org, { orderId, courierKey, weightKg, items, kind = "deliver
   if (order.fulfilment?.mode && order.fulfilment.mode !== "delivery") throw fail(400, order.fulfilment.mode === "pickup" ? "This order is collected at a branch: no courier" : "This is a digital order: no courier");
   if (kind === "delivery") {
     if (require("./risk").fraudBlocks(order)) throw fail(409, "Suspected fake order: release it in the Risk Center before a courier is booked", "FRAUD_HOLD");
+    // Order AI canDispatch, again just before booking: risk hold / verification / a large order a person has not approved
+    const stop = require("./orderAi").canDispatch(order, await Organization.findById(org).select("commerce").lean());
+    if (stop) throw fail(409, `Not booked: ${stop}`, "DISPATCH_BLOCKED");
     if (!["confirmed", "processing", "packed", "partially_fulfilled"].includes(order.status)) throw fail(400, "Confirm the order first");
     const bad = addressProblems(order);
     if (bad.length) throw fail(400, `Fix the address first: ${bad.join(", ")}`);

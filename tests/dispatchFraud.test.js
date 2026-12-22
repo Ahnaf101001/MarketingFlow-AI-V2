@@ -170,6 +170,7 @@ test("courier: assignOptimalCourier writes assignedCourier / assignedRider / ass
   stub(t, M.Courier, { exists: async () => true, find: () => q([{ key: "manual", name: "Own rider", zones: [], baseCost: 60, slaDays: 1, enabled: true }, { key: "pathao", name: "Pathao", zones: [], baseCost: 70, slaDays: 2, credentials: "x" }]) });
   stub(t, M.DeliveryAgent, { find: () => q([{ _id: "r7", name: "Rider Karim", zones: ["inside_dhaka"], areas: ["mirpur"], sameDay: true, express: true, maxActive: 10 }]) });
   stub(t, M.AisaCourierConnection, { find: () => q([]) });
+  stub(t, M.Organization, { findById: () => q({ commerce: {} }) }); // the shop's settings (Order AI engine: autoDispatch off)
   stub(t, M.Order, {
     find: (f) => q(f.phone ? [{ status: "delivered", assignedCourier: "pathao" }] : f.district ? [{ status: "returned", assignedCourier: "manual" }] : [{ assignedRider: "r7" }, { assignedRider: "r7" }]),
     updateOne: async (f, u) => { updates.push(u); return { modifiedCount: 1 }; },
@@ -215,9 +216,13 @@ test("urgency: the quote and the summary card show Standard Delivery + Fast/Urge
   assert.deepEqual([free.standardDelivery, free.expressSurcharge, free.delivery], [0, 100, 100], "free standard delivery, the surcharge still shown");
   assert.equal(quotes.quote([{ key: "a", price: 100, qty: 1 }], { zone: { fee: 80 } }).expressSurcharge, 0);
 
-  // the chat: the customer asks for speed, the draft keeps it, the card shows the line
+  // the chat: the customer asks for speed -> the charge is OFFERED (Order AI spec section 7), nothing is charged yet;
+  // only their yes sets express (agent expressTurn), then the card shows the line
   const conv = { messages: [], draft: { items: [{ productId: "p1", name: "Kitchen Scale KS 32", price: 1750, qty: 2, available: 9 }], status: "collecting", name: "Rahim", phone: "01715298463", address: "House 4, Mirpur 10", district: "Dhaka", zone: { name: "Inside Dhaka", fee: 80, baseFee: 80, freeOver: 0 } }, markModified() {} };
-  assert.equal(agent.noteUrgency(conv, { zones: [] }, "ajkei lagbe, khub urgent"), "added");
+  assert.equal(agent.noteUrgency(conv, { zones: [] }, "ajkei lagbe, khub urgent"), "offered");
+  assert.equal(agent.draftTotal(conv.draft).surcharge, 0, "an offer is no charge");
+  assert.equal(agent.noteUrgency(conv, { zones: [] }, "ajkei lagbe"), null, "offered once is enough");
+  conv.draft = agent.priceUrgency({ ...conv.draft, urgency: { ...conv.draft.urgency, asked: true } }, { zones: [] }); // the customer's "ji"
   assert.equal(conv.draft.urgency.surcharge, 100);
   const total = agent.draftTotal(conv.draft);
   assert.deepEqual([total.standardFee, total.surcharge, total.fee, total.total], [80, 100, 180, 3680]);
@@ -303,7 +308,7 @@ test("n8n: WF-COM-019 runs fraud.screen -> order.prioritize -> courier.assign ->
   for (const s of w.steps) assert.equal(typeof STEPS[s], "function", s);
   const sweep = WORKFLOWS.find((x) => x.key === "WF-COM-020");
   assert.equal(sweep.schedule, "1h", "an existing timer: no new schedule node");
-  assert.deepEqual(sweep.steps, ["inventory.sweep_low", "orders.sweep_stale"]);
+  assert.deepEqual(sweep.steps, ["inventory.sweep_low", "orders.sweep_stale", "orderai.stock_alerts"]);
   assert.ok(WORKFLOWS.find((x) => x.key === "WF-COM-004").steps.includes("courier.assign"), "a confirmed order gets its courier too");
   const wf = require("../n8n/MarketingFlow-AI-V2.json");
   const notes = wf.nodes.filter((n) => /stickyNote/.test(n.type)).map((n) => n.parameters.content).join("\n");

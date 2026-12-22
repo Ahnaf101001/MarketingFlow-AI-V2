@@ -71,6 +71,7 @@ export async function openOrder(id, refresh) {
       </div>
       ${o.trackingNo ? `<div class="box mt"><h4>Courier</h4>${esc(o.courierName)} · <b>${esc(o.trackingNo)}</b></div>` : ""}
       <div class="box mt" id="trxBox" hidden></div>
+      <div class="box mt" id="aiBox" hidden></div>
       <div class="box mt"><h4>🔗 Public tracking link</h4><p class="small muted">The customer opens it with the last 4 digits of their phone. It shows the status, steps and items: no name, phone, address or price.</p><button type="button" class="btn sm light" data-action="trackLink">Copy tracking link</button> <span class="small" id="trackOut"></span></div>
       <div class="box mt"><h4>${o.status === "pending" ? "More" : "Change status"}</h4><div class="row">
         ${(o.status === "pending" ? [] : o.next).map((s) => `<button type="button" class="btn sm ${s === "cancelled" || s === "returned" ? "danger" : ""}" data-action="status" data-to="${s}">→ ${ORDER_STATUS[s][0]}</button>`).join("") || (o.next.length ? "" : `<span class="muted small">This order is finished.</span>`)}
@@ -99,9 +100,38 @@ export async function openOrder(id, refresh) {
     collect: () => ask("Collected", [{ name: "code", label: "Collection code from the customer", required: true }], { label: "Hand over", save: async (d) => { await post(`/api/orders/${o._id}/collect`, d); done("Handed over"); } }),
     sendDownload: async () => { const r = await post(`/api/orders/${o._id}/send-download`); done(r.sent ? "Download link sent" : `Send this link to the customer: ${r.link}`); },
     trackLink: async () => { const r = await get(`/api/orders/${o._id}/tracking-link`); if (!r.url) return toast("Set PUBLIC_BASE_URL first"); $("#trackOut").textContent = r.url; navigator.clipboard?.writeText(r.url).then(() => toast("Tracking link copied"), () => {}); },
+    // Order AI: book the suggested courier (staff press it: autoDispatch stays off), clear a check, approve a large order
+    aiBook: async (el) => { await post("/api/fulfilment/shipments", { orderId: o._id, courierKey: el.dataset.key || undefined }); done("Parcel booked"); },
+    aiClear: async () => { await post(`/api/orders/${o._id}/order-ai/clear`); done("Check cleared"); },
+    aiApprove: async () => { await post(`/api/orders/${o._id}/order-ai/approve`); done("Order approved"); },
+    aiRefresh: async () => { await post(`/api/orders/${o._id}/order-ai/refresh`); done("Order AI checked again"); },
     trxOk: async (el) => { await post(`/api/payments/trx-claims/${el.dataset.id}/verify`, { ok: true }); done("Payment verified"); },
     trxNo: async (el) => { await post(`/api/payments/trx-claims/${el.dataset.id}/verify`, { ok: false, note: "not in the statement" }); done("TrxID rejected"); },
   });
+  // Order AI: the risk score with its reasons, the suggested courier and why, and what still stops dispatch
+  get(`/api/orders/${o._id}/order-ai`).then((a) => {
+    const box = body.querySelector("#aiBox");
+    if (!box || ["cancelled", "returned"].includes(o.status)) return;
+    box.hidden = false;
+    const lv = a.risk?.level || "";
+    const tone = lv === "hold" ? "p-red" : lv === "verify" ? "p-amber" : "p-green";
+    const words = { low: "Low", verify: "Verify", hold: "Hold" };
+    const reasons = (a.risk?.reasons || []).map((r) => r.toLowerCase().replace(/_/g, " ")).join(", ");
+    const c = a.courier;
+    const canBook = c?.id && !a.dispatchStop && ["confirmed", "processing", "packed"].includes(o.status) && !o.trackingNo && c.key && c.kind !== "rider";
+    box.innerHTML = `<h4>🤖 Order AI</h4>
+      <div class="line"><span>Risk check</span><b>${a.risk ? `<span class="pill ${tone}">${esc(words[lv] || lv)} · ${a.risk.score}/100</span>` : '<span class="muted small">not scored yet</span>'}</b></div>
+      ${reasons ? `<div class="small muted">${esc(reasons)}</div>` : ""}
+      ${a.needsApproval ? `<div class="line"><span>Large order (from ${taka(a.approvalFrom)})</span><b>${a.approvedBy ? `<span class="pill p-green">approved by ${esc(a.approvedBy)}</span>` : '<span class="pill p-amber">needs a person\'s approval</span>'}</b></div>` : ""}
+      <div class="line"><span>Suggested courier</span><b>${c?.id ? `${esc(c.name)} · ${c.score}` : `<span class="muted small">${esc((c?.why || ["not suggested yet"]).join(", "))}</span>`}</b></div>
+      ${c?.why?.length && c.id ? `<div class="small muted">${esc(c.why.join(" · "))}</div>` : ""}
+      ${a.dispatchStop ? `<div class="small warn-text mt">Not ready for a courier: ${esc(a.dispatchStop)}</div>` : ""}
+      <div class="row mt">${canBook ? `<button type="button" class="btn sm" data-action="aiBook" data-key="${esc(c.key)}">📦 Book ${esc(c.name)}</button>` : ""}
+        ${(lv === "hold" || lv === "verify") && !a.holdClearedBy ? '<button type="button" class="btn sm light" data-action="aiClear">✓ Check done</button>' : ""}
+        ${a.needsApproval && !a.approvedBy ? '<button type="button" class="btn sm light" data-action="aiApprove">✓ Approve order</button>' : ""}
+        <button type="button" class="btn sm light" data-action="aiRefresh">↻ Check again</button></div>
+      <p class="small muted mt">Automatic booking is ${a.autoDispatch ? "on" : "off"}: a person presses Book.</p>`;
+  }).catch(() => {});
   // bKash / Nagad / Rocket TrxIDs the customer sent in the chat (services/payments.claimTrx): a person checks the statement
   get("/api/payments/trx-claims").then((rows) => {
     const mine = rows.filter((p) => p.orderId === o._id);
